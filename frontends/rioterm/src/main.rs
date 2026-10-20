@@ -149,10 +149,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    let (mut config, config_error) = match rio_backend::config::Config::try_load() {
-        Ok(config) => (config, None),
-        Err(err) => (rio_backend::config::Config::default(), Some(err)),
-    };
+    let (mut config, config_error) = rio_backend::config::Config::try_load();
 
     let log_to_file = args.window_options.terminal_options.enable_log_file;
     if let Err(e) = setup_logs_by_filter_level(
