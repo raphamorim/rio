@@ -312,6 +312,11 @@ impl Window {
     }
 
     #[inline]
+    pub fn frame_notifier(&self) -> FrameNotifier {
+        FrameNotifier(self.window_state.clone())
+    }
+
+    #[inline]
     pub fn outer_size(&self) -> PhysicalSize<u32> {
         let window_state = self.window_state.lock().unwrap();
         let scale_factor = window_state.scale_factor();
@@ -767,5 +772,15 @@ impl TryFrom<&str> for Theme {
         } else {
             Err(())
         }
+    }
+}
+
+#[derive(Clone)]
+pub struct FrameNotifier(Arc<Mutex<WindowState>>);
+
+impl FrameNotifier {
+    #[inline]
+    pub fn notify(&self) {
+        self.0.lock().unwrap().request_frame_callback();
     }
 }

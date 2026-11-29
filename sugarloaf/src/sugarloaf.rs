@@ -63,6 +63,7 @@ pub struct Sugarloaf<'a> {
     /// Rebuilt by `Renderer::run` for dirty panels each frame.
     pub image_overlays:
         rustc_hash::FxHashMap<usize, Vec<crate::sugarloaf::graphics::GraphicOverlay>>,
+    pre_present: Option<Box<dyn FnMut()>>,
     /// Owned context (device + swapchain + queue). Last so the device
     /// outlives every Vulkan-handle-owning field above. See note at
     /// the top of the struct.
@@ -259,6 +260,7 @@ impl Sugarloaf<'_> {
             warned_filters_opacity: false,
             image_data: rustc_hash::FxHashMap::default(),
             cpu_cache: crate::renderer::cpu::CpuCache::new(),
+            pre_present: None,
             font_cache,
             text,
             image_overlays: rustc_hash::FxHashMap::default(),
@@ -910,6 +912,10 @@ impl Sugarloaf<'_> {
         self.render_with_grids(&mut []);
     }
 
+    pub fn set_pre_present_notify(&mut self, notify: Option<Box<dyn FnMut()>>) {
+        self.pre_present = notify;
+    }
+
     /// Render variant that takes terminal grid renderers. Each grid's
     /// cell draws land inside the same render pass as sugarloaf's own
     /// UI overlays, so grid cells composite under island / assistant /
@@ -1123,6 +1129,9 @@ impl Sugarloaf<'_> {
         }
         vkr::cmd_release_image_to_present(&device, cmd, frame.image);
 
+        if let Some(notify) = self.pre_present.as_mut() {
+            notify();
+        }
         ctx.present_frame(frame);
 
         self.reset();
@@ -1254,6 +1263,9 @@ impl Sugarloaf<'_> {
             filters_brush.render(ctx, &mut encoder, &frame.texture, &frame.texture);
         }
         ctx.queue.submit(Some(encoder.finish()));
+        if let Some(notify) = self.pre_present.as_mut() {
+            notify();
+        }
         ctx.queue.present(frame);
         self.reset();
     }

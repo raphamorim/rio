@@ -2406,9 +2406,14 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                     return;
                 }
 
-                route.window.screen.resize(new_size);
-                if self.title_tracks_size {
-                    route.window.screen.refresh_titles();
+                if route.window.defer_resize {
+                    route.window.pending_resize = Some(new_size);
+                } else {
+                    route.window.screen.resize(new_size);
+                    if self.title_tracks_size {
+                        route.window.screen.refresh_titles();
+                    }
+                    schedule_winsize_settle(&mut self.scheduler, window_id);
                 }
                 route.request_redraw();
             }
@@ -2418,6 +2423,7 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                 scale_factor,
             } => {
                 let scale = scale_factor as f32;
+                route.window.pending_resize = None;
                 route
                     .window
                     .screen
@@ -2427,6 +2433,13 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
             }
 
             WindowEvent::RedrawRequested => {
+                if let Some(new_size) = route.window.pending_resize.take() {
+                    route.window.screen.resize(new_size);
+                    if self.title_tracks_size {
+                        route.window.screen.refresh_titles();
+                    }
+                    schedule_winsize_settle(&mut self.scheduler, window_id);
+                }
                 route.begin_render();
 
                 match route.path {
@@ -2705,4 +2718,18 @@ mod tests {
         assert_eq!(format_duration(Duration::from_micros(1_000_500)), "1s 1ms");
         assert_eq!(format_duration(Duration::from_micros(400)), "0ms");
     }
+}
+
+fn schedule_winsize_settle(
+    scheduler: &mut Scheduler,
+    window_id: rio_backend::event::WindowId,
+) {
+    let timer_id = TimerId::new(Topic::WinsizeSettle, u64::from(window_id) as usize);
+    scheduler.unschedule(timer_id);
+    scheduler.schedule(
+        EventPayload::new(RioEventType::Rio(RioEvent::Render), window_id),
+        crate::screen::WINSIZE_SETTLE,
+        false,
+        timer_id,
+    );
 }

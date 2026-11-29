@@ -59,10 +59,40 @@ impl<T> EventLoopBuilderExtWayland for EventLoopBuilder<T> {
     }
 }
 
-/// Additional methods on [`Window`] that are specific to Wayland.
-pub trait WindowExtWayland {}
+/// Requests a Wayland window's next frame callback. Call
+/// [`FrameNotifier::notify`] only right before a present that commits
+/// the surface, as with [`Window::pre_present_notify`]: a request with
+/// no commit after it holds back [`RedrawRequested`] until one happens.
+///
+/// [`RedrawRequested`]: crate::event::WindowEvent::RedrawRequested
+#[derive(Clone)]
+pub struct FrameNotifier(crate::platform_impl::wayland::FrameNotifier);
 
-impl WindowExtWayland for Window {}
+impl FrameNotifier {
+    #[inline]
+    pub fn notify(&self) {
+        self.0.notify();
+    }
+}
+
+/// Additional methods on [`Window`] that are specific to Wayland.
+pub trait WindowExtWayland {
+    /// A [`FrameNotifier`] for this window, or `None` when it isn't a
+    /// Wayland window.
+    fn frame_notifier(&self) -> Option<FrameNotifier>;
+}
+
+impl WindowExtWayland for Window {
+    #[inline]
+    fn frame_notifier(&self) -> Option<FrameNotifier> {
+        #[allow(irrefutable_let_patterns)]
+        if let crate::platform_impl::Window::Wayland(window) = &self.window {
+            Some(FrameNotifier(window.frame_notifier()))
+        } else {
+            None
+        }
+    }
+}
 
 /// Additional methods on [`WindowAttributes`] that are specific to Wayland.
 pub trait WindowAttributesExtWayland {

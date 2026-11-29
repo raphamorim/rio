@@ -126,6 +126,8 @@ pub struct VulkanContext {
     // Per-frame state.
     frame_index: usize,
     frames: [FrameSync; FRAMES_IN_FLIGHT],
+    frames_submitted: u64,
+    retired: Vec<(vk::SwapchainKHR, Vec<vk::ImageView>, u64)>,
 
     // Swapchain state. Rebuilt by `resize()`.
     swapchain_extent: vk::Extent2D,
@@ -290,6 +292,8 @@ impl VulkanContext {
             needs_recreate: false,
             frame_index: 0,
             frames,
+            frames_submitted: 0,
+            retired: Vec::new(),
             swapchain_extent,
             swapchain_color_space,
             swapchain_format,
@@ -321,27 +325,18 @@ impl VulkanContext {
         if width == 0 || height == 0 {
             return;
         }
+        if self.size.width as u32 != width || self.size.height as u32 != height {
+            self.needs_recreate = true;
+        }
         self.size.width = width as f32;
         self.size.height = height as f32;
-        self.recreate_swapchain(width, height);
     }
 
     fn recreate_swapchain(&mut self, width: u32, height: u32) {
-        // The spec requires no resources tied to the old swapchain be
-        // in use. Easiest safe path: wait for the device to go idle.
-        // This is a resize, not a per-frame operation, so the stall is
-        // acceptable (wgpu does the same thing).
-        unsafe {
-            let _ = self.shared.device_wait_idle();
-        }
-
-        for &view in &self.swapchain_views {
-            unsafe { self.shared.destroy_image_view(view, None) };
-        }
-        self.swapchain_views.clear();
+        let old = self.swapchain;
+        let old_views = std::mem::take(&mut self.swapchain_views);
         self.swapchain_images.clear();
 
-        let old = self.swapchain;
         let (swapchain, format, color_space, extent, images, views) = create_swapchain(
             &self.shared.raw,
             &self.surface_loader,
@@ -353,7 +348,7 @@ impl VulkanContext {
             old,
         );
 
-        unsafe { self.swapchain_loader.destroy_swapchain(old, None) };
+        self.retired.push((old, old_views, self.frames_submitted));
 
         self.swapchain = swapchain;
         self.swapchain_format = format;
@@ -386,6 +381,7 @@ impl VulkanContext {
                 .wait_for_fences(&[sync.in_flight], true, u64::MAX)
                 .expect("wait_for_fences");
         }
+        self.destroy_retired(false);
 
         let (image_index, suboptimal) = unsafe {
             match self.swapchain_loader.acquire_next_image(
@@ -483,6 +479,25 @@ impl VulkanContext {
         }
 
         self.frame_index = (self.frame_index + 1) % FRAMES_IN_FLIGHT;
+        self.frames_submitted += 1;
+    }
+
+    fn destroy_retired(&mut self, all: bool) {
+        let submitted = self.frames_submitted;
+        let shared = &self.shared;
+        let loader = &self.swapchain_loader;
+        self.retired.retain(|(swapchain, views, at)| {
+            if !all && submitted < at + FRAMES_IN_FLIGHT as u64 {
+                return true;
+            }
+            unsafe {
+                for &view in views {
+                    shared.destroy_image_view(view, None);
+                }
+                loader.destroy_swapchain(*swapchain, None);
+            }
+            false
+        });
     }
 
     /// Expose the underlying device so the renderer can record commands.
@@ -1027,6 +1042,7 @@ impl Drop for VulkanContext {
                 self.shared.destroy_command_pool(frame.cmd_pool, None);
             }
 
+            self.destroy_retired(true);
             for &view in &self.swapchain_views {
                 self.shared.destroy_image_view(view, None);
             }

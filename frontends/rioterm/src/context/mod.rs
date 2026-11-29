@@ -1086,6 +1086,20 @@ impl<T: EventListener + Clone + std::marker::Send + 'static> ContextManager<T> {
         }
     }
 
+    #[inline]
+    pub fn resize_all_grids_live(&mut self, width: f32, height: f32) {
+        for context_grid in self.contexts.iter_mut() {
+            context_grid.resize_live(width, height);
+        }
+    }
+
+    #[inline]
+    pub fn flush_winsizes(&mut self) {
+        for context_grid in self.contexts.iter_mut() {
+            context_grid.end_border_resize();
+        }
+    }
+
     /// Re-render one pane's title. Returns whether the displayed text
     /// changed (the empty-content fallback is the pane's static
     /// spawned program, so displayed text changes exactly when the
