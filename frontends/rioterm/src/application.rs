@@ -494,6 +494,14 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
         match event.payload {
             RioEventType::Rio(RioEvent::Render) => {
                 if let Some(route) = self.router.routes.get_mut(&window_id) {
+                    if let Some(new_size) = route.window.pending_resize.take() {
+                        route.window.screen.resize(new_size);
+                        if self.title_tracks_size {
+                            route.window.screen.refresh_titles();
+                        }
+                        schedule_winsize_settle(&mut self.scheduler, window_id);
+                    }
+                    route.window.screen.flush_settled_winsizes();
                     // Skip rendering for unfocused windows if configured
                     if self.config.renderer.disable_unfocused_render
                         && !route.window.is_focused
@@ -2408,6 +2416,7 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
 
                 if route.window.defer_resize {
                     route.window.pending_resize = Some(new_size);
+                    schedule_winsize_settle(&mut self.scheduler, window_id);
                 } else {
                     route.window.screen.resize(new_size);
                     if self.title_tracks_size {
