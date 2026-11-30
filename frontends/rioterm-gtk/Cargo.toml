@@ -15,6 +15,14 @@ publish = false
 name = "rioterm-gtk"
 path = "src/main.rs"
 
+[features]
+default = ["gpu"]
+# Draw on the GPU: Vulkan frames GTK composites as dmabufs, with no copy.
+# Needs GTK 4.14 at run time; build without it (`--no-default-features`)
+# for GTK 4.6 (Ubuntu 22.04), which draws on the CPU only. Either way,
+# `renderer.use-cpu = true` in the config picks the CPU.
+gpu = ["gtk/v4_14"]
+
 [dependencies]
 # GNOME 42 is GTK 4.6 and libadwaita 1.1, what Ubuntu 22.04 (the release
 # runners) ships: the binary runs on the same distros as Rio's packages.

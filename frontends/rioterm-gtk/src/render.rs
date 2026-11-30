@@ -1,6 +1,7 @@
 //! Draws a terminal the way Rio does: rows snapshotted from `Crosswords`,
-//! emitted by rio-grid into Sugarloaf's CPU grid, on a frame the widget
-//! hands GTK.
+//! emitted by rio-grid into Sugarloaf's grid, on a frame the widget hands
+//! GTK. On the GPU (Vulkan) the frame is a dmabuf GTK composites as is;
+//! on the CPU, a buffer the widget uploads in strips.
 
 use crate::session::Terminal;
 use rio_backend::config::Config;
@@ -20,6 +21,43 @@ use sugarloaf::grid::cell::{CellBg, CellText};
 use sugarloaf::grid::{GridRenderer, GridUniforms};
 use sugarloaf::layout::RootStyle;
 use sugarloaf::{GraphicDataEntry, GraphicOverlay, Sugarloaf, SugarloafWindowSize};
+
+/// A frame [`Renderer::draw`] drew.
+pub enum Frame<'a> {
+    Cpu(CpuFrame<'a>),
+    /// A dmabuf the GPU is done with. `None`: nothing new was drawn.
+    Dmabuf(Option<sugarloaf::DmabufFrame>),
+}
+
+/// The layouts GTK can import Sugarloaf's frames in, best first, when
+/// the config leaves the renderer on the GPU (`renderer.use-cpu` off)
+/// and this GTK takes dmabufs. `None`: draw on the CPU.
+pub fn gpu_layouts(config: &Config) -> Option<Vec<u64>> {
+    if config.renderer.use_cpu {
+        return None;
+    }
+    #[cfg(feature = "gpu")]
+    {
+        use gtk::prelude::*;
+        let display = gtk::gdk::Display::default()?;
+        let formats = display.dmabuf_formats();
+        let layouts: Vec<u64> = (0..formats.n_formats())
+            .map(|i| formats.format(i))
+            .filter(|&(fourcc, _)| fourcc == sugarloaf::DRM_FORMAT_ARGB8888)
+            .map(|(_, modifier)| modifier)
+            .collect();
+        if layouts.is_empty() {
+            tracing::info!("GTK imports no ARGB8888 dmabuf: drawing on the CPU");
+            return None;
+        }
+        Some(layouts)
+    }
+    #[cfg(not(feature = "gpu"))]
+    {
+        tracing::info!("built without the `gpu` feature: drawing on the CPU");
+        None
+    }
+}
 
 /// A highlighted run on a visible row: `line`, columns `lo..=hi`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +81,8 @@ pub struct Inputs<'a> {
 
 pub struct Renderer {
     sugarloaf: Sugarloaf<'static>,
+    /// Frames are dmabufs drawn by Vulkan, not CPU buffers.
+    gpu: bool,
     grid: GridRenderer,
     rasterizer: rio_grid::GridGlyphRasterizer,
     pub palette: Palette,
@@ -72,25 +112,40 @@ pub struct Renderer {
 }
 
 impl Renderer {
-    pub fn new(config: &Config, scale: f32) -> Self {
+    /// A renderer on the GPU when `gpu` gives the layouts the host
+    /// imports (see [`gpu_layouts`]) and Vulkan can draw dmabufs in one
+    /// of them; on the CPU otherwise.
+    pub fn new(config: &Config, scale: f32, gpu: Option<&[u64]>) -> Self {
         let fonts = config.fonts.clone();
         let font_size = fonts.size;
         let line_height = config.line_height;
         let (font_library, _) = FontLibrary::new(fonts.clone());
-        let mut sugarloaf = Sugarloaf::new_offscreen(
-            SugarloafWindowSize {
-                width: 1.0,
-                height: 1.0,
-            },
-            scale,
-            &fonts.features,
-            &font_library,
-            RootStyle::new(scale, font_size, line_height),
-        );
+        let size = SugarloafWindowSize {
+            width: 1.0,
+            height: 1.0,
+        };
+        let style = || RootStyle::new(scale, font_size, line_height);
+        let on_gpu = gpu.and_then(|layouts| {
+            Sugarloaf::new_offscreen_gpu(
+                size,
+                scale,
+                layouts,
+                &fonts.features,
+                &font_library,
+                style(),
+            )
+            .inspect_err(|err| tracing::warn!("drawing on the CPU: {err}"))
+            .ok()
+        });
+        let gpu = on_gpu.is_some();
+        let mut sugarloaf = on_gpu.unwrap_or_else(|| {
+            Sugarloaf::new_offscreen(size, scale, &fonts.features, &font_library, style())
+        });
         sugarloaf.set_background_color(Some(background(config)));
         let grid = GridRenderer::new(&sugarloaf.ctx, 1, 1);
         Self {
             sugarloaf,
+            gpu,
             grid,
             rasterizer: rio_grid::GridGlyphRasterizer::new(),
             palette: palette(config),
@@ -238,10 +293,18 @@ impl Renderer {
         terminal: &Terminal,
         id: usize,
         inputs: &Inputs<'_>,
-    ) -> Option<CpuFrame<'_>> {
+    ) -> Option<Frame<'_>> {
         let snapshot = self.snapshot(terminal)?;
         self.emit(id, &snapshot, inputs);
-        self.sugarloaf.cpu_frame()
+        if self.gpu {
+            return Some(Frame::Dmabuf(self.sugarloaf.take_dmabuf_frame()));
+        }
+        self.sugarloaf.cpu_frame().map(Frame::Cpu)
+    }
+
+    /// Whether frames come from the GPU.
+    pub fn gpu(&self) -> bool {
+        self.gpu
     }
 
     fn snapshot(&mut self, terminal: &Terminal) -> Option<Snapshot> {
@@ -701,7 +764,10 @@ mod bench {
     fn frame(render: &mut Renderer, session: &Session, inputs: &Inputs<'_>) -> Vec<u32> {
         render
             .draw(&session.terminal, 1, inputs)
-            .map(|frame| frame.pixels.to_vec())
+            .and_then(|frame| match frame {
+                Frame::Cpu(frame) => Some(frame.pixels.to_vec()),
+                Frame::Dmabuf(_) => None,
+            })
             .unwrap_or_default()
     }
 
@@ -714,7 +780,7 @@ mod bench {
         let mut config = Config::default();
         config.shell.program = Some("/bin/sleep".into());
         config.shell.args = vec!["1000".into()];
-        let mut render = Renderer::new(&config, 1.0);
+        let mut render = Renderer::new(&config, 1.0, None);
         let (cw, ch) = render.cell_size();
         let padding = [4.0, 0.0, 0.0, 6.0];
         let cols = ((w as f32 - 6.0) / cw) as usize;
@@ -753,7 +819,7 @@ mod bench {
         for (i, step) in steps.iter().enumerate() {
             parser.advance(&mut *session.terminal.lock(), step);
             let got = frame(&mut render, &session, &inputs);
-            let mut fresh = Renderer::new(&config, 1.0);
+            let mut fresh = Renderer::new(&config, 1.0, None);
             fresh.resize(w, h, padding, cols, lines);
             let want = frame(&mut fresh, &session, &inputs);
             let diff = got.iter().zip(&want).filter(|(a, b)| a != b).count();
@@ -769,7 +835,7 @@ mod bench {
         let mut config = Config::default();
         config.shell.program = Some("/bin/sleep".into());
         config.shell.args = vec!["1000".into()];
-        let mut render = Renderer::new(&config, scale);
+        let mut render = Renderer::new(&config, scale, None);
         let (cw, ch) = render.cell_size();
         let (cols, lines) = ((w as f32 / cw) as usize, (h as f32 / ch) as usize);
         render.resize(w, h, [0.0; 4], cols, lines);

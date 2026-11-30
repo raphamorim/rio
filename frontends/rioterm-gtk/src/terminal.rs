@@ -4,7 +4,7 @@
 //! theirs, and a scroll moves the textures of the rows it kept.
 
 use crate::input;
-use crate::render::{Inputs, Renderer};
+use crate::render::{Frame, Inputs, Renderer};
 use crate::session::{Formatter, SelectionKind, Session};
 use crate::shared::Shared;
 use gtk::prelude::*;
@@ -17,6 +17,16 @@ use rio_vt::crosswords::CrosswordsSize;
 use rio_vt::key::{KeyAction, Modifiers};
 use std::rc::Rc;
 
+// gtk4-rs names `Accessible` only for GTK 4.10 and later, where a widget
+// subclass must list it.
+#[cfg(feature = "gpu")]
+glib::wrapper! {
+    pub struct TerminalView(ObjectSubclass<imp::TerminalView>)
+        @extends gtk::Widget,
+        @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
+}
+
+#[cfg(not(feature = "gpu"))]
 glib::wrapper! {
     pub struct TerminalView(ObjectSubclass<imp::TerminalView>)
         @extends gtk::Widget,
@@ -472,6 +482,8 @@ mod imp {
         session: OnceCell<Session>,
         pub(super) render: RefCell<Option<Renderer>>,
         strips: RefCell<Strips>,
+        /// The GPU's last frame, shown whole. (On the CPU, `strips`.)
+        dmabuf: RefCell<Option<gdk::Texture>>,
         scale: Cell<i32>,
         allocation: Cell<(i32, i32)>,
         pixels: Cell<(u32, u32)>,
@@ -607,6 +619,19 @@ mod imp {
 
         fn snapshot(&self, snapshot: &gtk::Snapshot) {
             self.draw();
+            let scale = self.scale.get().max(1) as f32;
+            if let Some(texture) = self.dmabuf.borrow().as_ref() {
+                let width = texture.width() as f32 / scale;
+                let height = texture.height() as f32 / scale;
+                snapshot.append_texture(
+                    texture,
+                    &graphene::Rect::new(0.0, 0.0, width, height),
+                );
+                if let Some(scrollbar) = self.scrollbar.get().filter(|s| s.width() > 0) {
+                    self.obj().snapshot_child(scrollbar, snapshot);
+                }
+                return;
+            }
             let strips = self.strips.borrow();
             if strips.textures.is_empty() {
                 return;
@@ -656,7 +681,16 @@ mod imp {
             let _ = self.shared.set(shared.clone());
             let config = shared.config.borrow();
             self.hints.set_rules(&config.hints.rules);
-            let render = Renderer::new(&config, 1.0);
+            let gpu = crate::render::gpu_layouts(&config);
+            let render = Renderer::new(&config, 1.0, gpu.as_deref());
+            tracing::info!(
+                "terminal {id} draws on the {}",
+                if render.gpu() {
+                    "GPU (Vulkan, dmabuf)"
+                } else {
+                    "CPU"
+                }
+            );
             let (cell_w, cell_h) = render.cell_size();
             self.cell_size.set((cell_w, cell_h));
             let cursor = config.colors.cursor;
@@ -769,8 +803,10 @@ mod imp {
                 spans: &spans,
                 labels: &labels,
             };
-            if let Some(frame) = render.draw(&session.terminal, self.id.get(), &inputs) {
-                self.upload(&frame);
+            match render.draw(&session.terminal, self.id.get(), &inputs) {
+                Some(Frame::Cpu(frame)) => self.upload(&frame),
+                Some(Frame::Dmabuf(Some(frame))) => self.show_dmabuf(frame),
+                Some(Frame::Dmabuf(None)) | None => {}
             }
         }
 
@@ -914,6 +950,46 @@ mod imp {
             edges.push(height);
             edges
         }
+
+        /// Show a GPU frame: GTK imports the dmabuf and composites it with
+        /// no copy. The image goes back to Sugarloaf's rotation when GTK
+        /// lets go of the texture.
+        #[cfg(feature = "gpu")]
+        fn show_dmabuf(&self, frame: sugarloaf::DmabufFrame) {
+            use std::os::fd::AsRawFd;
+            let (width, height, fourcc, modifier) =
+                (frame.width, frame.height, frame.fourcc, frame.modifier);
+            let (planes, hold) = frame.into_parts();
+            let mut builder = gdk::DmabufTextureBuilder::new()
+                .set_display(&self.obj().display())
+                .set_width(width)
+                .set_height(height)
+                .set_fourcc(fourcc)
+                .set_modifier(modifier)
+                .set_n_planes(planes.len() as u32)
+                .set_premultiplied(true);
+            for (index, plane) in planes.iter().enumerate() {
+                let index = index as u32;
+                // SAFETY: the fd stays open until the release callback,
+                // which owns it.
+                builder = unsafe { builder.set_fd(index, plane.fd.as_raw_fd()) }
+                    .set_offset(index, plane.offset)
+                    .set_stride(index, plane.stride);
+            }
+            // SAFETY: the planes describe a complete image the GPU is done
+            // with, and nothing draws into it until `hold` drops.
+            let texture =
+                unsafe { builder.build_with_release_func(move || drop((planes, hold))) };
+            match texture {
+                Ok(texture) => {
+                    self.dmabuf.replace(Some(texture));
+                }
+                Err(err) => tracing::warn!("GTK refused a dmabuf frame: {err}"),
+            }
+        }
+
+        #[cfg(not(feature = "gpu"))]
+        fn show_dmabuf(&self, _frame: sugarloaf::DmabufFrame) {}
 
         fn upload(&self, frame: &CpuFrame<'_>) {
             let mut strips = self.strips.borrow_mut();
@@ -1388,7 +1464,9 @@ mod imp {
                 return glib::Propagation::Proceed;
             };
             if self.hint_mode.borrow().is_some() {
-                let ctrl = event.modifier_state().contains(gdk::ModifierType::CONTROL_MASK);
+                let ctrl = event
+                    .modifier_state()
+                    .contains(gdk::ModifierType::CONTROL_MASK);
                 return self.hint_key(session, keyval, ctrl);
             }
             let mods = event.modifier_state() & gtk::accelerator_get_default_mod_mask();

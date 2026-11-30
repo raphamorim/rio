@@ -90,6 +90,8 @@ pub fn apply(config: &Config) {
             );
             provider
         });
+        // `load_from_string` replaced it in GTK 4.12, past the 4.6 baseline.
+        #[allow(deprecated)]
         provider.load_from_data(&css);
     });
 }
