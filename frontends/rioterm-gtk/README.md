@@ -4,11 +4,14 @@ Rio as a GTK 4 / libadwaita app, an alternative to `rioterm` on Linux.
 
 - The terminal is [rio-vt](../../rio-vt), the same state machine, PTY
   driver and input encoding Rio runs.
-- It is drawn the way Rio draws it, rio-grid's cells on Sugarloaf's CPU
-  renderer, into a frame the terminal widget hands GTK as one texture per
-  row. Only the rows that changed are repainted and uploaded; when the
-  terminal scrolls, the rows it keeps are moved, in the frame and as
-  textures, rather than drawn again.
+- It is drawn the way Rio draws it, rio-grid's cells on Sugarloaf. On the
+  GPU, Vulkan draws into dmabufs GTK composites with no copy; this needs
+  GTK 4.14 or later at run time (the same binary runs on older GTK) and
+  a GPU whose dmabufs GTK imports. Otherwise, or with
+  `renderer.use-cpu = true`, Sugarloaf's CPU renderer draws a frame the
+  widget hands GTK as one texture per row: only the rows that changed are
+  repainted and uploaded, and when the terminal scrolls, the rows it keeps
+  are moved, in the frame and as textures, rather than drawn again.
 - The window is GNOME's own: `AdwApplicationWindow`, with `AdwTabBar` tabs
   that reorder, drag out into a new window or into another window, and have
   a context menu.

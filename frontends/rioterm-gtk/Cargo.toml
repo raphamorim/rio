@@ -1,6 +1,6 @@
 [package]
 name = "rioterm-gtk"
-description = "Rio terminal as a GTK 4 / libadwaita app, drawn by Sugarloaf's CPU renderer"
+description = "Rio terminal as a GTK 4 / libadwaita app, drawn by Sugarloaf"
 version.workspace = true
 authors.workspace = true
 edition.workspace = true
@@ -24,8 +24,8 @@ adw = { package = "libadwaita", version = "0.9.2", features = ["v1_1"] }
 rio-vt = { workspace = true, features = ["graphics"] }
 teletypewriter = { workspace = true }
 corcovado = { workspace = true }
-# Drawn as Rio draws it: rio-grid's cell emission into Sugarloaf's CPU
-# grid, on a frame GTK shows as a texture.
+# Drawn as Rio draws it: rio-grid's cell emission into Sugarloaf's grid,
+# on Vulkan dmabufs GTK composites (GTK 4.14+) or a CPU frame it uploads.
 rio-grid = { workspace = true }
 sugarloaf = { workspace = true }
 # Rio's config file. No window layer: GTK is the window here.
