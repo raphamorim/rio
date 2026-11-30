@@ -31,32 +31,25 @@ pub enum Frame<'a> {
 
 /// The layouts GTK can import Sugarloaf's frames in, best first, when
 /// the config leaves the renderer on the GPU (`renderer.use-cpu` off)
-/// and this GTK takes dmabufs. `None`: draw on the CPU.
+/// and the GTK it runs on takes dmabufs. `None`: draw on the CPU.
 pub fn gpu_layouts(config: &Config) -> Option<Vec<u64>> {
     if config.renderer.use_cpu {
         return None;
     }
-    #[cfg(feature = "gpu")]
-    {
-        use gtk::prelude::*;
-        let display = gtk::gdk::Display::default()?;
-        let formats = display.dmabuf_formats();
-        let layouts: Vec<u64> = (0..formats.n_formats())
-            .map(|i| formats.format(i))
-            .filter(|&(fourcc, _)| fourcc == sugarloaf::DRM_FORMAT_ARGB8888)
-            .map(|(_, modifier)| modifier)
-            .collect();
-        if layouts.is_empty() {
-            tracing::info!("GTK imports no ARGB8888 dmabuf: drawing on the CPU");
-            return None;
-        }
-        Some(layouts)
+    let display = gtk::gdk::Display::default()?;
+    let Some(layouts) =
+        crate::dmabuf::modifiers(&display, sugarloaf::DRM_FORMAT_ARGB8888)
+    else {
+        tracing::info!(
+            "GTK is older than 4.14, with no dmabuf textures: drawing on the CPU"
+        );
+        return None;
+    };
+    if layouts.is_empty() {
+        tracing::info!("GTK imports no ARGB8888 dmabuf: drawing on the CPU");
+        return None;
     }
-    #[cfg(not(feature = "gpu"))]
-    {
-        tracing::info!("built without the `gpu` feature: drawing on the CPU");
-        None
-    }
+    Some(layouts)
 }
 
 /// A highlighted run on a visible row: `line`, columns `lo..=hi`.

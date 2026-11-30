@@ -17,16 +17,6 @@ use rio_vt::crosswords::CrosswordsSize;
 use rio_vt::key::{KeyAction, Modifiers};
 use std::rc::Rc;
 
-// gtk4-rs names `Accessible` only for GTK 4.10 and later, where a widget
-// subclass must list it.
-#[cfg(feature = "gpu")]
-glib::wrapper! {
-    pub struct TerminalView(ObjectSubclass<imp::TerminalView>)
-        @extends gtk::Widget,
-        @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
-}
-
-#[cfg(not(feature = "gpu"))]
 glib::wrapper! {
     pub struct TerminalView(ObjectSubclass<imp::TerminalView>)
         @extends gtk::Widget,
@@ -485,7 +475,6 @@ mod imp {
         /// The GPU's last frame, shown whole. (On the CPU, `strips`.)
         dmabuf: RefCell<Option<gdk::Texture>>,
         /// GTK refused a GPU frame: this terminal is going to the CPU.
-        #[cfg(feature = "gpu")]
         gpu_refused: Cell<bool>,
         scale: Cell<i32>,
         allocation: Cell<(i32, i32)>,
@@ -954,48 +943,13 @@ mod imp {
             edges
         }
 
-        /// Show a GPU frame: GTK imports the dmabuf and composites it with
-        /// no copy. The image goes back to Sugarloaf's rotation when GTK
-        /// lets go of the texture.
-        #[cfg(feature = "gpu")]
+        /// Show a GPU frame: GTK composites the dmabuf with no copy.
         fn show_dmabuf(&self, frame: sugarloaf::DmabufFrame) {
-            use std::os::fd::AsRawFd;
-            let (width, height, fourcc, modifier) =
-                (frame.width, frame.height, frame.fourcc, frame.modifier);
-            let (planes, hold) = frame.into_parts();
-            let mut builder = gdk::DmabufTextureBuilder::new()
-                .set_display(&self.obj().display())
-                .set_width(width)
-                .set_height(height)
-                .set_fourcc(fourcc)
-                .set_modifier(modifier)
-                .set_n_planes(planes.len() as u32)
-                .set_premultiplied(true);
-            for (index, plane) in planes.iter().enumerate() {
-                let index = index as u32;
-                // SAFETY: the fd stays open until the release callback,
-                // which owns it.
-                builder = unsafe { builder.set_fd(index, plane.fd.as_raw_fd()) }
-                    .set_offset(index, plane.offset)
-                    .set_stride(index, plane.stride);
-            }
-            // GTK calls the release function only for a texture it made:
-            // on a refusal, the fds and the image come back here instead.
-            let kept = std::sync::Arc::new(std::sync::Mutex::new(Some((planes, hold))));
-            let release = kept.clone();
-            // SAFETY: the planes describe a complete image the GPU is done
-            // with, and nothing draws into it until `hold` drops.
-            let texture = unsafe {
-                builder.build_with_release_func(move || {
-                    drop(release.lock().ok().and_then(|mut kept| kept.take()))
-                })
-            };
-            match texture {
+            match crate::dmabuf::texture(&self.obj().display(), frame) {
                 Ok(texture) => {
                     self.dmabuf.replace(Some(texture));
                 }
                 Err(err) => {
-                    drop(kept.lock().ok().and_then(|mut kept| kept.take()));
                     if !self.gpu_refused.replace(true) {
                         tracing::warn!(
                             "GTK refused a dmabuf frame ({err}): drawing on the CPU"
@@ -1009,7 +963,6 @@ mod imp {
         }
 
         /// Swap the GPU renderer for a CPU one, after GTK refused a frame.
-        #[cfg(feature = "gpu")]
         fn fall_back_to_cpu(&self) {
             let Some(shared) = self.shared.get() else {
                 return;
@@ -1021,9 +974,6 @@ mod imp {
             self.relayout();
             self.obj().queue_draw();
         }
-
-        #[cfg(not(feature = "gpu"))]
-        fn show_dmabuf(&self, _frame: sugarloaf::DmabufFrame) {}
 
         fn upload(&self, frame: &CpuFrame<'_>) {
             let mut strips = self.strips.borrow_mut();

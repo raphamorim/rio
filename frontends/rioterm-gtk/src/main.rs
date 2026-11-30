@@ -9,6 +9,7 @@
 mod bindings;
 mod config;
 mod dialog;
+mod dmabuf;
 mod hints;
 mod input;
 mod panes;
