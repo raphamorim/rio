@@ -66,6 +66,21 @@ impl Context<'_> {
         }
     }
 
+    /// A Vulkan context drawing into dmabufs instead of a window (see
+    /// [`vulkan::VulkanContext::new_offscreen`]).
+    #[cfg(target_os = "linux")]
+    pub fn new_offscreen_gpu<'a>(
+        size: SugarloafWindowSize,
+        scale: f32,
+        modifiers: &[u64],
+    ) -> Result<Context<'a>, String> {
+        Ok(Context {
+            inner: ContextType::Vulkan(vulkan::VulkanContext::new_offscreen(
+                size, scale, modifiers,
+            )?),
+        })
+    }
+
     #[inline]
     pub fn scale(&self) -> f32 {
         match &self.inner {

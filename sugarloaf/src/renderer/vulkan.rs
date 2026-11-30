@@ -708,6 +708,34 @@ pub fn cmd_release_image_to_present(
     }
 }
 
+/// Free helper: the post-rendering barrier for an offscreen context's
+/// image, handed to the host instead of presented: done drawing, in
+/// `GENERAL` layout, and released from this queue `from` to the host
+/// `to` (`QUEUE_FAMILY_FOREIGN_EXT` / `QUEUE_FAMILY_EXTERNAL`).
+pub fn cmd_release_image_to_host(
+    device: &ash::Device,
+    cmd: vk::CommandBuffer,
+    image: vk::Image,
+    (from, to): (u32, u32),
+) {
+    unsafe {
+        let barrier = vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+            .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::BOTTOM_OF_PIPE)
+            .dst_access_mask(vk::AccessFlags2::empty())
+            .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .new_layout(vk::ImageLayout::GENERAL)
+            .src_queue_family_index(from)
+            .dst_queue_family_index(to)
+            .image(image)
+            .subresource_range(color_subresource_range());
+        let barriers = [barrier];
+        let dep = vk::DependencyInfo::default().image_memory_barriers(&barriers);
+        device.cmd_pipeline_barrier2(cmd, &dep);
+    }
+}
+
 /// Free helper: build a `RenderingInfo` clearing the swapchain image to
 /// `clear_color`. Caller wraps draws between `cmd_begin_rendering` and
 /// `cmd_end_rendering` using this.

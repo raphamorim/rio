@@ -258,6 +258,42 @@ impl Sugarloaf<'_> {
         Self::with_context(ctx, Colorspace::Srgb, font_features, font_library, layout)
     }
 
+    /// A Sugarloaf on the Vulkan backend that draws into dmabufs instead
+    /// of a window, for a host that composites each frame itself, such
+    /// as a GTK widget: after rendering, take the frame with
+    /// [`Sugarloaf::take_dmabuf_frame`]. `modifiers` are the layouts the
+    /// host imports `DRM_FORMAT_ARGB8888` in, best first (empty: linear
+    /// only). An error when there is no Vulkan device that exports
+    /// dmabufs, so the host can fall back to [`Sugarloaf::new_offscreen`].
+    #[cfg(target_os = "linux")]
+    pub fn new_offscreen_gpu<'a>(
+        size: SugarloafWindowSize,
+        scale: f32,
+        modifiers: &[u64],
+        font_features: &Option<Vec<String>>,
+        font_library: &FontLibrary,
+        layout: RootStyle,
+    ) -> Result<Sugarloaf<'a>, String> {
+        let ctx = Context::new_offscreen_gpu(size, scale, modifiers)?;
+        Ok(Self::with_context(
+            ctx,
+            Colorspace::Srgb,
+            font_features,
+            font_library,
+            layout,
+        ))
+    }
+
+    /// The frame last drawn by a [`Sugarloaf::new_offscreen_gpu`], once:
+    /// `None` when nothing new was drawn, or for any other backend.
+    #[cfg(target_os = "linux")]
+    pub fn take_dmabuf_frame(&mut self) -> Option<crate::context::vulkan::DmabufFrame> {
+        match &mut self.ctx.inner {
+            crate::context::ContextType::Vulkan(ctx) => ctx.take_dmabuf_frame(),
+            _ => None,
+        }
+    }
+
     /// The frame last drawn by an offscreen Sugarloaf (see
     /// [`Sugarloaf::new_offscreen`]); `None` for one drawing into a window.
     pub fn cpu_frame(&self) -> Option<crate::context::cpu::CpuFrame<'_>> {
@@ -1160,7 +1196,12 @@ impl Sugarloaf<'_> {
         unsafe {
             device.cmd_end_rendering(cmd);
         }
-        vkr::cmd_release_image_to_present(&device, cmd, frame.image);
+        match ctx.offscreen_release() {
+            Some(families) => {
+                vkr::cmd_release_image_to_host(&device, cmd, frame.image, families)
+            }
+            None => vkr::cmd_release_image_to_present(&device, cmd, frame.image),
+        }
 
         ctx.present_frame(frame);
 
