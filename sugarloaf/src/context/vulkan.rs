@@ -1997,12 +1997,10 @@ impl Drop for VulkanContext {
 fn pipeline_cache_path() -> Option<std::path::PathBuf> {
     let dir = if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME") {
         std::path::PathBuf::from(xdg)
-    } else if let Some(home) = std::env::var_os("HOME") {
-        let mut p = std::path::PathBuf::from(home);
+    } else {
+        let mut p = std::path::PathBuf::from(std::env::var_os("HOME")?);
         p.push(".cache");
         p
-    } else {
-        return None;
     };
     Some(dir.join("rio").join("sugarloaf-vulkan.cache"))
 }
