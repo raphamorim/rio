@@ -484,6 +484,9 @@ mod imp {
         strips: RefCell<Strips>,
         /// The GPU's last frame, shown whole. (On the CPU, `strips`.)
         dmabuf: RefCell<Option<gdk::Texture>>,
+        /// GTK refused a GPU frame: this terminal is going to the CPU.
+        #[cfg(feature = "gpu")]
+        gpu_refused: Cell<bool>,
         scale: Cell<i32>,
         allocation: Cell<(i32, i32)>,
         pixels: Cell<(u32, u32)>,
@@ -976,16 +979,47 @@ mod imp {
                     .set_offset(index, plane.offset)
                     .set_stride(index, plane.stride);
             }
+            // GTK calls the release function only for a texture it made:
+            // on a refusal, the fds and the image come back here instead.
+            let kept = std::sync::Arc::new(std::sync::Mutex::new(Some((planes, hold))));
+            let release = kept.clone();
             // SAFETY: the planes describe a complete image the GPU is done
             // with, and nothing draws into it until `hold` drops.
-            let texture =
-                unsafe { builder.build_with_release_func(move || drop((planes, hold))) };
+            let texture = unsafe {
+                builder.build_with_release_func(move || {
+                    drop(release.lock().ok().and_then(|mut kept| kept.take()))
+                })
+            };
             match texture {
                 Ok(texture) => {
                     self.dmabuf.replace(Some(texture));
                 }
-                Err(err) => tracing::warn!("GTK refused a dmabuf frame: {err}"),
+                Err(err) => {
+                    drop(kept.lock().ok().and_then(|mut kept| kept.take()));
+                    if !self.gpu_refused.replace(true) {
+                        tracing::warn!(
+                            "GTK refused a dmabuf frame ({err}): drawing on the CPU"
+                        );
+                        // Not from here: the renderer is borrowed, mid-snapshot.
+                        let obj = self.obj().clone();
+                        glib::idle_add_local_once(move || obj.imp().fall_back_to_cpu());
+                    }
+                }
             }
+        }
+
+        /// Swap the GPU renderer for a CPU one, after GTK refused a frame.
+        #[cfg(feature = "gpu")]
+        fn fall_back_to_cpu(&self) {
+            let Some(shared) = self.shared.get() else {
+                return;
+            };
+            let scale = self.scale.get().max(1) as f32;
+            let render = Renderer::new(&shared.config.borrow(), scale, None);
+            self.render.replace(Some(render));
+            self.dmabuf.replace(None);
+            self.relayout();
+            self.obj().queue_draw();
         }
 
         #[cfg(not(feature = "gpu"))]

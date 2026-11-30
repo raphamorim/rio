@@ -89,13 +89,17 @@ builds:
     builder: rust
     command: build
     binary: rioterm-gtk
-    flags: [--release, -p=rioterm-gtk]
+    # Ubuntu 22.04's GTK is 4.6: the GPU path (`gpu`, GTK 4.14) is left
+    # out, and the package draws on the CPU.
+    flags: [--release, -p=rioterm-gtk, --no-default-features]
     targets: [aarch64-unknown-linux-gnu]
   - id: linux-x64-gtk
     builder: rust
     command: build
     binary: rioterm-gtk
-    flags: [--release, -p=rioterm-gtk]
+    # Ubuntu 22.04's GTK is 4.6: the GPU path (`gpu`, GTK 4.14) is left
+    # out, and the package draws on the CPU.
+    flags: [--release, -p=rioterm-gtk, --no-default-features]
     targets: [x86_64-unknown-linux-gnu]
 release:
   make_latest: "{{ if .IsNightly }}false{{ else }}true{{ end }}"
