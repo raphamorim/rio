@@ -48,6 +48,50 @@ pub struct Parser {
     /// to fit the largest non-ASCII ground-state chunk seen so far; empty
     /// in steady state when sessions are pure ASCII.
     decode_buf: Vec<u32>,
+    /// Bytes the string the parser is in (see [`Parser::open_string`])
+    /// has taken since its introducer.
+    string_len: usize,
+}
+
+/// A kind of string sequence: one that runs until a terminator, so can
+/// be any length (an image, a clipboard copy), or never end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StringKind {
+    Osc,
+    /// A DCS whose payload goes to the handler (sixel, XTGETTCAP…).
+    Dcs,
+    /// A DCS the parser ignores the payload of (a malformed header).
+    IgnoredDcs,
+    Apc,
+    Sos,
+    Pm,
+}
+
+impl StringKind {
+    /// Where the rest of a string of this kind, open before `bytes`, ends
+    /// in them, as the parser ends it: `Some(i)` when `bytes[i..]` is what
+    /// follows. A BEL (OSC, APC, SOS, PM) or an 8-bit ST (a DCS) is part
+    /// of the string; an ESC, CAN or SUB ends it and is parsed after it.
+    /// None: it goes on past `bytes`.
+    pub fn end(self, bytes: &[u8]) -> Option<usize> {
+        bytes
+            .iter()
+            .enumerate()
+            .find_map(|(i, &b)| match (self, b) {
+                (_, 0x18 | 0x1A | 0x1B) => Some(i),
+                (Self::Osc | Self::Apc | Self::Sos | Self::Pm, 0x07) => Some(i + 1),
+                (Self::Dcs, 0x9C) => Some(i + 1),
+                _ => None,
+            })
+    }
+}
+
+/// The string the parser is in the middle of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpenString {
+    pub kind: StringKind,
+    /// Bytes it has taken since its introducer.
+    pub len: usize,
 }
 
 /// OSC accumulator with a fixed-size inline buffer and a heap fallback.
@@ -184,6 +228,40 @@ impl Parser {
         self.state == State::Ground && self.partial_utf8_len == 0
     }
 
+    /// The string (OSC, DCS, APC, SOS or PM) the input so far ends in,
+    /// if it ends in one: the one sequence that can stay open for any
+    /// length of input (an escape sequence ends within a few bytes).
+    pub fn open_string(&self) -> Option<OpenString> {
+        let kind = match self.state {
+            State::OscString => StringKind::Osc,
+            State::DcsPassthrough => StringKind::Dcs,
+            State::DcsIgnore => StringKind::IgnoredDcs,
+            State::ApcString => StringKind::Apc,
+            State::SosString => StringKind::Sos,
+            State::PmString => StringKind::Pm,
+            _ => return None,
+        };
+        Some(OpenString {
+            kind,
+            len: self.string_len,
+        })
+    }
+
+    /// Drop the string the parser is in without acting on it: back
+    /// between sequences, as if it had never begun. The parser's own part;
+    /// see `Processor::abort_string` for the performer's. The rest of it,
+    /// still to come, is the caller's to skip ([`StringKind::end`]):
+    /// parsed from here it is text.
+    pub fn abort_string(&mut self) -> Option<StringKind> {
+        let kind = self.open_string()?.kind;
+        self.osc_raw.clear();
+        self.osc_num_params = 0;
+        self.reset_params();
+        self.string_len = 0;
+        self.state = State::Ground;
+        Some(kind)
+    }
+
     #[inline]
     fn params(&self) -> &Params {
         &self.params
@@ -213,27 +291,52 @@ impl Parser {
                     i += self.advance_csi_param_run(performer, &bytes[i..])
                 }
                 State::OscString => {
-                    i += self.advance_osc_string_run(performer, &bytes[i..])
+                    let n = self.advance_osc_string_run(performer, &bytes[i..]);
+                    self.count_string(State::OscString, n);
+                    i += n;
                 }
                 State::ApcString => {
-                    i += self.advance_apc_string_run(performer, &bytes[i..])
+                    let n = self.advance_apc_string_run(performer, &bytes[i..]);
+                    self.count_string(State::ApcString, n);
+                    i += n;
                 }
                 State::SosString => {
-                    i += self.advance_sos_string_run(performer, &bytes[i..])
+                    let n = self.advance_sos_string_run(performer, &bytes[i..]);
+                    self.count_string(State::SosString, n);
+                    i += n;
                 }
                 State::PmString => {
-                    i += self.advance_pm_string_run(performer, &bytes[i..])
+                    let n = self.advance_pm_string_run(performer, &bytes[i..]);
+                    self.count_string(State::PmString, n);
+                    i += n;
                 }
                 State::DcsPassthrough => {
-                    i += self.advance_dcs_passthrough_run(performer, &bytes[i..])
+                    let n = self.advance_dcs_passthrough_run(performer, &bytes[i..]);
+                    self.count_string(State::DcsPassthrough, n);
+                    i += n;
                 }
-                _ => {
+                was => {
                     // Inlining it results in worse codegen.
                     let byte = bytes[i];
                     self.change_state(performer, byte);
                     i += 1;
+                    // Every string begins here (from its introducer).
+                    if self.state != was {
+                        self.string_len = 0;
+                    } else if was == State::DcsIgnore {
+                        self.string_len += 1;
+                    }
                 }
             }
+        }
+    }
+
+    /// `n` more bytes of input, taken in string state `state`: counted if
+    /// they didn't end it.
+    #[inline(always)]
+    fn count_string(&mut self, state: State, n: usize) {
+        if self.state == state {
+            self.string_len += n;
         }
     }
 

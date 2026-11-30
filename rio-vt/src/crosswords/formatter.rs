@@ -1944,6 +1944,115 @@ mod snapshot_tests {
     }
 
     #[test]
+    fn only_a_string_is_an_open_string() {
+        use crate::performer::parser::{OpenString, StringKind};
+        let mut p = Processor::default();
+        let mut t = T::new(10, 3);
+        let mut at = |p: &mut Processor, bytes: &[u8]| {
+            p.advance(&mut t.term, bytes);
+            p.open_string()
+        };
+        // An escape sequence, a character split: not strings.
+        assert_eq!(at(&mut p, b"text\x1b[3"), None);
+        assert_eq!(at(&mut p, b"1m\xe7"), None);
+        assert!(!p.is_ground());
+        assert_eq!(at(&mut p, b"\x95\x8c"), None);
+        // Each kind, counted from its introducer, across reads.
+        let osc = |len| {
+            Some(OpenString {
+                kind: StringKind::Osc,
+                len,
+            })
+        };
+        assert_eq!(at(&mut p, b"\x1b]"), osc(0));
+        assert_eq!(at(&mut p, b"52;c;"), osc(5));
+        assert_eq!(at(&mut p, b"QUJD"), osc(9));
+        assert_eq!(at(&mut p, b"\x07\x1b]2;x"), osc(3), "a new one starts over");
+        assert_eq!(at(&mut p, b"\x1b\\"), None);
+        let mut kind = |p: &mut Processor, bytes: &[u8]| {
+            p.advance(&mut t.term, bytes);
+            p.open_string().map(|o| o.kind)
+        };
+        assert_eq!(kind(&mut p, b"\x1bPq#0~~"), Some(StringKind::Dcs));
+        assert_eq!(p.open_string().unwrap().len, 4);
+        assert_eq!(
+            kind(&mut p, b"\x1b\\\x1bP1<x"),
+            Some(StringKind::IgnoredDcs)
+        );
+        assert_eq!(kind(&mut p, b"\x1b\\\x1b_Gi=1;"), Some(StringKind::Apc));
+        assert_eq!(kind(&mut p, b"\x1b\\\x1bXsos"), Some(StringKind::Sos));
+        assert_eq!(kind(&mut p, b"\x1b\\\x1b^pm"), Some(StringKind::Pm));
+        assert_eq!(kind(&mut p, b"\x18"), None);
+    }
+
+    #[test]
+    fn a_string_ends_where_the_parser_ends_it() {
+        use crate::performer::parser::StringKind::*;
+        for kind in [Osc, Apc, Sos, Pm] {
+            assert_eq!(kind.end(b"ab\x07cd"), Some(3), "{kind:?}");
+            assert_eq!(kind.end(b"ab\x9ccd"), None, "{kind:?}");
+        }
+        assert_eq!(Dcs.end(b"ab\x07\x9ccd"), Some(4));
+        assert_eq!(IgnoredDcs.end(b"ab\x07\x9ccd"), None);
+        for kind in [Osc, Dcs, IgnoredDcs, Apc, Sos, Pm] {
+            for end in [0x18u8, 0x1A, 0x1B] {
+                assert_eq!(kind.end(&[b'a', end, b'b']), Some(1), "{kind:?} {end}");
+            }
+        }
+        // And the parser agrees: what follows is parsed the same either way.
+        for (open, rest) in [
+            (&b"\x1b]2;"[..], &b"t\x07x"[..]),
+            (b"\x1bPq", b"#0\x07~\x9cx"),
+            (b"\x1bP1<", b"\x9c\x07\x1b[1mx"),
+            (b"\x1b_G", b"\x9cx\x18y"),
+        ] {
+            let mut p = Processor::default();
+            let mut t = T::new(10, 3);
+            p.advance(&mut t.term, open);
+            let kind = p.open_string().unwrap().kind;
+            let end = kind.end(rest).unwrap();
+            p.advance(&mut t.term, &rest[..end]);
+            // Ended by a byte of its own, or still in it before the one
+            // that ends it.
+            let at_end =
+                p.open_string().is_some() && matches!(rest[end], 0x18 | 0x1A | 0x1B);
+            assert!(p.is_ground() || at_end, "{open:?}");
+            let mut q = Processor::default();
+            let mut u = T::new(10, 3);
+            p.advance(&mut t.term, &rest[end..]);
+            q.advance(&mut u.term, &rest[end..]);
+            assert_eq!(
+                t.term.format(FormatOptions::plain()),
+                u.term.format(FormatOptions::plain()),
+                "{open:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_aborted_string_does_nothing() {
+        let mut p = Processor::default();
+        let mut t = T::new(10, 3);
+        assert_eq!(p.abort_string(&mut t.term), None, "nothing open");
+        p.advance(&mut t.term, b"a\x1b]2;half a title");
+        assert_eq!(
+            p.abort_string(&mut t.term),
+            Some(crate::performer::parser::StringKind::Osc)
+        );
+        assert!(p.is_ground() && p.open_string().is_none());
+        assert_eq!(t.term.title, "");
+        // A sixel: its parser in the terminal goes too, so nothing is drawn.
+        p.advance(&mut t.term, b"\x1bPq#0;2;0;0;0#0~~~~");
+        assert!(t.term.graphics.sixel_parser.is_some());
+        p.abort_string(&mut t.term);
+        assert!(t.term.graphics.sixel_parser.is_none());
+        // What comes next is parsed as from scratch.
+        p.advance(&mut t.term, b"b\x1b]2;whole\x07");
+        assert_eq!(t.term.title, "whole");
+        assert!(t.term.format(FormatOptions::plain()).starts_with("ab"));
+    }
+
+    #[test]
     fn rep_repeats_the_character_from_before_a_checkpoint() {
         let mut a = T::new(20, 3);
         a.feed(b"abc");
