@@ -13,8 +13,8 @@ Rio as a GTK 4 / libadwaita app, an alternative to `rioterm` on Linux.
   that reorder, drag out into a new window or into another window, and have
   a context menu.
 - Shells start with Rio's shell integration (`shell-integration`): the
-  working directory follows `cd` (OSC 7), and zsh and fish mark prompts
-  and commands (OSC 133), which `notify-on-command-finish` uses.
+  working directory follows `cd` (OSC 7), and zsh, fish and bash mark
+  prompts and commands (OSC 133), which `notify-on-command-finish` uses.
 - Images show as in Rio: kitty graphics (with virtual placements),
   sixel and iTerm2 inline images.
 - Settings come from Rio's config file and apply as soon as it is saved:

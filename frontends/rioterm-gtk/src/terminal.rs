@@ -186,7 +186,16 @@ impl TerminalView {
             },
         );
         let title = if title.trim().is_empty() {
-            config.title.placeholder.clone().unwrap_or_default()
+            // Rio's default placeholder, ▲, is an icon in Rio's own tab
+            // bar; as a GNOME tab or window title it reads as broken, so
+            // the app's name stands in for it. One the user set is kept.
+            let default = rio_backend::config::defaults::default_title_placeholder();
+            config
+                .title
+                .placeholder
+                .clone()
+                .filter(|placeholder| Some(placeholder) != default.as_ref())
+                .unwrap_or_else(|| String::from("Rio"))
         } else {
             title
         };
