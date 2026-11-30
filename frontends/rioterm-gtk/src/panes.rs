@@ -93,6 +93,7 @@ pub fn split(view: &TerminalView, new: &TerminalView, orientation: gtk::Orientat
         _ => view.height(),
     };
     let paned = gtk::Paned::new(orientation);
+    paned.add_css_class("rio-split");
     paned.set_shrink_start_child(false);
     paned.set_shrink_end_child(false);
     replace(view.upcast_ref(), paned.upcast_ref());

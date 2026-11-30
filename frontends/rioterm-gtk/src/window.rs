@@ -15,6 +15,7 @@ use std::rc::Rc;
 /// ctrl keys stay the program's.
 const SHORTCUTS: &[(&str, &[&str])] = &[
     ("app.new-window", &["<Ctrl><Shift>n"]),
+    ("app.quit", &["<Ctrl><Shift>q"]),
     ("win.new-tab", &["<Ctrl><Shift>t"]),
     ("win.close", &["<Ctrl><Shift>w"]),
     ("win.split-right", &["<Ctrl><Shift>r"]),
@@ -49,15 +50,27 @@ const SHORTCUTS: &[(&str, &[&str])] = &[
 
 /// The app's actions and shortcuts, once at startup.
 pub fn install(app: &adw::Application) {
-    let css = gtk::CssProvider::new();
-    css.load_from_data("window.rio-translucent { background-color: transparent; }");
-    if let Some(display) = gtk::gdk::Display::default() {
-        gtk::style_context_add_provider_for_display(
-            &display,
-            &css,
-            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
-        );
-    }
+    let about = gio::ActionEntry::builder("about")
+        .activate(|app: &adw::Application, _, _| {
+            let dialog = gtk::AboutDialog::builder()
+                .program_name("Rio")
+                .version(env!("CARGO_PKG_VERSION"))
+                .comments("A hardware-accelerated terminal, on GTK")
+                .website("https://rioterm.com")
+                .license_type(gtk::License::MitX11)
+                .modal(true)
+                .build();
+            // Only when installed: a missing icon draws as a broken image.
+            let icon = "com.rioterm.RioGtk";
+            let installed = gtk::gdk::Display::default()
+                .is_some_and(|d| gtk::IconTheme::for_display(&d).has_icon(icon));
+            if installed {
+                dialog.set_logo_icon_name(Some(icon));
+            }
+            dialog.set_transient_for(app.active_window().as_ref());
+            dialog.present();
+        })
+        .build();
     let new_window = gio::ActionEntry::builder("new-window")
         .activate(|app: &adw::Application, _, _| app.activate())
         .build();
@@ -68,7 +81,7 @@ pub fn install(app: &adw::Application) {
             }
         })
         .build();
-    app.add_action_entries([new_window, quit]);
+    app.add_action_entries([new_window, quit, about]);
 }
 
 /// The shortcuts, less those the config binds to something else.
@@ -135,34 +148,101 @@ impl Window {
     fn build(app: &adw::Application, shared: &Rc<Shared>) -> adw::TabView {
         let tabs = adw::TabView::new();
 
-        let new_tab = gtk::Button::from_icon_name("tab-new-symbolic");
-        new_tab.set_tooltip_text(Some("New Tab"));
-        new_tab.set_action_name(Some("win.new-tab"));
+        // Click for a tab; the arrow for a window or a split.
+        let new_tab = adw::SplitButton::builder()
+            .icon_name("tab-new-symbolic")
+            .tooltip_text("New Tab")
+            .action_name("win.new-tab")
+            .menu_model(&new_menu())
+            .valign(gtk::Align::Center)
+            // A click mustn't take the keyboard from the terminal.
+            .can_focus(false)
+            .focus_on_click(false)
+            .build();
         new_tab.add_css_class("flat");
-        // Always shown, so the tabs and the new tab button are where the
-        // user looks for them even with one tab open.
         let config = shared.config.borrow();
         let tab_bar = adw::TabBar::builder()
             .view(&tabs)
             .autohide(config.navigation.hide_if_single)
-            .end_action_widget(&new_tab)
+            .hexpand(true)
+            .valign(gtk::Align::Center)
             .build();
+        // A lone tab has no close button: closing it would close the window.
+        tabs.connect_n_pages_notify(glib::clone!(
+            #[weak]
+            tab_bar,
+            move |tabs| {
+                if tabs.n_pages() == 1 {
+                    tab_bar.add_css_class("rio-single-tab");
+                } else {
+                    tab_bar.remove_css_class("rio-single-tab");
+                }
+            }
+        ));
 
         let search = SearchUi::new(&tabs);
+        // Search floats over the terminal's top right corner.
+        let overlay = gtk::Overlay::new();
+        overlay.set_child(Some(&tabs));
+        search.bar.set_halign(gtk::Align::End);
+        search.bar.set_valign(gtk::Align::Start);
+        overlay.add_overlay(&search.bar);
 
         let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
         let decorations = config.window.decorations;
-        if decorations != Decorations::Disabled {
-            let header = adw::HeaderBar::new();
-            if decorations == Decorations::Buttonless {
-                header.set_show_start_title_buttons(false);
-                header.set_show_end_title_buttons(false);
+        let mut header_title: Option<adw::WindowTitle> = None;
+        if decorations == Decorations::Disabled {
+            // No titlebar: the tabs get a bar of their own.
+            tab_bar.set_end_action_widget(Some(&new_tab));
+            tab_bar.add_css_class("rio-tabs");
+            content.append(&tab_bar);
+        } else {
+            // One compact titlebar, laid out by hand: AdwHeaderBar centers
+            // its title widget, which pushed the tabs away from the left.
+            //   [controls] [+|v] [tabs ...........] [menu] [controls]
+            // With a single tab the tab bar collapses and the window title
+            // shows, centered on the whole titlebar.
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+            row.add_css_class("rio-header");
+            let buttons = decorations != Decorations::Buttonless;
+            if buttons {
+                row.append(&window_controls(gtk::PackType::Start));
             }
-            content.append(&header);
+            row.append(&new_tab);
+            row.append(&tab_bar);
+            let menu = gtk::MenuButton::builder()
+                .icon_name("open-menu-symbolic")
+                .menu_model(&main_menu())
+                .tooltip_text("Main Menu")
+                .primary(true)
+                .valign(gtk::Align::Center)
+                .can_focus(false)
+                .build();
+            menu.add_css_class("flat");
+            row.append(&menu);
+            if buttons {
+                row.append(&window_controls(gtk::PackType::End));
+            }
+
+            let title = adw::WindowTitle::new("Rio", "");
+            title.set_halign(gtk::Align::Center);
+            title.set_can_target(false);
+            title.set_visible(!tab_bar.is_tabs_revealed());
+            tab_bar.connect_tabs_revealed_notify(glib::clone!(
+                #[weak]
+                title,
+                move |bar| title.set_visible(!bar.is_tabs_revealed())
+            ));
+            let header = gtk::Overlay::new();
+            header.set_child(Some(&row));
+            header.add_overlay(&title);
+            let handle = gtk::WindowHandle::new();
+            handle.set_child(Some(&header));
+            content.append(&handle);
+            header_title = Some(title);
         }
-        content.append(&tab_bar);
-        content.append(&search.bar);
-        content.append(&tabs);
+        overlay.set_vexpand(true);
+        content.append(&overlay);
 
         let window = adw::ApplicationWindow::builder()
             .application(app)
@@ -171,6 +251,13 @@ impl Window {
             .build();
         if config.window.opacity < 1.0 {
             window.add_css_class("rio-translucent");
+        }
+        // With a single tab the header shows the window's title.
+        if let Some(title) = &header_title {
+            window
+                .bind_property("title", title, "title")
+                .sync_create()
+                .build();
         }
         drop(config);
         // Natural size: the terminal's own (80x24 cells).
@@ -605,8 +692,11 @@ impl SearchUi {
         older.set_tooltip_text(Some("Previous Match"));
         let newer = gtk::Button::from_icon_name("go-down-symbolic");
         newer.set_tooltip_text(Some("Next Match"));
-        let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        row.set_width_request(360);
+        for button in [&older, &newer] {
+            button.add_css_class("flat");
+            button.add_css_class("circular");
+        }
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         row.append(&entry);
         row.append(&count);
         row.append(&older);
@@ -614,6 +704,7 @@ impl SearchUi {
         let bar = gtk::SearchBar::builder()
             .child(&row)
             .show_close_button(true)
+            .css_classes(["rio-search"])
             .build();
         bar.connect_entry(&entry);
         let ui = SearchUi {
@@ -717,6 +808,53 @@ impl SearchUi {
             self.run(None);
         }
     }
+}
+
+/// The window's minimize/maximize/close buttons on one side, as the
+/// desktop lays them out; hidden when it puts none there.
+fn window_controls(side: gtk::PackType) -> gtk::WindowControls {
+    let controls = gtk::WindowControls::new(side);
+    controls.set_valign(gtk::Align::Center);
+    controls
+        .bind_property("empty", &controls, "visible")
+        .invert_boolean()
+        .sync_create()
+        .build();
+    controls
+}
+
+/// The new tab button's arrow.
+fn new_menu() -> gio::Menu {
+    let menu = gio::Menu::new();
+    menu.append(Some("New Window"), Some("app.new-window"));
+    let split = gio::Menu::new();
+    split.append(Some("Split Right"), Some("win.split-right"));
+    split.append(Some("Split Down"), Some("win.split-down"));
+    menu.append_section(None, &split);
+    menu
+}
+
+/// The header bar's menu.
+fn main_menu() -> gio::Menu {
+    let menu = gio::Menu::new();
+    let new = gio::Menu::new();
+    new.append(Some("New Window"), Some("app.new-window"));
+    new.append(Some("New Tab"), Some("win.new-tab"));
+    menu.append_section(None, &new);
+    let split = gio::Menu::new();
+    split.append(Some("Split Right"), Some("win.split-right"));
+    split.append(Some("Split Down"), Some("win.split-down"));
+    menu.append_section(None, &split);
+    let view = gio::Menu::new();
+    view.append(Some("Find…"), Some("win.find"));
+    view.append(Some("Fullscreen"), Some("win.fullscreen"));
+    menu.append_section(None, &view);
+    let app = gio::Menu::new();
+    app.append(Some("Edit Config"), Some("win.open-config"));
+    app.append(Some("About Rio"), Some("app.about"));
+    app.append(Some("Quit"), Some("app.quit"));
+    menu.append_section(None, &app);
+    menu
 }
 
 fn tab_menu() -> gio::Menu {

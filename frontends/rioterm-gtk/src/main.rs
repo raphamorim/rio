@@ -15,6 +15,7 @@ mod panes;
 mod render;
 mod session;
 mod shared;
+mod style;
 mod terminal;
 mod vi;
 mod window;

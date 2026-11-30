@@ -70,6 +70,7 @@ impl Shared {
             }
         });
         shared.apply_shortcuts();
+        crate::style::apply(&shared.config.borrow());
         let monitor = crate::config::watch(&shared);
         shared.monitor.replace(monitor);
         shared
@@ -118,6 +119,7 @@ impl Shared {
     }
 
     fn apply(&self) {
+        crate::style::apply(&self.config.borrow());
         let views: Vec<TerminalView> = self
             .views
             .borrow()
