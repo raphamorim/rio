@@ -50,8 +50,10 @@ graphics = ["rio-vt/graphics"]
 # Rio's window layer (rio-window, a winit fork). Pulls in the window types
 # and bridges the core's WindowId to rio-window at the frontend boundary.
 rio-window = ["dep:rio-window", "rio-vt/rio-window"]
-x11 = ["rio-vt/x11"]
-wayland = ["rio-vt/wayland"]
+# Also pick rio-window's platform, when the window layer is in: on its
+# own it has none, and fails to build.
+x11 = ["rio-vt/x11", "rio-window?/x11"]
+wayland = ["rio-vt/wayland", "rio-window?/wayland", "rio-window?/wayland-dlopen"]
 # Enable the wgpu backend in sugarloaf (needed on Windows where the
 # native Vulkan/Metal backends aren't available, and as an opt-in for
 # librashader CRT/scanline filters on Linux/macOS). Implies `renderer`.
