@@ -4992,6 +4992,7 @@ dependencies = [
  "halfbrown 0.3.0",
  "image",
  "js-sys",
+ "libc",
  "librashader",
  "librashader-cache",
  "librashader-common",

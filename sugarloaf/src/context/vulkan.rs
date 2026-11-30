@@ -24,7 +24,7 @@ use raw_window_handle::{
     HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle,
 };
 use std::ffi::{c_char, CStr};
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -206,6 +206,81 @@ struct Offscreen {
     /// driver has it (the host may be another driver), else the core
     /// `QUEUE_FAMILY_EXTERNAL`.
     release_family: u32,
+    /// Sync through the dmabuf itself, when the device and the kernel
+    /// (Linux 6.0) allow: `None` falls back to the CPU waiting for each
+    /// frame before the host gets it.
+    sync: Option<DmabufSync>,
+}
+
+/// GPU-side sync with the host, through the dmabufs' own fences: the
+/// host's compositor waits for a frame to be drawn, and drawing into an
+/// image waits for the host's reads of it, with no CPU wait either way.
+struct DmabufSync {
+    loader: khr::external_semaphore_fd::Device,
+    slots: [SlotSync; FRAMES_IN_FLIGHT],
+}
+
+struct SlotSync {
+    /// The host's reads of the frame's image, imported from its dmabuf.
+    host_done: vk::Semaphore,
+    /// Signalled when the frame is drawn, exported into its dmabuf.
+    rendered: vk::Semaphore,
+    /// `host_done` holds a fence this frame's submit waits on.
+    waits: bool,
+}
+
+const DMA_BUF_SYNC_WRITE: u32 = 2;
+/// `_IOWR('b', 2, struct dma_buf_export_sync_file)`.
+const DMA_BUF_IOCTL_EXPORT_SYNC_FILE: u64 = 0xC008_6202;
+/// `_IOW('b', 3, struct dma_buf_import_sync_file)`.
+const DMA_BUF_IOCTL_IMPORT_SYNC_FILE: u64 = 0x4008_6203;
+
+#[repr(C)]
+struct DmaBufSyncFile {
+    flags: u32,
+    fd: i32,
+}
+
+/// Every fence a writer of `dmabuf` must wait for (its readers' and
+/// writers'), as a sync file.
+fn dmabuf_export_sync_file(dmabuf: BorrowedFd<'_>) -> std::io::Result<OwnedFd> {
+    let mut arg = DmaBufSyncFile {
+        flags: DMA_BUF_SYNC_WRITE,
+        fd: -1,
+    };
+    let result = unsafe {
+        libc::ioctl(
+            dmabuf.as_raw_fd(),
+            DMA_BUF_IOCTL_EXPORT_SYNC_FILE as _,
+            &mut arg,
+        )
+    };
+    if result < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(arg.fd) })
+}
+
+/// Add `sync_file` to `dmabuf` as a write: its readers wait for it.
+fn dmabuf_import_sync_file(
+    dmabuf: BorrowedFd<'_>,
+    sync_file: BorrowedFd<'_>,
+) -> std::io::Result<()> {
+    let mut arg = DmaBufSyncFile {
+        flags: DMA_BUF_SYNC_WRITE,
+        fd: sync_file.as_raw_fd(),
+    };
+    let result = unsafe {
+        libc::ioctl(
+            dmabuf.as_raw_fd(),
+            DMA_BUF_IOCTL_IMPORT_SYNC_FILE as _,
+            &mut arg,
+        )
+    };
+    if result < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 struct DmabufImage {
@@ -1153,6 +1228,9 @@ impl VulkanContext {
         if device.foreign_queue {
             extensions.push(ash::ext::queue_family_foreign::NAME.as_ptr());
         }
+        if device.sync_fd {
+            extensions.push(khr::external_semaphore_fd::NAME.as_ptr());
+        }
         let physical_device = device.physical_device;
         let queue_family_index = device.queue_family_index;
         let device_handle =
@@ -1161,6 +1239,11 @@ impl VulkanContext {
         let pipeline_cache = create_pipeline_cache(&device_handle);
         let frames = create_frames(&device_handle, queue_family_index);
         let memory_fd = khr::external_memory_fd::Device::new(&instance, &device_handle);
+        let sync = if device.sync_fd {
+            create_dmabuf_sync(&instance, &device_handle)
+        } else {
+            None
+        };
         let modifier_loader = device.modifiers.then(|| {
             ash::ext::image_drm_format_modifier::Device::new(&instance, &device_handle)
         });
@@ -1175,9 +1258,10 @@ impl VulkanContext {
         let swapchain_loader = khr::swapchain::Device::new(&instance, &device_handle);
 
         tracing::info!(
-            "Vulkan offscreen device: {}, {} drawable dmabuf layouts the host takes",
+            "Vulkan offscreen device: {}, {} drawable dmabuf layouts the host takes, {} sync",
             physical_device_name(&instance, physical_device),
             modifiers.len(),
+            if sync.is_some() { "dmabuf" } else { "CPU" },
         );
 
         let shared = Arc::new(VkShared {
@@ -1223,6 +1307,7 @@ impl VulkanContext {
                 } else {
                     vk::QUEUE_FAMILY_EXTERNAL
                 },
+                sync,
             }),
         })
     }
@@ -1278,17 +1363,29 @@ impl VulkanContext {
         let sync = &self.frames[slot];
         let offscreen = self.offscreen.as_mut()?;
 
-        // Images of an old size go once the host lets them go.
-        let mut index = 0;
-        while index < offscreen.images.len() {
-            let image = &offscreen.images[index];
-            if image.extent != extent && !image.held.load(Ordering::Acquire) {
-                destroy_dmabuf_image(&shared, offscreen.images.swap_remove(index));
-                // Indices moved; a frame of the old size is stale anyway.
-                offscreen.ready = None;
-            } else {
-                index += 1;
+        // Images of an old size go once the host lets them go, and once
+        // the GPU is done drawing them: frames don't wait on the CPU.
+        let stale = |image: &DmabufImage| {
+            image.extent != extent && !image.held.load(Ordering::Acquire)
+        };
+        if offscreen.images.iter().any(stale) {
+            let fences: Vec<vk::Fence> =
+                self.frames.iter().map(|frame| frame.in_flight).collect();
+            unsafe {
+                shared
+                    .wait_for_fences(&fences, true, u64::MAX)
+                    .expect("wait_for_fences");
             }
+            let mut index = 0;
+            while index < offscreen.images.len() {
+                if stale(&offscreen.images[index]) {
+                    destroy_dmabuf_image(&shared, offscreen.images.swap_remove(index));
+                } else {
+                    index += 1;
+                }
+            }
+            // Indices moved; a frame of the old size is stale anyway.
+            offscreen.ready = None;
         }
         let free = offscreen.images.iter().position(|image| {
             image.extent == extent && !image.held.load(Ordering::Acquire)
@@ -1321,6 +1418,35 @@ impl VulkanContext {
             shared
                 .wait_for_fences(&[sync.in_flight], true, u64::MAX)
                 .expect("wait_for_fences");
+        }
+        // The host may still be reading this image (its texture is gone,
+        // its compositing may not be): the draw waits on the GPU for that.
+        if let Some(dmabuf_sync) = offscreen.sync.as_mut() {
+            let slot_sync = &mut dmabuf_sync.slots[slot];
+            slot_sync.waits = false;
+            let imported = dmabuf_export_sync_file(image.fd.as_fd()).and_then(|fence| {
+                let info = vk::ImportSemaphoreFdInfoKHR::default()
+                    .semaphore(slot_sync.host_done)
+                    .flags(vk::SemaphoreImportFlags::TEMPORARY)
+                    .handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD)
+                    .fd(fence.as_raw_fd());
+                unsafe { dmabuf_sync.loader.import_semaphore_fd(&info) }
+                    .map_err(|e| std::io::Error::other(format!("{e}")))?;
+                // Vulkan owns the fd now.
+                let _ = fence.into_raw_fd();
+                Ok(())
+            });
+            match imported {
+                Ok(()) => slot_sync.waits = true,
+                Err(err) => {
+                    tracing::warn!("dmabuf sync off, the CPU waits for frames: {err}");
+                    disable_dmabuf_sync(&shared, offscreen);
+                }
+            }
+        }
+        let image = &offscreen.images[index];
+
+        unsafe {
             shared
                 .reset_fences(&[sync.in_flight])
                 .expect("reset_fences");
@@ -1347,29 +1473,137 @@ impl VulkanContext {
         })
     }
 
-    /// Submit the frame and wait for the GPU to finish it, so the host
-    /// reads a complete image. (Waiting here is the simple form of the
-    /// sync: handing the host a sync file through the dmabuf instead
-    /// would spare the wait.)
+    /// Submit the frame. With dmabuf sync, the frame's fence goes into
+    /// its dmabuf and the CPU moves on: the host's compositor waits for
+    /// it on the GPU. Without, the CPU waits for the GPU here, so the
+    /// host reads a complete image.
     fn finish_offscreen_frame(&mut self, frame: VulkanFrame) {
         let sync = &self.frames[frame.slot];
+        let shared = self.shared.clone();
+        let Some(offscreen) = self.offscreen.as_mut() else {
+            return;
+        };
+        let index = frame.image_index as usize;
+        let cmd_buffers = [sync.cmd_buffer];
         unsafe {
-            self.shared
+            shared
                 .end_command_buffer(sync.cmd_buffer)
                 .expect("end_command_buffer");
-            let cmd_buffers = [sync.cmd_buffer];
-            let submit = vk::SubmitInfo::default().command_buffers(&cmd_buffers);
-            self.shared
-                .queue_submit(self.queue, &[submit], sync.in_flight)
-                .expect("queue_submit");
-            self.shared
-                .wait_for_fences(&[sync.in_flight], true, u64::MAX)
-                .expect("wait_for_fences");
         }
-        if let Some(offscreen) = self.offscreen.as_mut() {
-            offscreen.ready = Some(frame.image_index as usize);
+
+        let synced = match offscreen.sync.as_ref() {
+            Some(dmabuf_sync) => {
+                let slot_sync = &dmabuf_sync.slots[frame.slot];
+                let wait = [slot_sync.host_done];
+                let stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
+                let signal = [slot_sync.rendered];
+                let mut submit = vk::SubmitInfo::default()
+                    .command_buffers(&cmd_buffers)
+                    .signal_semaphores(&signal);
+                if slot_sync.waits {
+                    submit = submit.wait_semaphores(&wait).wait_dst_stage_mask(&stages);
+                }
+                unsafe {
+                    shared
+                        .queue_submit(self.queue, &[submit], sync.in_flight)
+                        .expect("queue_submit");
+                }
+                let info = vk::SemaphoreGetFdInfoKHR::default()
+                    .semaphore(slot_sync.rendered)
+                    .handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
+                match unsafe { dmabuf_sync.loader.get_semaphore_fd(&info) } {
+                    // Already signalled: nothing for the host to wait on.
+                    Ok(-1) => Ok(()),
+                    Ok(raw) => {
+                        let fence = unsafe { OwnedFd::from_raw_fd(raw) };
+                        dmabuf_import_sync_file(
+                            offscreen.images[index].fd.as_fd(),
+                            fence.as_fd(),
+                        )
+                    }
+                    Err(e) => Err(std::io::Error::other(format!("{e}"))),
+                }
+            }
+            None => {
+                let submit = vk::SubmitInfo::default().command_buffers(&cmd_buffers);
+                unsafe {
+                    shared
+                        .queue_submit(self.queue, &[submit], sync.in_flight)
+                        .expect("queue_submit");
+                }
+                Err(std::io::Error::other("no dmabuf sync"))
+            }
+        };
+        if let Err(err) = synced {
+            if offscreen.sync.is_some() {
+                tracing::warn!("dmabuf sync off, the CPU waits for frames: {err}");
+                unsafe {
+                    shared
+                        .wait_for_fences(&[sync.in_flight], true, u64::MAX)
+                        .expect("wait_for_fences");
+                }
+                disable_dmabuf_sync(&shared, offscreen);
+            } else {
+                unsafe {
+                    shared
+                        .wait_for_fences(&[sync.in_flight], true, u64::MAX)
+                        .expect("wait_for_fences");
+                }
+            }
         }
+        offscreen.ready = Some(index);
         self.frame_index = (self.frame_index + 1) % FRAMES_IN_FLIGHT;
+    }
+}
+
+/// The semaphores for dmabuf sync, when the device can import and
+/// export sync files with them; `None` otherwise.
+fn create_dmabuf_sync(instance: &Instance, device: &Device) -> Option<DmabufSync> {
+    let loader = khr::external_semaphore_fd::Device::new(instance, device);
+    let create = |exported: bool| {
+        let mut export = vk::ExportSemaphoreCreateInfo::default()
+            .handle_types(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
+        let mut info = vk::SemaphoreCreateInfo::default();
+        if exported {
+            info = info.push_next(&mut export);
+        }
+        unsafe { device.create_semaphore(&info, None) }.ok()
+    };
+    let mut slots = Vec::with_capacity(FRAMES_IN_FLIGHT);
+    for _ in 0..FRAMES_IN_FLIGHT {
+        let (Some(host_done), Some(rendered)) = (create(false), create(true)) else {
+            for slot in &slots {
+                destroy_slot_sync(device, slot);
+            }
+            return None;
+        };
+        slots.push(SlotSync {
+            host_done,
+            rendered,
+            waits: false,
+        });
+    }
+    let slots: [SlotSync; FRAMES_IN_FLIGHT] = slots.try_into().ok()?;
+    Some(DmabufSync { loader, slots })
+}
+
+fn destroy_slot_sync(device: &Device, slot: &SlotSync) {
+    unsafe {
+        device.destroy_semaphore(slot.host_done, None);
+        device.destroy_semaphore(slot.rendered, None);
+    }
+}
+
+/// Back to the CPU waiting for each frame, for good: the kernel or the
+/// driver refused a sync file.
+fn disable_dmabuf_sync(shared: &VkShared, offscreen: &mut Offscreen) {
+    if let Some(sync) = offscreen.sync.take() {
+        unsafe {
+            let _ = shared.device_wait_idle();
+        }
+        for slot in &sync.slots {
+            destroy_slot_sync(shared, slot);
+        }
     }
 }
 
@@ -1381,6 +1615,8 @@ struct OffscreenDevice {
     modifiers: bool,
     /// `VK_EXT_queue_family_foreign`.
     foreign_queue: bool,
+    /// `VK_KHR_external_semaphore_fd`: sync files for the dmabufs.
+    sync_fd: bool,
 }
 
 /// The best device with a graphics queue that exports dmabufs and can
@@ -1438,6 +1674,7 @@ fn pick_offscreen_device(
                     queue_family_index: queue_family_index as u32,
                     modifiers: has(ash::ext::image_drm_format_modifier::NAME),
                     foreign_queue: has(ash::ext::queue_family_foreign::NAME),
+                    sync_fd: has(khr::external_semaphore_fd::NAME),
                 },
                 score,
             ));
@@ -1735,7 +1972,8 @@ impl Drop for VulkanContext {
             }
             // The host may still hold some of these: it imported the
             // dmabuf, which outlives the memory it was exported from.
-            if let Some(offscreen) = self.offscreen.take() {
+            if let Some(mut offscreen) = self.offscreen.take() {
+                disable_dmabuf_sync(&self.shared, &mut offscreen);
                 for image in offscreen.images {
                     destroy_dmabuf_image(&self.shared, image);
                 }
