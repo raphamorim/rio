@@ -1084,63 +1084,6 @@ mod relayout {
         }
     }
 
-    // A window resize step that keeps every grid sends no winsize; the
-    // pixel sizes go out once, when the resize settles.
-    #[test]
-    fn a_live_window_resize_holds_pixel_only_winsizes() {
-        let (mut grid, nodes, rxs) = row_of_three();
-        let before: Vec<usize> = nodes.iter().map(|&n| columns(&grid, n)).collect();
-        let (width, height) = (grid.width, grid.height);
-
-        grid.resize_live(width + SMALL, height);
-        let after: Vec<usize> = nodes.iter().map(|&n| columns(&grid, n)).collect();
-        assert_eq!(before, after);
-        for rx in &rxs {
-            assert!(
-                winsizes(rx).is_empty(),
-                "a pixel-only resize sent a winsize"
-            );
-        }
-
-        grid.end_border_resize();
-        let mut sent = 0;
-        for (rx, &node) in rxs.iter().zip(nodes.iter()) {
-            for size in winsizes(rx) {
-                assert_eq!(size.width, pixel_width(&grid, node));
-                sent += 1;
-            }
-        }
-        assert!(sent > 0, "settling sent no winsize");
-
-        grid.end_border_resize();
-        for rx in &rxs {
-            assert!(winsizes(rx).is_empty());
-        }
-    }
-
-    // A window resize step that changes a grid sends that pane its
-    // winsize right away.
-    #[test]
-    fn a_live_window_resize_sends_grid_changes_now() {
-        let (mut grid, nodes, rxs) = row_of_three();
-        let before: Vec<usize> = nodes.iter().map(|&n| columns(&grid, n)).collect();
-        let (width, height) = (grid.width, grid.height);
-
-        grid.resize_live(width + LARGE * 6.0, height);
-        let mut changed = 0;
-        for ((rx, &node), cols) in rxs.iter().zip(nodes.iter()).zip(before) {
-            let sent = winsizes(rx);
-            if columns(&grid, node) != cols {
-                changed += 1;
-                assert_eq!(sent.len(), 1);
-                assert_eq!(sent[0].cols as usize, columns(&grid, node));
-            } else {
-                assert!(sent.is_empty());
-            }
-        }
-        assert!(changed > 0, "the resize changed no grid");
-    }
-
     // A drag step that changes the columns sends one winsize to each
     // pane beside the divider, with the pixel size of that moment, and
     // nothing to the pane that did not move. Letting go then has

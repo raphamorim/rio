@@ -1582,14 +1582,6 @@ impl<T: rio_backend::event::EventListener> ContextGrid<T> {
 
     /// Resize grid - always uses Taffy for consistent layout
     pub fn resize(&mut self, new_width: f32, new_height: f32) {
-        self.resize_with(new_width, new_height, false);
-    }
-
-    pub fn resize_live(&mut self, new_width: f32, new_height: f32) {
-        self.resize_with(new_width, new_height, true);
-    }
-
-    fn resize_with(&mut self, new_width: f32, new_height: f32, live: bool) {
         self.width = new_width;
         self.height = new_height;
 
@@ -1597,7 +1589,7 @@ impl<T: rio_backend::event::EventListener> ContextGrid<T> {
         let _ = self.try_update_size(new_width, new_height);
 
         // Apply layout - works for both single and multi-panel
-        self.apply_taffy_layout(live);
+        self.apply_taffy_layout(false);
     }
 
     #[inline]

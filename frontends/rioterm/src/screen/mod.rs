@@ -105,12 +105,9 @@ pub struct Screen<'screen> {
     pub allow_manual_dragging: bool,
     last_chrome_press: Option<ChromePress>,
     last_close_press: Option<(std::time::Instant, f32)>,
-    winsize_flush_at: Option<std::time::Instant>,
     pub grids: rustc_hash::FxHashMap<usize, rio_backend::sugarloaf::grid::GridRenderer>,
     pub grid_rasterizer: rio_grid::GridGlyphRasterizer,
 }
-
-pub const WINSIZE_SETTLE: std::time::Duration = std::time::Duration::from_millis(100);
 
 pub struct ChromePress {
     window_origin: Option<rio_window::dpi::PhysicalPosition<i32>>,
@@ -346,7 +343,6 @@ impl Screen<'_> {
         }
 
         Ok(Screen {
-            winsize_flush_at: None,
             search_state: SearchState::default(),
             hint_state: HintState::new(config.hints.alphabet.clone()),
             hints_config: config
@@ -717,25 +713,13 @@ impl Screen<'_> {
         let width = new_size.width as f32;
         let height = new_size.height as f32;
 
-        self.context_manager.resize_all_grids_live(width, height);
-        self.winsize_flush_at = Some(std::time::Instant::now() + WINSIZE_SETTLE);
+        self.context_manager.resize_all_grids(width, height);
 
         // A resize reflows the cursor; that displacement is layout,
         // not travel, and must not animate a smear.
         self.renderer.trail_cursor.snap();
 
         self
-    }
-
-    #[inline]
-    pub fn flush_settled_winsizes(&mut self) {
-        if self
-            .winsize_flush_at
-            .is_some_and(|at| std::time::Instant::now() >= at)
-        {
-            self.winsize_flush_at = None;
-            self.context_manager.flush_winsizes();
-        }
     }
 
     /// Re-read the window's live scale factor and re-run the rescale path
@@ -3902,7 +3886,6 @@ impl Screen<'_> {
     }
 
     pub(crate) fn render(&mut self) -> Option<crate::context::renderable::WindowUpdate> {
-        self.flush_settled_winsizes();
         self.update_close_button_hover(self.mouse.x, self.mouse.y);
         if self.renderer.is_window_focused {
             self.context_manager.clear_current_bell();

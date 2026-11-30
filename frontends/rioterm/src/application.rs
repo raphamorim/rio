@@ -499,9 +499,7 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                         if self.title_tracks_size {
                             route.window.screen.refresh_titles();
                         }
-                        schedule_winsize_settle(&mut self.scheduler, window_id);
                     }
-                    route.window.screen.flush_settled_winsizes();
                     // Skip rendering for unfocused windows if configured
                     if self.config.renderer.disable_unfocused_render
                         && !route.window.is_focused
@@ -2416,13 +2414,19 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
 
                 if route.window.defer_resize {
                     route.window.pending_resize = Some(new_size);
-                    schedule_winsize_settle(&mut self.scheduler, window_id);
+                    let timer_id = pending_resize_timer(window_id);
+                    self.scheduler.unschedule(timer_id);
+                    self.scheduler.schedule(
+                        EventPayload::new(RioEventType::Rio(RioEvent::Render), window_id),
+                        route.window.vblank_interval,
+                        false,
+                        timer_id,
+                    );
                 } else {
                     route.window.screen.resize(new_size);
                     if self.title_tracks_size {
                         route.window.screen.refresh_titles();
                     }
-                    schedule_winsize_settle(&mut self.scheduler, window_id);
                 }
                 route.request_redraw();
             }
@@ -2443,11 +2447,11 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
 
             WindowEvent::RedrawRequested => {
                 if let Some(new_size) = route.window.pending_resize.take() {
+                    self.scheduler.unschedule(pending_resize_timer(window_id));
                     route.window.screen.resize(new_size);
                     if self.title_tracks_size {
                         route.window.screen.refresh_titles();
                     }
-                    schedule_winsize_settle(&mut self.scheduler, window_id);
                 }
                 route.begin_render();
 
@@ -2729,16 +2733,6 @@ mod tests {
     }
 }
 
-fn schedule_winsize_settle(
-    scheduler: &mut Scheduler,
-    window_id: rio_backend::event::WindowId,
-) {
-    let timer_id = TimerId::new(Topic::WinsizeSettle, u64::from(window_id) as usize);
-    scheduler.unschedule(timer_id);
-    scheduler.schedule(
-        EventPayload::new(RioEventType::Rio(RioEvent::Render), window_id),
-        crate::screen::WINSIZE_SETTLE,
-        false,
-        timer_id,
-    );
+fn pending_resize_timer(window_id: rio_backend::event::WindowId) -> TimerId {
+    TimerId::new(Topic::PendingResize, u64::from(window_id) as usize)
 }

@@ -128,6 +128,9 @@ pub struct VulkanContext {
     frames: [FrameSync; FRAMES_IN_FLIGHT],
     frames_submitted: u64,
     retired: Vec<(vk::SwapchainKHR, Vec<vk::ImageView>, u64)>,
+    present_fences: bool,
+    presenting: Vec<(vk::SwapchainKHR, vk::Fence)>,
+    spare_fences: Vec<vk::Fence>,
 
     // Swapchain state. Rebuilt by `resize()`.
     swapchain_extent: vk::Extent2D,
@@ -221,7 +224,8 @@ impl VulkanContext {
             unsafe { Entry::load() }.expect("failed to load Vulkan loader (libvulkan)");
 
         let validation_requested = validation_requested();
-        let instance = create_instance(&entry, &sugarloaf_window, validation_requested);
+        let (instance, surface_maintenance) =
+            create_instance(&entry, &sugarloaf_window, validation_requested);
         let _debug_messenger = if validation_requested {
             create_debug_messenger(&entry, &instance)
         } else {
@@ -233,7 +237,12 @@ impl VulkanContext {
         let (physical_device, queue_family_index) =
             pick_physical_device(&instance, &surface_loader, surface);
 
-        let device = create_device(&instance, physical_device, queue_family_index);
+        let (device, present_fences) = create_device(
+            &instance,
+            physical_device,
+            queue_family_index,
+            surface_maintenance,
+        );
         let queue = unsafe { device.get_device_queue(queue_family_index, 0) };
         let pipeline_cache = create_pipeline_cache(&device);
 
@@ -294,6 +303,9 @@ impl VulkanContext {
             frames,
             frames_submitted: 0,
             retired: Vec::new(),
+            present_fences,
+            presenting: Vec::new(),
+            spare_fences: Vec::new(),
             swapchain_extent,
             swapchain_color_space,
             swapchain_format,
@@ -349,6 +361,12 @@ impl VulkanContext {
         );
 
         self.retired.push((old, old_views, self.frames_submitted));
+        if !self.present_fences {
+            unsafe {
+                let _ = self.shared.device_wait_idle();
+            }
+            self.destroy_retired(true);
+        }
 
         self.swapchain = swapchain;
         self.swapchain_format = format;
@@ -381,6 +399,7 @@ impl VulkanContext {
                 .wait_for_fences(&[sync.in_flight], true, u64::MAX)
                 .expect("wait_for_fences");
         }
+        self.poll_present_fences();
         self.destroy_retired(false);
 
         let (image_index, suboptimal) = unsafe {
@@ -458,10 +477,27 @@ impl VulkanContext {
 
             let swapchains = [self.swapchain];
             let image_indices = [frame.image_index];
-            let present_info = vk::PresentInfoKHR::default()
+            let mut present_info = vk::PresentInfoKHR::default()
                 .wait_semaphores(&signal_semaphores)
                 .swapchains(&swapchains)
                 .image_indices(&image_indices);
+            let fence = if self.present_fences {
+                Some(match self.spare_fences.pop() {
+                    Some(fence) => fence,
+                    None => self
+                        .shared
+                        .create_fence(&vk::FenceCreateInfo::default(), None)
+                        .expect("create_fence"),
+                })
+            } else {
+                None
+            };
+            let fences = [fence.unwrap_or_default()];
+            let mut fence_info =
+                vk::SwapchainPresentFenceInfoEXT::default().fences(&fences);
+            if fence.is_some() {
+                present_info = present_info.push_next(&mut fence_info);
+            }
             match self
                 .swapchain_loader
                 .queue_present(self.queue, &present_info)
@@ -476,18 +512,41 @@ impl VulkanContext {
                 }
                 Err(e) => panic!("queue_present failed: {e:?}"),
             }
+            if let Some(fence) = fence {
+                self.presenting.push((self.swapchain, fence));
+            }
         }
 
         self.frame_index = (self.frame_index + 1) % FRAMES_IN_FLIGHT;
         self.frames_submitted += 1;
     }
 
+    fn poll_present_fences(&mut self) {
+        let shared = &self.shared;
+        let spare = &mut self.spare_fences;
+        self.presenting.retain(|&(_, fence)| {
+            if !unsafe { shared.get_fence_status(fence) }.unwrap_or(false) {
+                return true;
+            }
+            unsafe { shared.reset_fences(&[fence]) }.expect("reset_fences");
+            spare.push(fence);
+            false
+        });
+    }
+
     fn destroy_retired(&mut self, all: bool) {
+        if self.retired.is_empty() {
+            return;
+        }
         let submitted = self.frames_submitted;
         let shared = &self.shared;
         let loader = &self.swapchain_loader;
+        let presenting = &self.presenting;
         self.retired.retain(|(swapchain, views, at)| {
-            if !all && submitted < at + FRAMES_IN_FLIGHT as u64 {
+            if !all
+                && (submitted < at + FRAMES_IN_FLIGHT as u64
+                    || presenting.iter().any(|(sc, _)| sc == swapchain))
+            {
                 return true;
             }
             unsafe {
@@ -1027,6 +1086,15 @@ impl Drop for VulkanContext {
             // `vkDestroyDevice` itself happens later, when the last
             // `Arc<VkShared>` clone drops — see `VkShared::drop`.
             let _ = self.shared.device_wait_idle();
+            let fences: Vec<vk::Fence> =
+                self.presenting.iter().map(|&(_, fence)| fence).collect();
+            if !fences.is_empty() {
+                let _ = self.shared.wait_for_fences(&fences, true, 1_000_000_000);
+            }
+            for fence in fences.into_iter().chain(self.spare_fences.drain(..)) {
+                self.shared.destroy_fence(fence, None);
+            }
+            self.presenting.clear();
 
             // Best-effort: serialize the pipeline cache to disk
             // before destroying it. Failure (no XDG_CACHE_HOME, no
@@ -1132,7 +1200,7 @@ fn create_instance(
     entry: &Entry,
     window: &SugarloafWindow,
     enable_validation: bool,
-) -> Instance {
+) -> (Instance, bool) {
     let app_name = c"sugarloaf";
     let app_info = vk::ApplicationInfo::default()
         .application_name(app_name)
@@ -1153,6 +1221,20 @@ fn create_instance(
             extensions.push(khr::wayland_surface::NAME.as_ptr())
         }
         other => panic!("Vulkan backend: unsupported display handle {:?}", other),
+    }
+
+    let available = unsafe { entry.enumerate_instance_extension_properties(None) }
+        .unwrap_or_default();
+    let has = |name: &CStr| {
+        available
+            .iter()
+            .any(|ext| ext.extension_name_as_c_str() == Ok(name))
+    };
+    let surface_maintenance = has(ash::khr::get_surface_capabilities2::NAME)
+        && has(ash::ext::surface_maintenance1::NAME);
+    if surface_maintenance {
+        extensions.push(ash::khr::get_surface_capabilities2::NAME.as_ptr());
+        extensions.push(ash::ext::surface_maintenance1::NAME.as_ptr());
     }
 
     // Validation: append `VK_EXT_debug_utils` so we can install a
@@ -1181,8 +1263,9 @@ fn create_instance(
         .enabled_extension_names(&extensions)
         .enabled_layer_names(&layer_ptrs);
 
-    unsafe { entry.create_instance(&create_info, None) }
-        .expect("vkCreateInstance failed — is a Vulkan 1.3 driver installed?")
+    let instance = unsafe { entry.create_instance(&create_info, None) }
+        .expect("vkCreateInstance failed — is a Vulkan 1.3 driver installed?");
+    (instance, surface_maintenance)
 }
 
 /// True if the user opted into validation via `RIO_VULKAN_VALIDATION=1`.
@@ -1371,13 +1454,36 @@ fn create_device(
     instance: &Instance,
     physical_device: vk::PhysicalDevice,
     queue_family_index: u32,
-) -> Device {
+    surface_maintenance: bool,
+) -> (Device, bool) {
     let queue_priorities = [1.0f32];
     let queue_info = vk::DeviceQueueCreateInfo::default()
         .queue_family_index(queue_family_index)
         .queue_priorities(&queue_priorities);
 
-    let device_extensions = [khr::swapchain::NAME.as_ptr()];
+    let present_fences = surface_maintenance
+        && unsafe { instance.enumerate_device_extension_properties(physical_device) }
+            .unwrap_or_default()
+            .iter()
+            .any(|ext| {
+                ext.extension_name_as_c_str()
+                    == Ok(ash::ext::swapchain_maintenance1::NAME)
+            })
+        && {
+            let mut maintenance =
+                vk::PhysicalDeviceSwapchainMaintenance1FeaturesEXT::default();
+            let mut features =
+                vk::PhysicalDeviceFeatures2::default().push_next(&mut maintenance);
+            unsafe {
+                instance.get_physical_device_features2(physical_device, &mut features)
+            };
+            maintenance.swapchain_maintenance1 == vk::TRUE
+        };
+
+    let mut device_extensions = vec![khr::swapchain::NAME.as_ptr()];
+    if present_fences {
+        device_extensions.push(ash::ext::swapchain_maintenance1::NAME.as_ptr());
+    }
 
     // Enable dynamic_rendering and synchronization2 — both are Vulkan
     // 1.3 core. `synchronization2` is required for `vkCmdPipelineBarrier2`,
@@ -1391,14 +1497,21 @@ fn create_device(
         .dynamic_rendering(true)
         .synchronization2(true);
 
+    let mut maintenance = vk::PhysicalDeviceSwapchainMaintenance1FeaturesEXT::default()
+        .swapchain_maintenance1(true);
+
     let queue_infos = [queue_info];
-    let create_info = vk::DeviceCreateInfo::default()
+    let mut create_info = vk::DeviceCreateInfo::default()
         .queue_create_infos(&queue_infos)
         .enabled_extension_names(&device_extensions)
         .push_next(&mut vk13_features);
+    if present_fences {
+        create_info = create_info.push_next(&mut maintenance);
+    }
 
-    unsafe { instance.create_device(physical_device, &create_info, None) }
-        .expect("vkCreateDevice")
+    let device = unsafe { instance.create_device(physical_device, &create_info, None) }
+        .expect("vkCreateDevice");
+    (device, present_fences)
 }
 
 /// Build a swapchain and its image views. `old` is passed as
