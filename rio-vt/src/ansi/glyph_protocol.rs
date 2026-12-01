@@ -45,9 +45,8 @@ pub const GLYPH_PROTOCOL_PREFIX: &[u8] = b"25a1";
 /// Whether an APC body (without `ESC _` and the terminator) is a
 /// Glyph Protocol message: the identifier followed by `;` (§3.1).
 /// A dispatcher that reads control strings the way DEC structures
-/// them sees `APC 2` with a command string starting `5a1;`; anything
-/// else after `25a1` is some other `APC 2` and not ours, so it falls
-/// through to the other APC handlers instead of being rejected here.
+/// them sees `APC 2` with a command string starting `5a1;`; any other
+/// `APC 2` is not ours and is treated like an unknown APC.
 pub fn is_glyph_protocol(body: &[u8]) -> bool {
     body.strip_prefix(GLYPH_PROTOCOL_PREFIX)
         .is_some_and(|rest| rest.first() == Some(&b';'))
