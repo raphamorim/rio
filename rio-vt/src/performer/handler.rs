@@ -631,11 +631,12 @@ impl<'a, H: Handler + 'a> Performer<'a, H> {
             String::from_utf8_lossy(&data[..data.len().min(50)])
         );
 
-        // APCs are dispatched on their first byte, the way kitty does:
-        // `G` is kitty graphics and `2` is Glyph Protocol (spec §3.1,
-        // `APC 2`). An `APC 2` is only Glyph Protocol when the body
-        // carries the full `25a1;` identifier; any other `APC 2` is
-        // treated like an unknown APC.
+        // Rio picks the APC handler by the body's leading byte, as
+        // kitty does: `G` is kitty graphics, `2` is Glyph Protocol
+        // (spec §3.1). This is an implementation choice; APC content
+        // has no standard structure. A body starting with `2` is Glyph
+        // Protocol only with the full `25a1;` identifier, and any other
+        // one is treated like an unknown APC.
         if data.first() == Some(&b'2') {
             if glyph_protocol::is_glyph_protocol(data) {
                 // Copy the body off the shared apc_state buffer so that
