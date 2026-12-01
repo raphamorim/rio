@@ -631,16 +631,25 @@ impl<'a, H: Handler + 'a> Performer<'a, H> {
             String::from_utf8_lossy(&data[..data.len().min(50)])
         );
 
-        // Check if this is a Glyph Protocol APC (starts with "25a1;").
-        // Glyph Protocol is checked before Kitty so its fixed-string
-        // prefix short-circuits quickly; the two prefixes are disjoint.
-        if glyph_protocol::is_glyph_protocol(data) {
-            // Copy the body off the shared apc_state buffer so that
-            // dispatch_glyph_protocol can take `&mut self` (the handler
-            // trait methods need it). Glyph Protocol payloads are
-            // bounded by MAX_PAYLOAD_BYTES, so this is cheap.
-            let body = data.to_vec();
-            self.dispatch_glyph_protocol(&body);
+        // APCs are dispatched on their first byte, the way kitty does:
+        // `G` is kitty graphics and `2` is Glyph Protocol (spec §3.1,
+        // `APC 2`). An `APC 2` is only Glyph Protocol when the body
+        // carries the full `25a1;` identifier; any other `APC 2` is
+        // treated like an unknown APC.
+        if data.first() == Some(&b'2') {
+            if glyph_protocol::is_glyph_protocol(data) {
+                // Copy the body off the shared apc_state buffer so that
+                // dispatch_glyph_protocol can take `&mut self` (the handler
+                // trait methods need it). Glyph Protocol payloads are
+                // bounded by MAX_PAYLOAD_BYTES, so this is cheap.
+                let body = data.to_vec();
+                self.dispatch_glyph_protocol(&body);
+            } else {
+                warn!(
+                    "[process_apc_buffer] Unknown APC 2 sequence: {}",
+                    String::from_utf8_lossy(&data[..data.len().min(20)])
+                );
+            }
             return;
         }
 
@@ -2221,6 +2230,35 @@ mod tests {
                 self.sync_changes += 1;
             }
         }
+    }
+
+    /// Captures Glyph Protocol replies, to observe `APC 2` dispatch.
+    #[derive(Default)]
+    struct GlyphReplyHandler {
+        replies: Vec<String>,
+    }
+
+    impl Handler for GlyphReplyHandler {
+        fn glyph_protocol_response(&mut self, response: String) {
+            self.replies.push(response);
+        }
+    }
+
+    #[test]
+    fn glyph_protocol_dispatches_on_apc_2() {
+        let mut handler = GlyphReplyHandler::default();
+        let mut processor = Processor::default();
+
+        // `APC 2` with the full identifier is Glyph Protocol.
+        processor.advance(&mut handler, b"\x1b_25a1;s\x1b\\");
+        assert_eq!(handler.replies.len(), 1);
+        assert!(handler.replies[0].contains("25a1;s;fmt="));
+
+        // Other `APC 2` bodies are unknown APCs and get no reply.
+        processor.advance(&mut handler, b"\x1b_25a2;s\x1b\\");
+        processor.advance(&mut handler, b"\x1b_25a1s\x1b\\");
+        processor.advance(&mut handler, b"\x1b_2\x1b\\");
+        assert_eq!(handler.replies.len(), 1);
     }
 
     /// Captures kitty graphics replies and simulates an image store, so
