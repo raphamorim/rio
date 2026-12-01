@@ -2,7 +2,7 @@
 
 **Author:** Raphael Amorim
 **Year:** 2026
-**Last updated:** 2026-11-18
+**Last updated:** 2026-12-01
 
 **See also:**
 - Blog post introducing the protocol and its rationale:
@@ -116,6 +116,14 @@ string begins with `5a1;`. An `APC 2` whose command string doesn't
 is not Glyph Protocol, and is treated like any unknown APC.
 `2` is in the 03/00–03/15 final range that ECMA-35 leaves for
 private use.
+
+This is the structure of an escape sequence, where the byte after
+the introducer selects the command, as kitty's graphics protocol is
+`APC G`. It is not the parameter structure of CSI and of DEC's DCS:
+read that way, `2` and `5` would be parameter bytes and `a` (06/01)
+the final byte, splitting the identifier into `APC 25 a`. ECMA-48
+gives APC content no parameter structure, and terminals MUST NOT
+parse a Glyph Protocol message as if it had one.
 
 ### 3.2 Framing
 
@@ -1530,3 +1538,4 @@ nothing.
 | 2026-11-18 | v1.16   | Review from Kovid Goyal for kitty. `width` is an optional hint: a glyph is drawn into the cells its character occupies (§8.5.2), so an explicit width such as kitty's text sizing protocol (OSC 66), or a terminal's own rule for a codepoint followed by a space, wins over it; clipping is to that area. The grapheme query answers for the cluster printed as plain text; explicit widths are the client's business. `status=system` means as the terminal would currently render it in the regular face, symbol maps included. `q` may answer the new `reason=unknown` instead of stalling input on a font lookup, and terminals may rate-limit it. The payload is the last field of `r`, found by position, and never contains `;` (§3.2). `c` takes `reply=` and its reply echoes `cp`. The payload cap drops from 64 KiB to 32 KiB, and terminals may enforce a budget across sessions with the new `reason=no_space`. A full reset (RIS) MUST clear the glossary. A `colrv1` paint the terminal can't render rejects the registration instead of drawing a substitute, and §8.7 no longer claims the COLR parser adds no attack surface. §9 reasons from anything printed to the terminal being able to register and use block codepoints, and notes font fingerprinting through `q`. Appendix C has notes on lazy rasterization and cache keys. A client that sent payloads over 32 KiB, or relied on a `c` reply without `cp`, must adjust. |
 | 2026-11-18 | v1.17   | Added the `vg` payload format (§8.9) and made it the recommended one: SVG path data as text, in layers of fills, strokes and one level of clips, painted with the foreground, a fixed colour, or a linear or two-point conical gradient, with an optional matrix per layer, placed by `vb`, `fit` and `align` like SVG's `preserveAspectRatio`, and bounded by how much path crosses the cell rather than by bytes. It started from Mitchell Hashimoto's and Kovid Goyal's suggestions to accept SVG. Every payload format is now optional, `glyf` included: a terminal lists the ones it accepts in `s`, and rejects an `r` for any other with the new `reason=unsupported_format`. A registration without `fmt` is still `glyf`, so existing clients keep working where `glyf` is listed. Clients send only listed formats. §8 is now "Payload formats", and `glyf`'s scope is §8.1. |
 | 2026-11-19 | v1.18   | Review of v1.17 from Kovid Goyal, with measurements from kitty's implementation (kitty#10872). Terminals SHOULD bind a registration to text when it is printed, so overwriting or clearing one changes only text printed afterwards, and MUST then bound the replaced glyphs that text keeps alive (§9); they MAY instead apply a registration to all existing text. Clients MUST NOT rely on either and re-register and print again to change what's shown (§6.3, §7). `vg`'s limits are measured in the viewBox side `fit` maps onto the cell, the smaller one for `cover` and `stretch`, which closes a hole where a thin viewBox let path many times the cell's size through, and a viewBox's sides may differ by at most 4096 times (§8.9.3, §8.9.5). The spec now says paint cost is layers × pixels, which terminals bound by rasterizing lazily and caching and MAY cap. Gradients interpolate in non-premultiplied sRGB, as in SVG; in a glyph that mixes `fg` with fixed colours, `fg` is the opaque foreground; stroke styles come in either order, so `stroke=1/miter` is valid; empty path data is malformed; a number too large for a 32-bit float is `outline_too_large` wherever it appears. §6.2 gives the order in which a registration's problems are reported. `no_space` budgets may be per session. |
+| 2026-12-01 | v1.19   | Clarified §3.1: the `APC 2` reading is the escape-sequence structure, a single selector byte like kitty's `APC G`, not the parameter structure of CSI and DCS, which would split the identifier into `APC 25 a`; terminals MUST NOT parse a message with parameter structure. Raised by Ayman Bagabas while adding the protocol to uncurses. Wire format unchanged. |
