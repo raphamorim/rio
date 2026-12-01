@@ -1090,7 +1090,15 @@ digits, digits with a fraction, or a fraction alone, then an optional
 exponent; a `.` MUST be followed by a digit, so `1.` is not a number.
 A number too large for a 32-bit float is a limit (§8.9.5), not a
 syntax error: it is rejected with `reason=outline_too_large`, wherever
-it appears.
+it appears. A number is too large when it rounds to infinity as a
+32-bit float, rounding to nearest with ties to even, so from
+2^128 − 2^103 in magnitude. A number between the largest finite
+32-bit float and that bound rounds to the largest and fits; that
+includes the shortest decimal for the largest finite value, which is
+what float printers write for it (`340282350000000000000000000000000000000`).
+Terminals MUST round the decimal once, straight to 32 bits, since
+rounding it through a 64-bit float first can move a number just
+below the bound onto it.
 Numbers are separated by spaces, at most one comma, or a sign or `.`
 that can't continue the previous number. Arc flags are `0` or `1` and
 need no separator. Path data MUST start with a moveto, so empty path
@@ -1539,3 +1547,4 @@ nothing.
 | 2026-12-01 | v1.19   | Clarified §3.1: the `APC 2` reading is the escape-sequence structure, a single selector byte like kitty's `APC G`, not the parameter structure of CSI and DCS, which would split the identifier into `APC 25 a`; terminals MUST NOT parse a message with parameter structure. Raised by Ayman Bagabas while adding the protocol to uncurses. Wire format unchanged. |
 | 2026-12-01 | v1.20   | Rewrote the dispatch note in §3.1, which v1.19 left contradicting itself: it called first-byte dispatch the way DEC structures control strings, while DEC's structure for them is the DCS one, with parameters. APC content has no standard structure, and a message is identified by `25a1;`; first-byte dispatch on `2`, as kitty does for `G`, is one way to implement that. Added how a message reads in the DCS layout `APC P* I* Ft D* ST`, for terminals and libraries that parse APC that way: parameter `25`, no intermediates, final byte `a`, and data beginning `1;`, with the parameter compared as the bytes `25`, which identifies a message exactly as the prefix does. Raised by Ayman Bagabas. Dropped v1.19's requirement that terminals not parse a message with parameter structure. Wire format unchanged. |
 | 2026-12-01 | v1.21   | Removed the note in §3.1 that `2` would be an ECMA-35 private-use final byte in the shape of an escape sequence: under the DCS layout the same section describes, `2` is a parameter byte and `a` the final byte, so the note contradicted it. Suggested by Ayman Bagabas. Wire format unchanged. |
+| 2026-12-01 | v1.22   | Made "too large for a 32-bit float" in §8.9.2 exact: a number is too large when it rounds to infinity as a 32-bit float (round to nearest, ties to even), from 2^128 − 2^103 in magnitude, and it is rounded once, straight to 32 bits. The shortest decimal for the largest finite value, which float printers write for it (Rust's `f32` `Display`, Go's `FormatFloat(…, 32)`), is just above that value and fits. A terminal that compared the decimal with the largest finite value, or rounded it through a 64-bit float first, rejected numbers that fit. Wire format unchanged. |
