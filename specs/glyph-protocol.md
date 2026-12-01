@@ -105,25 +105,25 @@ Every Glyph Protocol message begins with the Unicode codepoint
 lowercase hex string `25a1`, followed by `;`. Terminals MUST
 ignore any APC message whose body does not begin with `25a1;`.
 
-Some terminals dispatch control strings the way DEC structures
-them, by intermediate and final bytes like an escape sequence. To
-such a dispatcher a Glyph Protocol message is `APC 2`: `2` (03/02)
-is the final byte, with no intermediates, and the rest of the
-identifier starts the command string, so `ESC _ 25a1 ; s ESC \`
-is `APC 2` with the command string `5a1;s`. A terminal that
-dispatches this way handles `APC 2` and checks that the command
-string begins with `5a1;`. An `APC 2` whose command string doesn't
-is not Glyph Protocol, and is treated like any unknown APC.
-`2` is in the 03/00–03/15 final range that ECMA-35 leaves for
+ECMA-48 gives APC content no structure, so this specification
+identifies a message only by its `25a1;` prefix. A terminal that
+picks an APC handler by its first byte, as kitty does for its
+graphics protocol (`APC G`), handles Glyph Protocol under `2` and
+checks that the body begins with `25a1;`; an APC starting with `2`
+that doesn't is not Glyph Protocol, and is treated like any unknown
+APC. In the shape of an escape sequence with no intermediates, `2`
+(03/02) would be a final byte in the range ECMA-35 leaves for
 private use.
 
-This is the structure of an escape sequence, where the byte after
-the introducer selects the command, as kitty's graphics protocol is
-`APC G`. It is not the parameter structure of CSI and of DEC's DCS:
-read that way, `2` and `5` would be parameter bytes and `a` (06/01)
-the final byte, splitting the identifier into `APC 25 a`. ECMA-48
-gives APC content no parameter structure, and terminals MUST NOT
-parse a Glyph Protocol message as if it had one.
+Read with the structure CSI uses and DEC gives DCS, `APC P* I* Ft D*
+ST`, a Glyph Protocol message is one parameter `25` (03/02 03/05),
+no intermediates, the final byte `a` (06/01), and a data string
+that begins with `1;`, as kitty's graphics protocol is no
+parameters, no intermediates, the final byte `G`, and its data. A
+terminal or library that parses APC this way recognises a message
+by those three fields, comparing the parameter as the two bytes
+`25` and not as the number 25, since `025a1;` is not a message.
+That is the same test as the `25a1;` prefix.
 
 ### 3.2 Framing
 
@@ -1539,3 +1539,4 @@ nothing.
 | 2026-11-18 | v1.17   | Added the `vg` payload format (§8.9) and made it the recommended one: SVG path data as text, in layers of fills, strokes and one level of clips, painted with the foreground, a fixed colour, or a linear or two-point conical gradient, with an optional matrix per layer, placed by `vb`, `fit` and `align` like SVG's `preserveAspectRatio`, and bounded by how much path crosses the cell rather than by bytes. It started from Mitchell Hashimoto's and Kovid Goyal's suggestions to accept SVG. Every payload format is now optional, `glyf` included: a terminal lists the ones it accepts in `s`, and rejects an `r` for any other with the new `reason=unsupported_format`. A registration without `fmt` is still `glyf`, so existing clients keep working where `glyf` is listed. Clients send only listed formats. §8 is now "Payload formats", and `glyf`'s scope is §8.1. |
 | 2026-11-19 | v1.18   | Review of v1.17 from Kovid Goyal, with measurements from kitty's implementation (kitty#10872). Terminals SHOULD bind a registration to text when it is printed, so overwriting or clearing one changes only text printed afterwards, and MUST then bound the replaced glyphs that text keeps alive (§9); they MAY instead apply a registration to all existing text. Clients MUST NOT rely on either and re-register and print again to change what's shown (§6.3, §7). `vg`'s limits are measured in the viewBox side `fit` maps onto the cell, the smaller one for `cover` and `stretch`, which closes a hole where a thin viewBox let path many times the cell's size through, and a viewBox's sides may differ by at most 4096 times (§8.9.3, §8.9.5). The spec now says paint cost is layers × pixels, which terminals bound by rasterizing lazily and caching and MAY cap. Gradients interpolate in non-premultiplied sRGB, as in SVG; in a glyph that mixes `fg` with fixed colours, `fg` is the opaque foreground; stroke styles come in either order, so `stroke=1/miter` is valid; empty path data is malformed; a number too large for a 32-bit float is `outline_too_large` wherever it appears. §6.2 gives the order in which a registration's problems are reported. `no_space` budgets may be per session. |
 | 2026-12-01 | v1.19   | Clarified §3.1: the `APC 2` reading is the escape-sequence structure, a single selector byte like kitty's `APC G`, not the parameter structure of CSI and DCS, which would split the identifier into `APC 25 a`; terminals MUST NOT parse a message with parameter structure. Raised by Ayman Bagabas while adding the protocol to uncurses. Wire format unchanged. |
+| 2026-12-01 | v1.20   | Rewrote the dispatch note in §3.1, which v1.19 left contradicting itself: it called first-byte dispatch the way DEC structures control strings, while DEC's structure for them is the DCS one, with parameters. APC content has no standard structure, and a message is identified by `25a1;`; first-byte dispatch on `2`, as kitty does for `G`, is one way to implement that. Added how a message reads in the DCS layout `APC P* I* Ft D* ST`, for terminals and libraries that parse APC that way: parameter `25`, no intermediates, final byte `a`, and data beginning `1;`, with the parameter compared as the bytes `25`, which identifies a message exactly as the prefix does. Raised by Ayman Bagabas. Dropped v1.19's requirement that terminals not parse a message with parameter structure. Wire format unchanged. |
