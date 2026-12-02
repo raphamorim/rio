@@ -1,7 +1,7 @@
 #[cfg(feature = "pty")]
 pub mod capi;
 
-pub mod key;
+pub use rio_vt::key;
 mod render_state;
 
 pub use key::{
@@ -704,33 +704,6 @@ fn kitty_flags(modes: rio_vt::ansi::KeyboardModes) -> key::KittyFlags {
     flags
 }
 
-/// Scheme-prefixed URL pattern for plain-text link detection. The engine
-/// is regex-automata (no lookbehind), so trailing prose punctuation is
-/// trimmed afterwards by `trailing_url_punctuation`.
-const URL_REGEX: &str = "(?:https://|http://|mailto:|ftp://|file:|ssh://|ssh:|git://|tel:|magnet:|ipfs://|ipns://|gemini://|gopher://|news:)[^\u{0000}-\u{001F}\u{007F}-\u{009F}<>\"\\s{|}\\^⟨⟩`]+";
-
-/// How many trailing characters of a URL match are prose punctuation
-/// rather than URL: `.,;:!?'"` always, and a closing paren/bracket only
-/// when its opener is not part of the match.
-fn trailing_url_punctuation(text: &str) -> usize {
-    let mut len = text.len();
-    let mut trimmed = 0;
-    while let Some(c) = text[..len].chars().last() {
-        let cut = match c {
-            '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '"' => true,
-            ')' => text[..len].matches('(').count() < text[..len].matches(')').count(),
-            ']' => text[..len].matches('[').count() < text[..len].matches(']').count(),
-            _ => false,
-        };
-        if !cut {
-            break;
-        }
-        len -= c.len_utf8();
-        trimmed += 1;
-    }
-    trimmed
-}
-
 pub struct Surface {
     id: SurfaceId,
     /// The terminal's glyph registry, when the delegate draws glyphs;
@@ -744,7 +717,7 @@ pub struct Surface {
     terminal: Arc<TerminalLock<Crosswords<Listener>>>,
     /// Compiled URL detector, built on first hover. Hit-testing runs per
     /// pointer event, so the four lazy DFAs must not be rebuilt each time.
-    url_regex: std::sync::Mutex<Option<rio_vt::crosswords::search::RegexSearch>>,
+    url_finder: std::sync::Mutex<rio_vt::crosswords::url::UrlFinder>,
     /// VT parser for host-injected output. Persistent so escape sequences
     /// split across `inject_output` calls resume mid-sequence instead of
     /// mis-parsing (and so its sync buffer is allocated once, not per
@@ -772,41 +745,6 @@ pub struct Surface {
         Machine<teletypewriter::Pty, Listener>,
         rio_vt::performer::State,
     )>,
-}
-
-/// Encode one mouse report. SGR (`CSI < b ; x ; y M`) when the program
-/// asked for it, else the original X10 form, whose coordinates are
-/// offset by 32 and cannot exceed 223 without the UTF-8 extension.
-fn mouse_report(
-    button: u8,
-    col: u16,
-    row: u16,
-    pressed: bool,
-    sgr: bool,
-    utf8: bool,
-) -> Vec<u8> {
-    let x = col.saturating_add(1);
-    let y = row.saturating_add(1);
-    if sgr {
-        // SGR keeps the real button and marks a release with lowercase `m`.
-        let end = if pressed { 'M' } else { 'm' };
-        return format!("\x1b[<{button};{x};{y}{end}").into_bytes();
-    }
-    // The X10/normal form has no release code: the button field collapses to
-    // 3, but the modifier/motion bits (bit 3 and up) are kept, matching xterm.
-    let encoded = if pressed { button } else { button | 3 };
-    let mut out = vec![0x1b, b'[', b'M', 32u8.saturating_add(encoded)];
-    for value in [x, y] {
-        if utf8 && value >= 95 {
-            // Two-byte UTF-8 for the extended range.
-            let encoded = char::from_u32(32 + value as u32).unwrap_or('\u{20}');
-            let mut buffer = [0u8; 4];
-            out.extend_from_slice(encoded.encode_utf8(&mut buffer).as_bytes());
-        } else {
-            out.push(32u8.saturating_add(value.min(223) as u8));
-        }
-    }
-    out
 }
 
 /// A pty with the shell `desc` names, or the user's login shell.
@@ -936,7 +874,7 @@ impl Surface {
                 // Terminals default alt to meta; the host may override it.
                 alt_is_meta: std::sync::atomic::AtomicBool::new(true),
                 terminal,
-                url_regex: std::sync::Mutex::new(None),
+                url_finder: std::sync::Mutex::default(),
                 processor: std::sync::Mutex::new(None),
                 inline_images,
                 cursor_shaping_break: Arc::new(std::sync::atomic::AtomicBool::new(true)),
@@ -976,7 +914,7 @@ impl Surface {
                 // Terminals default alt to meta; the host may override it.
                 alt_is_meta: std::sync::atomic::AtomicBool::new(true),
                 terminal,
-                url_regex: std::sync::Mutex::new(None),
+                url_finder: std::sync::Mutex::default(),
                 processor: std::sync::Mutex::new(None),
                 inline_images,
                 cursor_shaping_break: Arc::new(std::sync::atomic::AtomicBool::new(true)),
@@ -1249,59 +1187,17 @@ impl Surface {
         if lines == 0 {
             return false;
         }
-        let (mouse_mode, alt_screen, alt_scroll, app_cursor, sgr, utf8) = {
-            let terminal = self.terminal.lock();
-            let mode = terminal.mode();
-            (
-                mode.intersects(Mode::MOUSE_MODE),
-                mode.contains(Mode::ALT_SCREEN),
-                mode.contains(Mode::ALTERNATE_SCROLL),
-                mode.contains(Mode::APP_CURSOR),
-                mode.contains(Mode::SGR_MOUSE),
-                mode.contains(Mode::UTF8_MOUSE),
-            )
-        };
-        let shift = mods.contains(Modifiers::SHIFT);
-
-        if mouse_mode && !shift {
-            // Wheel buttons are 64 (up) and 65 (down), with the modifier
-            // bits every mouse report carries.
-            let mut button = if lines > 0 { 64 } else { 65 };
-            if mods.contains(Modifiers::SHIFT) {
-                button += 4;
+        let mode = self.terminal.lock().mode();
+        match rio_vt::mouse::wheel(mode, lines, col, row, mods) {
+            rio_vt::mouse::Wheel::Program(bytes) => {
+                self.write(bytes);
+                true
             }
-            if mods.contains(Modifiers::ALT) {
-                button += 8;
+            rio_vt::mouse::Wheel::Scrollback => {
+                self.scroll(lines);
+                false
             }
-            if mods.contains(Modifiers::CTRL) {
-                button += 16;
-            }
-            let mut out = Vec::new();
-            for _ in 0..lines.abs() {
-                out.extend_from_slice(&mouse_report(button, col, row, true, sgr, utf8));
-            }
-            self.write(out);
-            return true;
         }
-
-        if alt_screen && alt_scroll && !shift {
-            let up = lines > 0;
-            let seq: &[u8] = match (app_cursor, up) {
-                (true, true) => b"\x1bOA",
-                (true, false) => b"\x1bOB",
-                (false, true) => b"\x1b[A",
-                (false, false) => b"\x1b[B",
-            };
-            let mut out = Vec::with_capacity(seq.len() * lines.unsigned_abs() as usize);
-            for _ in 0..lines.abs() {
-                out.extend_from_slice(seq);
-            }
-            self.write(out);
-            return true;
-        }
-
-        self.scroll(lines);
-        false
     }
 
     /// Report a mouse button press/release to the program when it asked for
@@ -1318,34 +1214,14 @@ impl Surface {
         pressed: bool,
         mods: Modifiers,
     ) -> bool {
-        let (mouse_mode, x10, sgr, utf8) = {
-            let mode = self.terminal.lock().mode();
-            (
-                mode.intersects(Mode::MOUSE_MODE),
-                mode.contains(Mode::MOUSE_REPORT_X10),
-                mode.contains(Mode::SGR_MOUSE),
-                mode.contains(Mode::UTF8_MOUSE),
-            )
-        };
-        if !mouse_mode || mods.contains(Modifiers::SHIFT) {
-            return false;
-        }
-        // X10 (mode 9) reports only presses of the three main buttons, with
-        // no modifiers and no release.
-        if x10 && (!pressed || button > 2) {
-            return false;
-        }
-        let mut encoded = button;
-        if !x10 {
-            if mods.contains(Modifiers::ALT) {
-                encoded += 8;
+        let mode = self.terminal.lock().mode();
+        match rio_vt::mouse::button(mode, col, row, button, pressed, mods) {
+            Some(report) => {
+                self.write(report);
+                true
             }
-            if mods.contains(Modifiers::CTRL) {
-                encoded += 16;
-            }
+            None => false,
         }
-        self.write(mouse_report(encoded, col, row, pressed, sgr, utf8));
-        true
     }
 
     /// Report pointer motion for button-event (1002, a button held) and
@@ -1353,33 +1229,14 @@ impl Surface {
     /// held during a drag, or 3 when none is held. Returns true when a report
     /// was written.
     pub fn mouse_motion(&self, col: u16, row: u16, button: u8, mods: Modifiers) -> bool {
-        let (drag, motion, sgr, utf8) = {
-            let mode = self.terminal.lock().mode();
-            (
-                mode.contains(Mode::MOUSE_DRAG),
-                mode.contains(Mode::MOUSE_MOTION),
-                mode.contains(Mode::SGR_MOUSE),
-                mode.contains(Mode::UTF8_MOUSE),
-            )
-        };
-        if mods.contains(Modifiers::SHIFT) {
-            return false;
+        let mode = self.terminal.lock().mode();
+        match rio_vt::mouse::motion(mode, col, row, button, mods) {
+            Some(report) => {
+                self.write(report);
+                true
+            }
+            None => false,
         }
-        // 1002 reports motion only while a button is down; 1003 reports all.
-        let wanted = if button >= 3 { motion } else { drag || motion };
-        if !wanted {
-            return false;
-        }
-        // The motion bit (32) rides on top of the button.
-        let mut encoded = button.saturating_add(32);
-        if mods.contains(Modifiers::ALT) {
-            encoded += 8;
-        }
-        if mods.contains(Modifiers::CTRL) {
-            encoded += 16;
-        }
-        self.write(mouse_report(encoded, col, row, true, sgr, utf8));
-        true
     }
 
     pub fn scroll(&self, delta_lines: i32) {
@@ -1665,93 +1522,8 @@ impl Surface {
     /// URLs resolve whole. Hit-test shaped: call it from pointer events;
     /// OSC 8 links should be checked first, they are explicit.
     pub fn url_at(&self, viewport_line: u16, col: u16) -> Option<(String, u16, u16)> {
-        use rio_vt::crosswords::pos::Direction;
-        use rio_vt::crosswords::search::{RegexIter, RegexSearch};
-        use rio_vt::crosswords::square::CellFlags;
-
-        // A fully wrapped scrollback (one endless logical line) must not
-        // turn a hover into a whole-buffer regex scan.
-        const MAX_WRAP_SCAN: i32 = 100;
-
-        let mut guard = self.url_regex.lock().unwrap();
-        let regex = match guard.as_mut() {
-            Some(regex) => regex,
-            None => guard.insert(
-                RegexSearch::new(URL_REGEX).expect("static URL pattern compiles"),
-            ),
-        };
-
-        let term = self.terminal.lock();
-        let cols = term.columns();
-        let rows = term.screen_lines() as i32;
-        let history = term.history_size() as i32;
-        let display_offset = term.display_offset() as i32;
-        let grid_line = viewport_line as i32 - display_offset;
-        if grid_line >= rows || col as usize >= cols {
-            return None;
-        }
-        let point = Pos::new(Line(grid_line), PosColumn(col as usize));
-
-        let wraps = |line: i32| {
-            term.grid[Line(line)][PosColumn(cols - 1)]
-                .cell_flags()
-                .contains(CellFlags::WRAPLINE)
-        };
-        let mut start_line = grid_line;
-        while start_line > -history
-            && grid_line - start_line < MAX_WRAP_SCAN
-            && wraps(start_line - 1)
-        {
-            start_line -= 1;
-        }
-        let mut end_line = grid_line;
-        while end_line < rows - 1
-            && end_line - grid_line < MAX_WRAP_SCAN
-            && wraps(end_line)
-        {
-            end_line += 1;
-        }
-
-        let from = Pos::new(Line(start_line), PosColumn(0));
-        let to = Pos::new(Line(end_line), PosColumn(cols - 1));
-        for m in RegexIter::new(from, to, Direction::Right, &term, regex) {
-            let (s, mut e) = (*m.start(), *m.end());
-            if point < s {
-                break;
-            }
-            let text = term.bounds_to_string(s, e);
-            // The pattern is greedy about trailing punctuation; prose is
-            // not: `https://rio.dev,` links without the comma, and a paren
-            // only belongs to the URL when it was opened inside it.
-            let trim = trailing_url_punctuation(&text);
-            for _ in 0..trim {
-                if e.col.0 == 0 {
-                    e.row.0 -= 1;
-                    e.col = PosColumn(cols - 1);
-                } else {
-                    e.col.0 -= 1;
-                }
-            }
-            if point > e {
-                continue;
-            }
-            let uri: String = {
-                let chars = text.chars().count() - trim;
-                text.chars().take(chars).collect()
-            };
-            let start_col = if s.row.0 < grid_line {
-                0
-            } else {
-                s.col.0 as u16
-            };
-            let end_col = if e.row.0 > grid_line {
-                (cols - 1) as u16
-            } else {
-                e.col.0 as u16
-            };
-            return Some((uri, start_col, end_col));
-        }
-        None
+        let mut finder = self.url_finder.lock().unwrap();
+        finder.find(&self.terminal.lock(), viewport_line, col)
     }
 
     /// Dump the whole buffer (scrollback + screen) to plain text, so a
@@ -2246,35 +2018,6 @@ mod tests {
         assert_eq!(state.cell_cluster_text(0, 2).as_deref(), Some("e\u{301}"));
         // Plain cells report nothing.
         assert_eq!(state.cell_cluster_text(0, 3), None);
-    }
-
-    // SGR is the modern form; the X10 fallback offsets by 32.
-    #[test]
-    fn mouse_reports_encode_both_forms() {
-        // SGR press keeps the button and ends in `M`; release ends in `m`.
-        assert_eq!(
-            mouse_report(64, 4, 2, true, true, false),
-            b"\x1b[<64;5;3M".to_vec()
-        );
-        assert_eq!(
-            mouse_report(0, 4, 2, false, true, false),
-            b"\x1b[<0;5;3m".to_vec()
-        );
-        // X10 press offsets by 32; release collapses to button 3.
-        assert_eq!(
-            mouse_report(65, 0, 0, true, false, false),
-            vec![0x1b, b'[', b'M', 32 + 65, 33, 33]
-        );
-        assert_eq!(
-            mouse_report(0, 0, 0, false, false, false),
-            vec![0x1b, b'[', b'M', 32 + 3, 33, 33]
-        );
-        // A legacy release keeps the modifier bits: ctrl+left release is
-        // 16 | 3 = 19, not a bare 3.
-        assert_eq!(
-            mouse_report(16, 0, 0, false, false, false),
-            vec![0x1b, b'[', b'M', 32 + 19, 33, 33]
-        );
     }
 
     // Clicks and drags report only when the program asked; shift bypasses to

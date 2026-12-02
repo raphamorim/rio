@@ -24,6 +24,8 @@ use raw_window_handle::{
     HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle,
 };
 use std::ffi::{c_char, CStr};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 /// Reference-counted owner of the raw Vulkan handles whose destruction
@@ -168,6 +170,169 @@ pub struct VulkanContext {
     /// `instance` (declaration order) so the messenger handle is
     /// destroyed while the instance is still alive.
     _debug_messenger: Option<DebugMessenger>,
+
+    /// Set for a context made by [`VulkanContext::new_offscreen`]: it
+    /// has no surface or swapchain, and draws into images it shares
+    /// with the host as dmabufs instead.
+    offscreen: Option<Offscreen>,
+}
+
+/// DRM fourcc of `B8G8R8A8_UNORM`, the byte order B, G, R, A.
+pub const DRM_FORMAT_ARGB8888: u32 = u32::from_le_bytes(*b"AR24");
+/// Rows one after another: every importer reads it, but a GPU draws
+/// into a tiled layout faster. The fallback when no tiled layout is
+/// one both sides know.
+pub const DRM_FORMAT_MOD_LINEAR: u64 = 0;
+/// Images an offscreen context keeps at most: the one being drawn, the
+/// one the host shows, and one it may still be compositing.
+const MAX_OFFSCREEN_IMAGES: usize = 6;
+
+/// The images of an offscreen context. One is drawn per frame; the
+/// host takes the finished one with [`VulkanContext::take_dmabuf_frame`]
+/// and holds it until it drops the [`DmabufFrame`], so it is never drawn
+/// into while shown.
+struct Offscreen {
+    images: Vec<DmabufImage>,
+    /// The frame last finished, until the host takes it.
+    ready: Option<usize>,
+    memory_fd: khr::external_memory_fd::Device,
+    /// Present when the device does `VK_EXT_image_drm_format_modifier`.
+    modifier_loader: Option<ash::ext::image_drm_format_modifier::Device>,
+    /// Tiled layouts both the driver can draw into and the host can
+    /// import, with their memory plane count, in the host's order of
+    /// preference. Empty: linear only.
+    modifiers: Vec<(u64, u32)>,
+    /// Where finished images go: `QUEUE_FAMILY_FOREIGN_EXT` when the
+    /// driver has it (the host may be another driver), else the core
+    /// `QUEUE_FAMILY_EXTERNAL`.
+    release_family: u32,
+    /// Sync through the dmabuf itself, when the device and the kernel
+    /// (Linux 6.0) allow: `None` falls back to the CPU waiting for each
+    /// frame before the host gets it.
+    sync: Option<DmabufSync>,
+}
+
+/// GPU-side sync with the host, through the dmabufs' own fences: the
+/// host's compositor waits for a frame to be drawn, and drawing into an
+/// image waits for the host's reads of it, with no CPU wait either way.
+struct DmabufSync {
+    loader: khr::external_semaphore_fd::Device,
+    slots: [SlotSync; FRAMES_IN_FLIGHT],
+}
+
+struct SlotSync {
+    /// The host's reads of the frame's image, imported from its dmabuf.
+    host_done: vk::Semaphore,
+    /// Signalled when the frame is drawn, exported into its dmabuf.
+    rendered: vk::Semaphore,
+    /// `host_done` holds a fence this frame's submit waits on.
+    waits: bool,
+}
+
+const DMA_BUF_SYNC_WRITE: u32 = 2;
+/// `_IOWR('b', 2, struct dma_buf_export_sync_file)`.
+const DMA_BUF_IOCTL_EXPORT_SYNC_FILE: u64 = 0xC008_6202;
+/// `_IOW('b', 3, struct dma_buf_import_sync_file)`.
+const DMA_BUF_IOCTL_IMPORT_SYNC_FILE: u64 = 0x4008_6203;
+
+#[repr(C)]
+struct DmaBufSyncFile {
+    flags: u32,
+    fd: i32,
+}
+
+/// Every fence a writer of `dmabuf` must wait for (its readers' and
+/// writers'), as a sync file.
+fn dmabuf_export_sync_file(dmabuf: BorrowedFd<'_>) -> std::io::Result<OwnedFd> {
+    let mut arg = DmaBufSyncFile {
+        flags: DMA_BUF_SYNC_WRITE,
+        fd: -1,
+    };
+    let result = unsafe {
+        libc::ioctl(
+            dmabuf.as_raw_fd(),
+            DMA_BUF_IOCTL_EXPORT_SYNC_FILE as _,
+            &mut arg,
+        )
+    };
+    if result < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(arg.fd) })
+}
+
+/// Add `sync_file` to `dmabuf` as a write: its readers wait for it.
+fn dmabuf_import_sync_file(
+    dmabuf: BorrowedFd<'_>,
+    sync_file: BorrowedFd<'_>,
+) -> std::io::Result<()> {
+    let mut arg = DmaBufSyncFile {
+        flags: DMA_BUF_SYNC_WRITE,
+        fd: sync_file.as_raw_fd(),
+    };
+    let result = unsafe {
+        libc::ioctl(
+            dmabuf.as_raw_fd(),
+            DMA_BUF_IOCTL_IMPORT_SYNC_FILE as _,
+            &mut arg,
+        )
+    };
+    if result < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+struct DmabufImage {
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+    view: vk::ImageView,
+    fd: OwnedFd,
+    extent: vk::Extent2D,
+    modifier: u64,
+    /// `(offset, stride)` of each memory plane, all in the one fd.
+    planes: Vec<(u32, u32)>,
+    /// Set while the host holds a frame of this image.
+    held: Arc<AtomicBool>,
+}
+
+/// One plane of a [`DmabufFrame`].
+pub struct DmabufPlane {
+    /// The host's own duplicate of the image's dmabuf.
+    pub fd: OwnedFd,
+    pub offset: u32,
+    pub stride: u32,
+}
+
+/// A finished frame, for a host that composites it itself:
+/// `DRM_FORMAT_ARGB8888` with premultiplied alpha, in `modifier`'s
+/// layout. The GPU is done with it. Its image is not drawn into again
+/// until the frame is dropped, so the host keeps it for as long as it
+/// shows the frame.
+pub struct DmabufFrame {
+    pub planes: Vec<DmabufPlane>,
+    pub width: u32,
+    pub height: u32,
+    pub fourcc: u32,
+    pub modifier: u64,
+    hold: DmabufHold,
+}
+
+impl DmabufFrame {
+    /// The planes, and the hold that keeps the image out of the drawing
+    /// rotation, for a host that hands them to different owners.
+    pub fn into_parts(self) -> (Vec<DmabufPlane>, DmabufHold) {
+        (self.planes, self.hold)
+    }
+}
+
+/// Keeps the frame's image out of the drawing rotation until dropped.
+pub struct DmabufHold(Arc<AtomicBool>);
+
+impl Drop for DmabufHold {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 /// Owns one `vk::DebugUtilsMessengerEXT` and its loader. Destroyed
@@ -231,7 +396,12 @@ impl VulkanContext {
         let (physical_device, queue_family_index) =
             pick_physical_device(&instance, &surface_loader, surface);
 
-        let device = create_device(&instance, physical_device, queue_family_index);
+        let device = create_device(
+            &instance,
+            physical_device,
+            queue_family_index,
+            &[khr::swapchain::NAME.as_ptr()],
+        );
         let queue = unsafe { device.get_device_queue(queue_family_index, 0) };
         let pipeline_cache = create_pipeline_cache(&device);
 
@@ -304,6 +474,7 @@ impl VulkanContext {
             surface,
             surface_loader,
             _debug_messenger,
+            offscreen: None,
         }
     }
 
@@ -323,6 +494,11 @@ impl VulkanContext {
         }
         self.size.width = width as f32;
         self.size.height = height as f32;
+        if self.offscreen.is_some() {
+            // Images of the old size go as they come free.
+            self.swapchain_extent = vk::Extent2D { width, height };
+            return;
+        }
         self.recreate_swapchain(width, height);
     }
 
@@ -368,6 +544,9 @@ impl VulkanContext {
     /// buffer. Returns `None` if the swapchain needed recreation (caller
     /// should skip this frame).
     pub fn acquire_frame(&mut self) -> Option<VulkanFrame> {
+        if self.offscreen.is_some() {
+            return self.acquire_offscreen_frame();
+        }
         // Honor a recreate request observed on the previous tick
         // (suboptimal acquire, suboptimal present, or OUT_OF_DATE on
         // present). Mirrors wgpu/Metal/wgpu-via-zed practice: keep
@@ -441,6 +620,10 @@ impl VulkanContext {
 
     /// End the command buffer, submit, present, advance frame index.
     pub fn present_frame(&mut self, frame: VulkanFrame) {
+        if self.offscreen.is_some() {
+            self.finish_offscreen_frame(frame);
+            return;
+        }
         let sync = &self.frames[frame.slot];
         unsafe {
             self.shared
@@ -1004,6 +1187,754 @@ impl Drop for VulkanImage {
     }
 }
 
+impl VulkanContext {
+    /// A context with no window, for a host that composites each frame
+    /// itself, such as a GTK widget: it draws into images exported as
+    /// dmabufs, which the host takes with [`Self::take_dmabuf_frame`].
+    /// `size` is in physical pixels. `host_modifiers` are the layouts
+    /// the host can import `DRM_FORMAT_ARGB8888` in, best first; the
+    /// images use the first of them the driver can draw into, or are
+    /// linear. An error, rather than a panic, when there is no Vulkan
+    /// or no device that exports dmabufs, so the host can fall back.
+    pub fn new_offscreen(
+        size: SugarloafWindowSize,
+        scale: f32,
+        host_modifiers: &[u64],
+    ) -> Result<Self, String> {
+        let format = vk::Format::B8G8R8A8_UNORM;
+        let entry =
+            unsafe { Entry::load() }.map_err(|e| format!("no Vulkan loader: {e}"))?;
+        let validation_requested = validation_requested();
+        let instance = create_instance_with(&entry, Vec::new(), validation_requested)
+            .map_err(|e| format!("vkCreateInstance: {e}"))?;
+        let _debug_messenger = if validation_requested {
+            create_debug_messenger(&entry, &instance)
+        } else {
+            None
+        };
+
+        let Some(device) = pick_offscreen_device(&instance, format) else {
+            drop(_debug_messenger);
+            unsafe { instance.destroy_instance(None) };
+            return Err("no Vulkan device exports dmabufs".to_string());
+        };
+        let mut extensions = vec![
+            khr::external_memory_fd::NAME.as_ptr(),
+            ash::ext::external_memory_dma_buf::NAME.as_ptr(),
+        ];
+        if device.modifiers {
+            extensions.push(ash::ext::image_drm_format_modifier::NAME.as_ptr());
+        }
+        if device.foreign_queue {
+            extensions.push(ash::ext::queue_family_foreign::NAME.as_ptr());
+        }
+        if device.sync_fd {
+            extensions.push(khr::external_semaphore_fd::NAME.as_ptr());
+        }
+        let physical_device = device.physical_device;
+        let queue_family_index = device.queue_family_index;
+        let device_handle =
+            create_device(&instance, physical_device, queue_family_index, &extensions);
+        let queue = unsafe { device_handle.get_device_queue(queue_family_index, 0) };
+        let pipeline_cache = create_pipeline_cache(&device_handle);
+        let frames = create_frames(&device_handle, queue_family_index);
+        let memory_fd = khr::external_memory_fd::Device::new(&instance, &device_handle);
+        let sync = if device.sync_fd {
+            create_dmabuf_sync(&instance, &device_handle)
+        } else {
+            None
+        };
+        let modifier_loader = device.modifiers.then(|| {
+            ash::ext::image_drm_format_modifier::Device::new(&instance, &device_handle)
+        });
+        let modifiers = if device.modifiers {
+            drawable_modifiers(&instance, physical_device, format, host_modifiers)
+        } else {
+            Vec::new()
+        };
+        // Neither extension is enabled: these only hold stubs, which
+        // `Drop` never calls for the null handles below.
+        let surface_loader = khr::surface::Instance::new(&entry, &instance);
+        let swapchain_loader = khr::swapchain::Device::new(&instance, &device_handle);
+
+        tracing::info!(
+            "Vulkan offscreen device: {}, {} drawable dmabuf layouts the host takes, {} sync",
+            physical_device_name(&instance, physical_device),
+            modifiers.len(),
+            if sync.is_some() { "dmabuf" } else { "CPU" },
+        );
+
+        let shared = Arc::new(VkShared {
+            raw: device_handle,
+            instance,
+            physical_device,
+            _entry: entry,
+        });
+
+        Ok(VulkanContext {
+            size,
+            scale,
+            supports_f16: false,
+            colorspace: Colorspace::Srgb,
+            needs_recreate: false,
+            frame_index: 0,
+            frames,
+            swapchain_extent: vk::Extent2D {
+                width: (size.width as u32).max(1),
+                height: (size.height as u32).max(1),
+            },
+            swapchain_color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR,
+            swapchain_format: format,
+            swapchain_images: Vec::new(),
+            swapchain_views: Vec::new(),
+            swapchain: vk::SwapchainKHR::null(),
+            swapchain_loader,
+            queue,
+            queue_family_index,
+            shared,
+            pipeline_cache,
+            surface: vk::SurfaceKHR::null(),
+            surface_loader,
+            _debug_messenger,
+            offscreen: Some(Offscreen {
+                images: Vec::new(),
+                ready: None,
+                memory_fd,
+                modifier_loader,
+                modifiers,
+                release_family: if device.foreign_queue {
+                    vk::QUEUE_FAMILY_FOREIGN_EXT
+                } else {
+                    vk::QUEUE_FAMILY_EXTERNAL
+                },
+                sync,
+            }),
+        })
+    }
+
+    /// Whether this context draws into dmabufs instead of a swapchain.
+    #[inline]
+    pub fn is_offscreen(&self) -> bool {
+        self.offscreen.is_some()
+    }
+
+    /// For an offscreen context, the queue families a finished image
+    /// passes between: from this queue to the host.
+    pub fn offscreen_release(&self) -> Option<(u32, u32)> {
+        let offscreen = self.offscreen.as_ref()?;
+        Some((self.queue_family_index, offscreen.release_family))
+    }
+
+    /// The frame last drawn by an offscreen context, once: `None` when
+    /// nothing new was drawn since the last call.
+    pub fn take_dmabuf_frame(&mut self) -> Option<DmabufFrame> {
+        let offscreen = self.offscreen.as_mut()?;
+        let index = offscreen.ready.take()?;
+        let image = &offscreen.images[index];
+        let planes = image
+            .planes
+            .iter()
+            .map(|&(offset, stride)| {
+                Some(DmabufPlane {
+                    fd: image.fd.try_clone().ok()?,
+                    offset,
+                    stride,
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        image.held.store(true, Ordering::Release);
+        Some(DmabufFrame {
+            planes,
+            width: image.extent.width,
+            height: image.extent.height,
+            fourcc: DRM_FORMAT_ARGB8888,
+            modifier: image.modifier,
+            hold: DmabufHold(image.held.clone()),
+        })
+    }
+
+    /// The next image no one holds, at the current size: made when
+    /// there is none and the cap allows, else the frame is skipped.
+    fn acquire_offscreen_frame(&mut self) -> Option<VulkanFrame> {
+        let slot = self.frame_index;
+        let extent = self.swapchain_extent;
+        let format = self.swapchain_format;
+        let shared = self.shared.clone();
+        let sync = &self.frames[slot];
+        let offscreen = self.offscreen.as_mut()?;
+
+        // Images of an old size go once the host lets them go, and once
+        // the GPU is done drawing them: frames don't wait on the CPU.
+        let stale = |image: &DmabufImage| {
+            image.extent != extent && !image.held.load(Ordering::Acquire)
+        };
+        if offscreen.images.iter().any(stale) {
+            let fences: Vec<vk::Fence> =
+                self.frames.iter().map(|frame| frame.in_flight).collect();
+            unsafe {
+                shared
+                    .wait_for_fences(&fences, true, u64::MAX)
+                    .expect("wait_for_fences");
+            }
+            let mut index = 0;
+            while index < offscreen.images.len() {
+                if stale(&offscreen.images[index]) {
+                    destroy_dmabuf_image(&shared, offscreen.images.swap_remove(index));
+                } else {
+                    index += 1;
+                }
+            }
+            // Indices moved; a frame of the old size is stale anyway.
+            offscreen.ready = None;
+        }
+        let free = offscreen.images.iter().position(|image| {
+            image.extent == extent && !image.held.load(Ordering::Acquire)
+        });
+        let index = match free {
+            Some(index) => index,
+            None if offscreen.images.len() < MAX_OFFSCREEN_IMAGES => {
+                match create_dmabuf_image(&shared, offscreen, extent, format) {
+                    Ok(image) => {
+                        offscreen.images.push(image);
+                        offscreen.images.len() - 1
+                    }
+                    Err(err) => {
+                        tracing::error!("offscreen image: {err}");
+                        return None;
+                    }
+                }
+            }
+            None => {
+                tracing::debug!("every offscreen image is held: frame skipped");
+                return None;
+            }
+        };
+        if offscreen.ready == Some(index) {
+            offscreen.ready = None;
+        }
+        let image = &offscreen.images[index];
+
+        unsafe {
+            shared
+                .wait_for_fences(&[sync.in_flight], true, u64::MAX)
+                .expect("wait_for_fences");
+        }
+        // The host may still be reading this image (its texture is gone,
+        // its compositing may not be): the draw waits on the GPU for that.
+        if let Some(dmabuf_sync) = offscreen.sync.as_mut() {
+            let slot_sync = &mut dmabuf_sync.slots[slot];
+            slot_sync.waits = false;
+            let imported = dmabuf_export_sync_file(image.fd.as_fd()).and_then(|fence| {
+                let info = vk::ImportSemaphoreFdInfoKHR::default()
+                    .semaphore(slot_sync.host_done)
+                    .flags(vk::SemaphoreImportFlags::TEMPORARY)
+                    .handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD)
+                    .fd(fence.as_raw_fd());
+                unsafe { dmabuf_sync.loader.import_semaphore_fd(&info) }
+                    .map_err(|e| std::io::Error::other(format!("{e}")))?;
+                // Vulkan owns the fd now.
+                let _ = fence.into_raw_fd();
+                Ok(())
+            });
+            match imported {
+                Ok(()) => slot_sync.waits = true,
+                Err(err) => {
+                    tracing::warn!("dmabuf sync off, the CPU waits for frames: {err}");
+                    disable_dmabuf_sync(&shared, offscreen);
+                }
+            }
+        }
+        let image = &offscreen.images[index];
+
+        unsafe {
+            shared
+                .reset_fences(&[sync.in_flight])
+                .expect("reset_fences");
+            shared
+                .reset_command_pool(sync.cmd_pool, vk::CommandPoolResetFlags::empty())
+                .expect("reset_command_pool");
+            shared
+                .begin_command_buffer(
+                    sync.cmd_buffer,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )
+                .expect("begin_command_buffer");
+        }
+
+        Some(VulkanFrame {
+            image_index: index as u32,
+            image: image.image,
+            image_view: image.view,
+            cmd_buffer: sync.cmd_buffer,
+            extent,
+            format,
+            slot,
+        })
+    }
+
+    /// Submit the frame. With dmabuf sync, the frame's fence goes into
+    /// its dmabuf and the CPU moves on: the host's compositor waits for
+    /// it on the GPU. Without, the CPU waits for the GPU here, so the
+    /// host reads a complete image.
+    fn finish_offscreen_frame(&mut self, frame: VulkanFrame) {
+        let sync = &self.frames[frame.slot];
+        let shared = self.shared.clone();
+        let Some(offscreen) = self.offscreen.as_mut() else {
+            return;
+        };
+        let index = frame.image_index as usize;
+        let cmd_buffers = [sync.cmd_buffer];
+        unsafe {
+            shared
+                .end_command_buffer(sync.cmd_buffer)
+                .expect("end_command_buffer");
+        }
+
+        let synced = match offscreen.sync.as_ref() {
+            Some(dmabuf_sync) => {
+                let slot_sync = &dmabuf_sync.slots[frame.slot];
+                let wait = [slot_sync.host_done];
+                let stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
+                let signal = [slot_sync.rendered];
+                let mut submit = vk::SubmitInfo::default()
+                    .command_buffers(&cmd_buffers)
+                    .signal_semaphores(&signal);
+                if slot_sync.waits {
+                    submit = submit.wait_semaphores(&wait).wait_dst_stage_mask(&stages);
+                }
+                unsafe {
+                    shared
+                        .queue_submit(self.queue, &[submit], sync.in_flight)
+                        .expect("queue_submit");
+                }
+                let info = vk::SemaphoreGetFdInfoKHR::default()
+                    .semaphore(slot_sync.rendered)
+                    .handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
+                match unsafe { dmabuf_sync.loader.get_semaphore_fd(&info) } {
+                    // Already signalled: nothing for the host to wait on.
+                    Ok(-1) => Ok(()),
+                    Ok(raw) => {
+                        let fence = unsafe { OwnedFd::from_raw_fd(raw) };
+                        dmabuf_import_sync_file(
+                            offscreen.images[index].fd.as_fd(),
+                            fence.as_fd(),
+                        )
+                    }
+                    Err(e) => Err(std::io::Error::other(format!("{e}"))),
+                }
+            }
+            None => {
+                let submit = vk::SubmitInfo::default().command_buffers(&cmd_buffers);
+                unsafe {
+                    shared
+                        .queue_submit(self.queue, &[submit], sync.in_flight)
+                        .expect("queue_submit");
+                }
+                Err(std::io::Error::other("no dmabuf sync"))
+            }
+        };
+        if let Err(err) = synced {
+            if offscreen.sync.is_some() {
+                tracing::warn!("dmabuf sync off, the CPU waits for frames: {err}");
+                unsafe {
+                    shared
+                        .wait_for_fences(&[sync.in_flight], true, u64::MAX)
+                        .expect("wait_for_fences");
+                }
+                disable_dmabuf_sync(&shared, offscreen);
+            } else {
+                unsafe {
+                    shared
+                        .wait_for_fences(&[sync.in_flight], true, u64::MAX)
+                        .expect("wait_for_fences");
+                }
+            }
+        }
+        offscreen.ready = Some(index);
+        self.frame_index = (self.frame_index + 1) % FRAMES_IN_FLIGHT;
+    }
+}
+
+/// The semaphores for dmabuf sync, when the device can import and
+/// export sync files with them; `None` otherwise.
+fn create_dmabuf_sync(instance: &Instance, device: &Device) -> Option<DmabufSync> {
+    let loader = khr::external_semaphore_fd::Device::new(instance, device);
+    let create = |exported: bool| {
+        let mut export = vk::ExportSemaphoreCreateInfo::default()
+            .handle_types(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
+        let mut info = vk::SemaphoreCreateInfo::default();
+        if exported {
+            info = info.push_next(&mut export);
+        }
+        unsafe { device.create_semaphore(&info, None) }.ok()
+    };
+    let mut slots = Vec::with_capacity(FRAMES_IN_FLIGHT);
+    for _ in 0..FRAMES_IN_FLIGHT {
+        let (Some(host_done), Some(rendered)) = (create(false), create(true)) else {
+            for slot in &slots {
+                destroy_slot_sync(device, slot);
+            }
+            return None;
+        };
+        slots.push(SlotSync {
+            host_done,
+            rendered,
+            waits: false,
+        });
+    }
+    let slots: [SlotSync; FRAMES_IN_FLIGHT] = slots.try_into().ok()?;
+    Some(DmabufSync { loader, slots })
+}
+
+fn destroy_slot_sync(device: &Device, slot: &SlotSync) {
+    unsafe {
+        device.destroy_semaphore(slot.host_done, None);
+        device.destroy_semaphore(slot.rendered, None);
+    }
+}
+
+/// Back to the CPU waiting for each frame, for good: the kernel or the
+/// driver refused a sync file.
+fn disable_dmabuf_sync(shared: &VkShared, offscreen: &mut Offscreen) {
+    if let Some(sync) = offscreen.sync.take() {
+        unsafe {
+            let _ = shared.device_wait_idle();
+        }
+        for slot in &sync.slots {
+            destroy_slot_sync(shared, slot);
+        }
+    }
+}
+
+/// A device an offscreen context can use.
+struct OffscreenDevice {
+    physical_device: vk::PhysicalDevice,
+    queue_family_index: u32,
+    /// `VK_EXT_image_drm_format_modifier`: tiled dmabufs.
+    modifiers: bool,
+    /// `VK_EXT_queue_family_foreign`.
+    foreign_queue: bool,
+    /// `VK_KHR_external_semaphore_fd`: sync files for the dmabufs.
+    sync_fd: bool,
+}
+
+/// The best device with a graphics queue that exports dmabufs and can
+/// draw into a linear `format` image, the layout every host imports.
+fn pick_offscreen_device(
+    instance: &Instance,
+    format: vk::Format,
+) -> Option<OffscreenDevice> {
+    let devices = unsafe { instance.enumerate_physical_devices() }.ok()?;
+    let mut best: Option<(OffscreenDevice, i32)> = None;
+    for device in devices {
+        let props = unsafe { instance.get_physical_device_properties(device) };
+        if props.api_version < vk::API_VERSION_1_3 {
+            continue;
+        }
+        let extensions =
+            unsafe { instance.enumerate_device_extension_properties(device) }
+                .unwrap_or_default();
+        let has = |name: &CStr| {
+            extensions
+                .iter()
+                .any(|e| e.extension_name_as_c_str() == Ok(name))
+        };
+        if !has(khr::external_memory_fd::NAME)
+            || !has(ash::ext::external_memory_dma_buf::NAME)
+        {
+            continue;
+        }
+        let linear =
+            unsafe { instance.get_physical_device_format_properties(device, format) }
+                .linear_tiling_features
+                .contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT);
+        if !linear {
+            continue;
+        }
+        let families =
+            unsafe { instance.get_physical_device_queue_family_properties(device) };
+        let Some(queue_family_index) = families
+            .iter()
+            .position(|family| family.queue_flags.contains(vk::QueueFlags::GRAPHICS))
+        else {
+            continue;
+        };
+        let score = match props.device_type {
+            vk::PhysicalDeviceType::DISCRETE_GPU => 1000,
+            vk::PhysicalDeviceType::INTEGRATED_GPU => 500,
+            vk::PhysicalDeviceType::VIRTUAL_GPU => 100,
+            vk::PhysicalDeviceType::CPU => 10,
+            _ => 1,
+        };
+        if best.as_ref().is_none_or(|(_, s)| score > *s) {
+            best = Some((
+                OffscreenDevice {
+                    physical_device: device,
+                    queue_family_index: queue_family_index as u32,
+                    modifiers: has(ash::ext::image_drm_format_modifier::NAME),
+                    foreign_queue: has(ash::ext::queue_family_foreign::NAME),
+                    sync_fd: has(khr::external_semaphore_fd::NAME),
+                },
+                score,
+            ));
+        }
+    }
+    best.map(|(device, _)| device)
+}
+
+/// Of `host`'s layouts (best first), the ones the driver can draw a
+/// `format` image in, with their memory plane counts.
+fn drawable_modifiers(
+    instance: &Instance,
+    physical_device: vk::PhysicalDevice,
+    format: vk::Format,
+    host: &[u64],
+) -> Vec<(u64, u32)> {
+    let count = {
+        let mut list = vk::DrmFormatModifierPropertiesListEXT::default();
+        let mut props = vk::FormatProperties2::default().push_next(&mut list);
+        unsafe {
+            instance.get_physical_device_format_properties2(
+                physical_device,
+                format,
+                &mut props,
+            )
+        };
+        list.drm_format_modifier_count as usize
+    };
+    let mut entries = vec![vk::DrmFormatModifierPropertiesEXT::default(); count];
+    {
+        let mut list = vk::DrmFormatModifierPropertiesListEXT::default()
+            .drm_format_modifier_properties(&mut entries);
+        let mut props = vk::FormatProperties2::default().push_next(&mut list);
+        unsafe {
+            instance.get_physical_device_format_properties2(
+                physical_device,
+                format,
+                &mut props,
+            )
+        };
+    }
+    host.iter()
+        .filter_map(|&modifier| {
+            entries
+                .iter()
+                .find(|entry| {
+                    entry.drm_format_modifier == modifier
+                        && entry
+                            .drm_format_modifier_tiling_features
+                            .contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT)
+                })
+                .map(|entry| (modifier, entry.drm_format_modifier_plane_count))
+        })
+        .collect()
+}
+
+/// An image to draw into, exported as a dmabuf: tiled in one of the
+/// layouts both sides know when there is one, linear otherwise.
+fn create_dmabuf_image(
+    shared: &VkShared,
+    offscreen: &Offscreen,
+    extent: vk::Extent2D,
+    format: vk::Format,
+) -> Result<DmabufImage, String> {
+    if let Some(loader) = &offscreen.modifier_loader {
+        if !offscreen.modifiers.is_empty() {
+            match create_dmabuf_image_in(
+                shared,
+                offscreen,
+                extent,
+                format,
+                Some((loader, &offscreen.modifiers)),
+            ) {
+                Ok(image) => return Ok(image),
+                Err(err) => tracing::warn!("tiled dmabuf image: {err}; using linear"),
+            }
+        }
+    }
+    create_dmabuf_image_in(shared, offscreen, extent, format, None)
+}
+
+fn create_dmabuf_image_in(
+    shared: &VkShared,
+    offscreen: &Offscreen,
+    extent: vk::Extent2D,
+    format: vk::Format,
+    tiled: Option<(&ash::ext::image_drm_format_modifier::Device, &[(u64, u32)])>,
+) -> Result<DmabufImage, String> {
+    let modifiers: Vec<u64> = tiled
+        .map(|(_, list)| list.iter().map(|&(modifier, _)| modifier).collect())
+        .unwrap_or_default();
+    let mut external = vk::ExternalMemoryImageCreateInfo::default()
+        .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+    let mut modifier_list = vk::ImageDrmFormatModifierListCreateInfoEXT::default()
+        .drm_format_modifiers(&modifiers);
+    let mut info = vk::ImageCreateInfo::default()
+        .image_type(vk::ImageType::TYPE_2D)
+        .format(format)
+        .extent(vk::Extent3D {
+            width: extent.width,
+            height: extent.height,
+            depth: 1,
+        })
+        .mip_levels(1)
+        .array_layers(1)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .tiling(if tiled.is_some() {
+            vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT
+        } else {
+            vk::ImageTiling::LINEAR
+        })
+        .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE)
+        .initial_layout(vk::ImageLayout::UNDEFINED)
+        .push_next(&mut external);
+    if tiled.is_some() {
+        info = info.push_next(&mut modifier_list);
+    }
+
+    unsafe {
+        let image = shared
+            .create_image(&info, None)
+            .map_err(|e| format!("create_image: {e}"))?;
+        let fail = |what: &str, err: vk::Result| {
+            shared.destroy_image(image, None);
+            format!("{what}: {err}")
+        };
+
+        let requirements = shared.get_image_memory_requirements(image);
+        let memory_props = shared
+            .instance
+            .get_physical_device_memory_properties(shared.physical_device);
+        let allowed = |index: u32| requirements.memory_type_bits & (1 << index) != 0;
+        let memory_type = (0..memory_props.memory_type_count)
+            .find(|&index| {
+                allowed(index)
+                    && memory_props.memory_types[index as usize]
+                        .property_flags
+                        .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            })
+            .or_else(|| {
+                (0..memory_props.memory_type_count).find(|&index| allowed(index))
+            });
+        let Some(memory_type) = memory_type else {
+            return Err(fail("memory type", vk::Result::ERROR_FEATURE_NOT_PRESENT));
+        };
+        let mut export = vk::ExportMemoryAllocateInfo::default()
+            .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+        let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
+        let allocate = vk::MemoryAllocateInfo::default()
+            .allocation_size(requirements.size)
+            .memory_type_index(memory_type)
+            .push_next(&mut export)
+            .push_next(&mut dedicated);
+        let memory = shared
+            .allocate_memory(&allocate, None)
+            .map_err(|e| fail("allocate_memory", e))?;
+        let free = |what: &str, err: vk::Result| {
+            shared.free_memory(memory, None);
+            fail(what, err)
+        };
+        shared
+            .bind_image_memory(image, memory, 0)
+            .map_err(|e| free("bind_image_memory", e))?;
+
+        let (modifier, plane_count) = match tiled {
+            Some((loader, list)) => {
+                let mut props = vk::ImageDrmFormatModifierPropertiesEXT::default();
+                loader
+                    .get_image_drm_format_modifier_properties(image, &mut props)
+                    .map_err(|e| free("image modifier", e))?;
+                let modifier = props.drm_format_modifier;
+                let Some(&(_, planes)) = list.iter().find(|(m, _)| *m == modifier) else {
+                    return Err(free(
+                        "driver chose a modifier not offered",
+                        vk::Result::ERROR_UNKNOWN,
+                    ));
+                };
+                (modifier, planes)
+            }
+            None => (DRM_FORMAT_MOD_LINEAR, 1),
+        };
+        const MEMORY_PLANES: [vk::ImageAspectFlags; 4] = [
+            vk::ImageAspectFlags::MEMORY_PLANE_0_EXT,
+            vk::ImageAspectFlags::MEMORY_PLANE_1_EXT,
+            vk::ImageAspectFlags::MEMORY_PLANE_2_EXT,
+            vk::ImageAspectFlags::MEMORY_PLANE_3_EXT,
+        ];
+        if plane_count as usize > MEMORY_PLANES.len() {
+            return Err(free("too many memory planes", vk::Result::ERROR_UNKNOWN));
+        }
+        let planes = (0..plane_count as usize)
+            .map(|plane| {
+                let aspect_mask = if tiled.is_some() {
+                    MEMORY_PLANES[plane]
+                } else {
+                    vk::ImageAspectFlags::COLOR
+                };
+                let layout = shared.get_image_subresource_layout(
+                    image,
+                    vk::ImageSubresource {
+                        aspect_mask,
+                        mip_level: 0,
+                        array_layer: 0,
+                    },
+                );
+                (layout.offset as u32, layout.row_pitch as u32)
+            })
+            .collect();
+
+        let raw_fd = offscreen
+            .memory_fd
+            .get_memory_fd(
+                &vk::MemoryGetFdInfoKHR::default()
+                    .memory(memory)
+                    .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT),
+            )
+            .map_err(|e| free("get_memory_fd", e))?;
+        let fd = OwnedFd::from_raw_fd(raw_fd);
+
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(image)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(format)
+            .subresource_range(
+                vk::ImageSubresourceRange::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .level_count(1)
+                    .layer_count(1),
+            );
+        let view = shared
+            .create_image_view(&view_info, None)
+            .map_err(|e| free("create_image_view", e))?;
+
+        tracing::debug!(
+            "dmabuf image {}x{}, modifier {modifier:#x}, {plane_count} plane(s)",
+            extent.width,
+            extent.height
+        );
+        Ok(DmabufImage {
+            image,
+            memory,
+            view,
+            fd,
+            extent,
+            modifier,
+            planes,
+            held: Arc::new(AtomicBool::new(false)),
+        })
+    }
+}
+
+fn destroy_dmabuf_image(shared: &VkShared, image: DmabufImage) {
+    unsafe {
+        shared.destroy_image_view(image.view, None);
+        shared.destroy_image(image.image, None);
+        shared.free_memory(image.memory, None);
+    }
+}
+
 impl Drop for VulkanContext {
     fn drop(&mut self) {
         unsafe {
@@ -1030,9 +1961,23 @@ impl Drop for VulkanContext {
             for &view in &self.swapchain_views {
                 self.shared.destroy_image_view(view, None);
             }
-            self.swapchain_loader
-                .destroy_swapchain(self.swapchain, None);
-            self.surface_loader.destroy_surface(self.surface, None);
+            // An offscreen context loaded neither extension, so these
+            // entry points are stubs: only a real handle goes to them.
+            if self.swapchain != vk::SwapchainKHR::null() {
+                self.swapchain_loader
+                    .destroy_swapchain(self.swapchain, None);
+            }
+            if self.surface != vk::SurfaceKHR::null() {
+                self.surface_loader.destroy_surface(self.surface, None);
+            }
+            // The host may still hold some of these: it imported the
+            // dmabuf, which outlives the memory it was exported from.
+            if let Some(mut offscreen) = self.offscreen.take() {
+                disable_dmabuf_sync(&self.shared, &mut offscreen);
+                for image in offscreen.images {
+                    destroy_dmabuf_image(&self.shared, image);
+                }
+            }
             // `_debug_messenger` (declared after this Drop's body
             // unwind path completes) drops before `shared` (declared
             // before it), so the messenger handle is destroyed while
@@ -1052,12 +1997,10 @@ impl Drop for VulkanContext {
 fn pipeline_cache_path() -> Option<std::path::PathBuf> {
     let dir = if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME") {
         std::path::PathBuf::from(xdg)
-    } else if let Some(home) = std::env::var_os("HOME") {
-        let mut p = std::path::PathBuf::from(home);
+    } else {
+        let mut p = std::path::PathBuf::from(std::env::var_os("HOME")?);
         p.push(".cache");
         p
-    } else {
-        return None;
     };
     Some(dir.join("rio").join("sugarloaf-vulkan.cache"))
 }
@@ -1117,14 +2060,6 @@ fn create_instance(
     window: &SugarloafWindow,
     enable_validation: bool,
 ) -> Instance {
-    let app_name = c"sugarloaf";
-    let app_info = vk::ApplicationInfo::default()
-        .application_name(app_name)
-        .application_version(0)
-        .engine_name(app_name)
-        .engine_version(0)
-        .api_version(vk::API_VERSION_1_3);
-
     // KHR_surface + the right platform surface extension for the window
     // handle we were given. Adding extensions the driver doesn't
     // advertise makes `create_instance` fail, so we match the window
@@ -1138,6 +2073,24 @@ fn create_instance(
         }
         other => panic!("Vulkan backend: unsupported display handle {:?}", other),
     }
+    create_instance_with(entry, extensions, enable_validation)
+        .expect("vkCreateInstance failed — is a Vulkan 1.3 driver installed?")
+}
+
+/// A Vulkan 1.3 instance with `extensions`, and the validation layer
+/// when asked for and installed.
+fn create_instance_with(
+    entry: &Entry,
+    mut extensions: Vec<*const c_char>,
+    enable_validation: bool,
+) -> Result<Instance, vk::Result> {
+    let app_name = c"sugarloaf";
+    let app_info = vk::ApplicationInfo::default()
+        .application_name(app_name)
+        .application_version(0)
+        .engine_name(app_name)
+        .engine_version(0)
+        .api_version(vk::API_VERSION_1_3);
 
     // Validation: append `VK_EXT_debug_utils` so we can install a
     // messenger callback after instance creation. The layer
@@ -1166,7 +2119,6 @@ fn create_instance(
         .enabled_layer_names(&layer_ptrs);
 
     unsafe { entry.create_instance(&create_info, None) }
-        .expect("vkCreateInstance failed — is a Vulkan 1.3 driver installed?")
 }
 
 /// True if the user opted into validation via `RIO_VULKAN_VALIDATION=1`.
@@ -1355,13 +2307,12 @@ fn create_device(
     instance: &Instance,
     physical_device: vk::PhysicalDevice,
     queue_family_index: u32,
+    device_extensions: &[*const c_char],
 ) -> Device {
     let queue_priorities = [1.0f32];
     let queue_info = vk::DeviceQueueCreateInfo::default()
         .queue_family_index(queue_family_index)
         .queue_priorities(&queue_priorities);
-
-    let device_extensions = [khr::swapchain::NAME.as_ptr()];
 
     // Enable dynamic_rendering and synchronization2 — both are Vulkan
     // 1.3 core. `synchronization2` is required for `vkCmdPipelineBarrier2`,
@@ -1378,7 +2329,7 @@ fn create_device(
     let queue_infos = [queue_info];
     let create_info = vk::DeviceCreateInfo::default()
         .queue_create_infos(&queue_infos)
-        .enabled_extension_names(&device_extensions)
+        .enabled_extension_names(device_extensions)
         .push_next(&mut vk13_features);
 
     unsafe { instance.create_device(physical_device, &create_info, None) }
