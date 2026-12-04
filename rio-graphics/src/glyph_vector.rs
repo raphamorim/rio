@@ -893,8 +893,11 @@ impl Cursor<'_> {
         // Only ASCII digits, signs, `.` and `e` were consumed.
         let text = std::str::from_utf8(&self.s[start..self.pos])
             .map_err(|_| VectorError::Malformed)?;
-        let value: f64 = text.parse().map_err(|_| VectorError::Malformed)?;
-        let value = value as f32;
+        // Parse straight to f32: going through f64 rounds twice, and a
+        // number just under the midpoint between f32::MAX and 2^128
+        // rounds to that midpoint in f64, then to infinity. Parsed
+        // once, it rounds to f32::MAX, so it fits (§8.9.2).
+        let value: f32 = text.parse().map_err(|_| VectorError::Malformed)?;
         if value.is_finite() {
             Ok(value)
         } else {
@@ -2559,6 +2562,30 @@ mod tests {
             "fill=nonzero,fg@2:M0 0h1",
         ] {
             assert_eq!(layer(payload), Err(VectorError::Malformed), "{payload}");
+        }
+    }
+
+    #[test]
+    fn numbers_fit_f32_when_they_round_to_a_finite_value() {
+        // Gradient coordinates have no other bound, so they show where
+        // the f32 limit sits. Rust and Go print f32::MAX as its shortest
+        // round-trip decimal, which is just above it; it rounds to
+        // f32::MAX, so it fits.
+        let grad =
+            |n: &str| layer(&format!("fill=nonzero,lin(0 0 {n} 0 / 0 fg / 1 fg):M0 0h1"));
+        assert!(grad(&f32::MAX.to_string()).is_ok());
+        assert!(grad("3.4028235e38").is_ok());
+        // Just under the midpoint between f32::MAX and 2^128 still rounds
+        // down. Parsing through f64 first rounded it to the midpoint and
+        // then to infinity.
+        assert!(grad("340282356779733661637539395458142568447").is_ok());
+        // From the midpoint up, a number rounds to infinity.
+        for n in [
+            "340282356779733661637539395458142568448",
+            "3.4028236e38",
+            "1e39",
+        ] {
+            assert_eq!(grad(n), Err(VectorError::TooLarge), "{n}");
         }
     }
 
