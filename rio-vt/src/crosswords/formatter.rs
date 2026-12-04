@@ -2338,6 +2338,19 @@ mod snapshot_tests {
     }
 
     #[test]
+    fn prompt_marks_in_compressed_history_come_along() {
+        let mut a = T::new(20, 4);
+        for i in 0..40 {
+            a.feed(format!("\x1b]133;A\x07$ cmd {i}\r\nout\r\n").as_bytes());
+        }
+        a.term.compress_history(None);
+        assert!(a.term.history_memory().compressed_rows > 0);
+        let b = a.copy();
+        assert_same(&a, &b);
+        assert!(b.marks().iter().filter(|&&m| m == SemanticPrompt::Prompt).count() >= 40);
+    }
+
+    #[test]
     fn a_programs_link_id_is_kept_whatever_it_ends_with() {
         // Two stretches of one link (one id), which happens to end the way
         // ids rio makes up do; a link without an id stays without.
