@@ -166,16 +166,23 @@ impl Hyperlink {
     pub fn uri(&self) -> &str {
         &self.inner.uri
     }
+
+    /// The link came without an id (OSC 8's `id=`), and rio made one up.
+    pub fn has_implicit_id(&self) -> bool {
+        self.inner.implicit
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct HyperlinkInner {
     id: String,
     uri: String,
+    implicit: bool,
 }
 
 impl HyperlinkInner {
     pub fn new<T: ToString>(id: Option<T>, uri: T) -> Self {
+        let implicit = id.is_none();
         let id = match id {
             Some(id) => id.to_string(),
             None => {
@@ -190,6 +197,7 @@ impl HyperlinkInner {
         Self {
             id,
             uri: uri.to_string(),
+            implicit,
         }
     }
 }
