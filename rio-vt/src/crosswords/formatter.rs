@@ -21,7 +21,7 @@
 //! program), and the state programs set: modes, scroll region, tab stops,
 //! charsets, kitty keyboard flags, the cursor's position (pending wrap
 //! included), pen, style and saved position, the title and the working
-//! directory.
+//! directory, OSC 133 prompt marks and a command still running.
 //!
 //! Not carried: palette changes (OSC 4/10/11; the client keeps its theme),
 //! the title stack, images, and a half-parsed escape sequence (that is the
@@ -42,6 +42,7 @@
 use super::Crosswords;
 use crate::ansi::CursorShape;
 use crate::config::colors::AnsiColor;
+use crate::crosswords::grid::row::SemanticPrompt;
 use crate::crosswords::grid::{Dimensions, Grid};
 use crate::crosswords::pos::{
     CharsetIndex, Charsets, Column, Line, Pos, StandardCharset,
@@ -222,6 +223,9 @@ struct Out<'w> {
     style_id: Option<StyleId>,
     /// The same for `link`: the extras id it came from.
     link_id: Option<u16>,
+    /// OSC 8 is written ([`FormatOptions::hyperlinks`]); without it every
+    /// link is none.
+    hyperlinks: bool,
 }
 
 impl<'w> Out<'w> {
@@ -235,6 +239,7 @@ impl<'w> Out<'w> {
             link: None,
             style_id: None,
             link_id: None,
+            hyperlinks: true,
         }
     }
 
@@ -271,8 +276,8 @@ impl<'w> Out<'w> {
 
     /// One of `grid`'s cells: its link, its style, then its text.
     #[inline]
-    fn cell(&mut self, grid: &Grid<Square>, square: Square, pos: Pos, hyperlinks: bool) {
-        if hyperlinks {
+    fn cell(&mut self, grid: &Grid<Square>, square: Square, pos: Pos) {
+        if self.hyperlinks {
             if square.has_hyperlink() {
                 let id = square.extras_id();
                 if id.is_none() || id != self.link_id {
@@ -319,6 +324,7 @@ impl<'w> Out<'w> {
 
     fn link(&mut self, link: Option<Hyperlink>) {
         self.link_id = None;
+        let link = link.filter(|_| self.hyperlinks);
         if link == self.link {
             return;
         }
@@ -328,11 +334,10 @@ impl<'w> Out<'w> {
         if let Some(link) = &link {
             // Ids rio made up for a link that came without one stay
             // implicit, so the client makes up its own.
-            let id = link.id();
-            if id.ends_with("_rio") {
+            if link.has_implicit_id() {
                 let _ = write!(self.s, "\x1b]8;;{}\x1b\\", link.uri());
             } else {
-                let _ = write!(self.s, "\x1b]8;id={id};{}\x1b\\", link.uri());
+                let _ = write!(self.s, "\x1b]8;id={};{}\x1b\\", link.id(), link.uri());
             }
         }
         self.link = link;
@@ -361,6 +366,25 @@ fn broken_half(row: &[Square], at: usize) -> bool {
     } else {
         false
     }
+}
+
+/// Whether the client gets a wide character at `row[at]` from the rows
+/// written (see `write_rows`): a wide character with its second half
+/// after it, or a character it gives two columns in a narrow cell with an
+/// orphaned second half after it, which it then takes.
+fn written_wide(row: &[Square], at: usize) -> bool {
+    let square = row[at];
+    let next_spacer = at + 1 < row.len() && row[at + 1].is_spacer();
+    match square.wide() {
+        Wide::Wide => next_spacer,
+        Wide::Narrow => next_spacer && squeezed(square.c()),
+        _ => false,
+    }
+}
+
+/// A character the client gives two columns.
+fn squeezed(c: char) -> bool {
+    c as u32 >= 0x80 && crate::codepoint_width::codepoint_width(c as u32) == Some(2)
 }
 
 /// What a cell's character is written as: a cell never written is a
@@ -492,10 +516,18 @@ impl<U: EventListener> Crosswords<U> {
         if self.screen_lines() == 0 || self.columns() == 0 {
             return;
         }
+        out.hyperlinks = opts.hyperlinks;
         // Reset, clear, home so the snapshot renders on a fresh client.
         out.s.push_str("\x1b[0m\x1b[2J\x1b[H");
         if opts.scrollback {
             out.s.push_str("\x1b[3J");
+        }
+        // Grapheme clustering decides how the rows' characters are split
+        // into cells and how wide each is: set before them (the other
+        // modes come after, see `write_state`). Rows written while it was
+        // the other way are parsed as it is now.
+        if opts.state && !self.mode.contains(Mode::GRAPHEME_CLUSTER) {
+            out.s.push_str("\x1b[?2027l");
         }
 
         let alt = opts.state && self.mode.contains(Mode::ALT_SCREEN);
@@ -550,7 +582,7 @@ impl<U: EventListener> Crosswords<U> {
         {
             out.s.push_str("\x1b7");
             let next = Pos::new(Line(row + 1), Column(0));
-            out.cell(primary, primary[next], next, true);
+            out.cell(primary, primary[next], next);
             out.plain();
             out.s.push_str("\x1b8");
         }
@@ -637,7 +669,9 @@ impl<U: EventListener> Crosswords<U> {
         } else {
             (0..rows).rev().find(|&line| {
                 row_last_col(grid, line, cols, true, opts.hyperlinks).is_some()
-                    // A blank row's soft wrap is worth keeping too.
+                    // A blank row's prompt mark and soft wrap are worth
+                    // keeping too.
+                    || (opts.state && grid[Line(line)].semantic_prompt != SemanticPrompt::None)
                     || (opts.unwrap
                         && line + 1 < rows
                         && grid[Line(line)][Column(cols - 1)].wrapline())
@@ -719,11 +753,7 @@ impl<U: EventListener> Crosswords<U> {
                     // is the orphaned half it then takes.
                     let blank = match square.wide() {
                         Wide::Narrow => {
-                            if square.c() as u32 >= 0x80
-                                && crate::codepoint_width::codepoint_width(
-                                    square.c() as u32
-                                ) == Some(2)
-                            {
+                            if squeezed(square.c()) {
                                 let orphan_next =
                                     at + 1 < cols && row[Column(at + 1)].is_spacer();
                                 if orphan_next && at + 1 < cells.len() {
@@ -741,38 +771,50 @@ impl<U: EventListener> Crosswords<U> {
                             }
                             true
                         }
+                        // Only a wide character the next row is written
+                        // starting with wraps and leaves it.
                         Wide::LeadingSpacer => {
-                            if line + 1 < rows
-                                && grid[Line(line + 1)][Column(0)].is_wide()
-                            {
+                            if line + 1 < rows && written_wide(&grid[Line(line + 1)][..], 0) {
                                 continue;
                             }
                             true
                         }
                     };
                     if blank {
-                        out.link(if opts.hyperlinks {
-                            cell_link(grid, &square)
-                        } else {
-                            None
-                        });
+                        out.link(cell_link(grid, &square));
                         out.style(grid.style_of(&square));
                         out.s.push(' ');
                         continue;
                     }
                     let pos = Pos::new(Line(line), Column(at));
-                    out.cell(grid, square, pos, opts.hyperlinks);
+                    out.cell(grid, square, pos);
                 }
                 // The client wrapped onto this row at its first character,
                 // and a wrap at the bottom scrolls in a row filled with the
                 // pen of the moment, which no reset before a line break can
                 // spare: if that pen shows on a blank, blank the trimmed
                 // rest of the row again.
-                if continues && end + 1 < cols {
+                // (Not where the client's cursor already waits to wrap, as
+                // after a wide character that ends the row: EL would erase
+                // its second half.)
+                let reached = end + if written_wide(&row[..], end) { 2 } else { 1 };
+                if continues && reached < cols {
                     let first = if row[Column(0)].is_spacer() { 1 } else { 0 };
                     if grid.style_of(&row[Column(first)]).renders_on_blank() {
                         out.plain();
                         out.s.push_str("\x1b[K");
+                    }
+                }
+            }
+            // Its prompt mark (OSC 133), now that the client's cursor is on
+            // it: `P`, which sets the mark and starts nothing (`A` would
+            // tell the client's host a prompt began).
+            if opts.state {
+                match row.semantic_prompt {
+                    SemanticPrompt::None => {}
+                    SemanticPrompt::Prompt => out.s.push_str("\x1b]133;P\x1b\\"),
+                    SemanticPrompt::PromptContinuation => {
+                        out.s.push_str("\x1b]133;P;k=s\x1b\\")
                     }
                 }
             }
@@ -871,16 +913,17 @@ impl<U: EventListener> Crosswords<U> {
         // A pending wrap is restored by writing the cell under the cursor
         // again, which clears the row's soft wrap (writing a cell does);
         // writing the next row's first cell over itself wraps it again.
-        // Not on a scroll region's bottom row, where that would scroll.
+        // Not on a scroll region's bottom row once the region is set
+        // (`region_set`), where that would scroll.
         let region = &self.scroll_region;
-        let rewrap = |out: &mut Out, row: i32| {
+        let rewrap = |out: &mut Out, row: i32, region_set: bool| {
             let wraps = row >= 0
                 && row + 1 < rows as i32
-                && row + 1 != region.end.0
+                && !(region_set && row + 1 == region.end.0)
                 && grid[Line(row)][Column(cols - 1)].wrapline();
             if wraps {
                 let at = Pos::new(Line(row + 1), Column(0));
-                out.cell(grid, grid[at], at, true);
+                out.cell(grid, grid[at], at);
                 out.plain();
             }
         };
@@ -929,7 +972,7 @@ impl<U: EventListener> Crosswords<U> {
             );
             self.save_cursor(out, saved, saved_link.clone());
             if saved.should_wrap {
-                rewrap(out, saved.pos.row.0.clamp(0, rows as i32 - 1));
+                rewrap(out, saved.pos.row.0.clamp(0, rows as i32 - 1), false);
             }
             if grid.saved_origin {
                 out.s.push_str("\x1b[?6l");
@@ -955,7 +998,12 @@ impl<U: EventListener> Crosswords<U> {
         // A pending wrap on a row that wraps: rewriting the cell under the
         // cursor would clear the row's wrap. Where a row next to it doesn't
         // wrap, the cursor waits to wrap there instead and moves over with
-        // LF or RI, which keep a pending wrap and touch no cell.
+        // LF or RI, which keep a pending wrap and touch no cell. Clients
+        // whose LF and RI drop a pending wrap (xterm, xterm.js) end up on
+        // the last column without one: where an LF left the source (the
+        // usual way here), that is where they'd be had they read that LF
+        // themselves. Getting there without LF takes DECSC and DECRC, and
+        // the saved cursor is the client's to keep.
         let offset = if origin { region.start.0 } else { 0 };
         let row = cursor.pos.row.0;
         let wraps = |r: i32| grid[Line(r)][Column(cols - 1)].wrapline();
@@ -989,7 +1037,7 @@ impl<U: EventListener> Crosswords<U> {
         }
         if together {
             self.save_cursor(out, saved, saved_link.clone());
-            rewrap(out, cursor.pos.row.0);
+            rewrap(out, cursor.pos.row.0, true);
             out.s.push_str("\x1b8");
             // Restoring brought back the saved pen and charsets: the
             // cursor's own are set below, from ASCII.
@@ -1007,7 +1055,8 @@ impl<U: EventListener> Crosswords<U> {
         let initial = initial_mode();
         for &(bit, n) in PRIVATE_MODES {
             let on = self.mode.contains(bit);
-            if on != initial.contains(bit) {
+            // (Grapheme clustering is set before the rows.)
+            if on != initial.contains(bit) && n != 2027 {
                 let _ = write!(out.s, "\x1b[?{n}{}", if on { 'h' } else { 'l' });
             }
         }
@@ -1071,6 +1120,12 @@ impl<U: EventListener> Crosswords<U> {
         } else {
             "\x1b[?25l"
         });
+
+        // A command still running (OSC 133 `C`), whose `D` the client
+        // then reports as finished. Its clock starts now.
+        if self.command_started_at.is_some() {
+            out.s.push_str("\x1b]133;C\x1b\\");
+        }
 
         // The title and working directory.
         let title: String = self.title.chars().filter(|c| !c.is_control()).collect();
@@ -1667,6 +1722,15 @@ mod snapshot_tests {
             (self.term.grid.cursor.pos, self.term.grid.cursor.should_wrap)
         }
 
+        /// Every row's prompt mark, history included.
+        fn marks(&self) -> Vec<SemanticPrompt> {
+            let grid = &self.term.grid;
+            let top = -(grid.history_size() as i32);
+            (top..grid.screen_lines() as i32)
+                .map(|line| grid[Line(line)].semantic_prompt)
+                .collect()
+        }
+
         /// Every linked cell: (line, column, uri).
         fn links(&self) -> Vec<(i32, usize, String)> {
             let grid = &self.term.grid;
@@ -1696,6 +1760,7 @@ mod snapshot_tests {
         assert_eq!(a.term.grid.history_size(), b.term.grid.history_size());
         assert_eq!(a.cursor(), b.cursor());
         assert_eq!(a.term.mode().bits(), b.term.mode().bits());
+        assert_eq!(a.marks(), b.marks());
         // And the copy's snapshot is the original's.
         assert_eq!(
             String::from_utf8(a.term.snapshot_formatted()).unwrap(),
@@ -1769,6 +1834,112 @@ mod snapshot_tests {
         let style = |t: &T| t.term.grid.style_of(&t.term.grid[Line(1)][Column(2)]);
         assert_eq!(style(&a), style(&b));
         assert_ne!(style(&b), Style::default());
+    }
+
+    #[test]
+    fn grapheme_clustering_off_is_set_before_the_rows() {
+        // Clustering decides each character's cells: rows written with it
+        // still on would come out wider on the copy.
+        let mut a = T::new(20, 4);
+        a.feed("\x1b[?2027l\u{2764}\u{FE0F}x\r\n\u{1F468}\u{200D}\u{1F469}z".as_bytes());
+        let mut b = a.copy();
+        assert_same(&a, &b);
+        same(&mut a, &mut b, b"y\x1b[1;3Hw");
+    }
+
+    #[test]
+    fn a_saved_cursor_on_the_regions_bottom_row_keeps_the_rows_wrap() {
+        // The saved cursor is written before the region is: re-wrapping
+        // its row doesn't scroll then.
+        let mut a = T::new(5, 4);
+        a.feed(b"\x1b[3;1HABCDE\x1b7F\x1b[2;3r");
+        let mut b = a.copy();
+        assert_same(&a, &b);
+        assert!(b.term.grid[Line(2)][Column(4)].wrapline());
+        same(&mut a, &mut b, b"\x1b8Z");
+    }
+
+    #[test]
+    fn a_wide_characters_leftover_blank_before_a_split_one() {
+        // Row 0 ends in the blank a wide character left; inserting a
+        // character split that character on row 1 since: no wrap takes
+        // the blank, so it's written, and row 1 stays in its columns.
+        // (The split character itself is a blank on the copy.)
+        let mut a = T::new(10, 3);
+        a.feed("abcdefghi\u{754C}\x1b[4h\x1b[2;2Hy\x1b[4l\x1b[3;1H$ ".as_bytes());
+        let b = a.copy();
+        let row = |t: &T, line: i32| -> String {
+            (0..10).map(|c| t.term.grid[Line(line)][Column(c)].c()).collect()
+        };
+        assert_eq!(row(&b, 1).trim_end_matches(['\0', ' ']), " y");
+        assert_eq!(row(&b, 0), row(&a, 0).replace('\0', " "));
+        assert_eq!(a.cursor(), b.cursor());
+    }
+
+    #[test]
+    fn no_links_means_none_in_the_state_either() {
+        // A link left open, a cursor waiting to wrap on a linked cell,
+        // and a saved cursor with a link.
+        let mut a = T::new(10, 4);
+        a.feed(b"\x1b]8;;https://x.dev\x1b\\0123456789\x1b7\r\n\x1b]8;id=k;https://y.dev\x1b\\0123456789");
+        let opts = FormatOptions::snapshot().with_hyperlinks(false);
+        let s = a.term.format(opts);
+        assert!(!s.contains("\x1b]8;"), "{s:?}");
+        let mut b = T::new(10, 4);
+        b.feed(s.as_bytes());
+        assert!(b.links().is_empty());
+        assert_eq!(a.text(), b.text());
+        assert_eq!(a.cursor(), b.cursor());
+    }
+
+    #[test]
+    fn a_wide_character_ending_a_continued_row_keeps_its_second_half() {
+        // Row 1 continues row 0, starts with a colored cell (so its blank
+        // rest is cleared again) and ends with a wide character: the
+        // client waits to wrap after it, where an EL erases its second
+        // half in some clients (rio ignores one there).
+        let mut a = T::new(10, 4);
+        a.feed("0123456789\x1b[41mA\x1b[0m\x1b[2;9H\u{754C}\r\n$ ".as_bytes());
+        let snap = String::from_utf8(a.term.snapshot_formatted()).unwrap();
+        assert!(!snap.contains("\u{754C}\x1b[K"), "{snap:?}");
+        let mut b = a.copy();
+        assert_same(&a, &b);
+        assert!(b.term.grid[Line(1)][Column(8)].is_wide());
+        same(&mut a, &mut b, b"x");
+    }
+
+    #[test]
+    fn prompt_marks_and_a_running_command_come_along() {
+        let mut a = T::new(20, 4);
+        for i in 0..6 {
+            a.feed(format!("\x1b]133;A\x07$ cmd {i}\r\n\x1b]133;P;k=s\x07> more\r\nout\r\n").as_bytes());
+        }
+        // A blank prompt row at the bottom, and a command running.
+        a.feed(b"\x1b]133;A\x07\x1b]133;C\x07");
+        assert!(a.term.grid.history_size() > 0);
+        let b = a.copy();
+        assert_same(&a, &b);
+        assert!(b.marks().contains(&SemanticPrompt::PromptContinuation));
+        assert!(b.term.command_started_at.is_some());
+        // No mark, no command: nothing written for them.
+        let mut c = T::new(20, 4);
+        c.feed(b"$ ls");
+        assert!(!String::from_utf8(c.term.snapshot_formatted()).unwrap().contains("133"));
+    }
+
+    #[test]
+    fn a_programs_link_id_is_kept_whatever_it_ends_with() {
+        // Two stretches of one link (one id), which happens to end the way
+        // ids rio makes up do; a link without an id stays without.
+        let mut a = T::new(20, 3);
+        a.feed(b"\x1b]8;id=tab_rio;https://x.dev\x1b\\ab\x1b]8;;\x1b\\ \x1b]8;id=tab_rio;https://x.dev\x1b\\cd\x1b]8;;\x1b\\ \x1b]8;;https://y.dev\x1b\\ef\x1b]8;;\x1b\\");
+        let b = a.copy();
+        assert_same(&a, &b);
+        let id = |t: &T, col: usize| t.term.cell_hyperlink(Line(0), Column(col)).unwrap();
+        assert_eq!(id(&b, 0).id(), "tab_rio");
+        assert_eq!(id(&b, 3).id(), "tab_rio");
+        assert!(id(&b, 6).has_implicit_id());
+        assert!(!id(&b, 0).has_implicit_id());
     }
 
     #[test]
