@@ -10,6 +10,7 @@
   cmake,
   ncurses,
   pkg-config,
+  oniguruma,
   gcc-unwrapped,
   fontconfig,
   libGL,
@@ -70,7 +71,7 @@ in
 
     cargoBuildFlags = "-p rioterm";
 
-    buildInputs = rlinkLibs ++ (lib.optionals stdenv.hostPlatform.isDarwin [darwin.libutil]);
+    buildInputs = rlinkLibs ++ [oniguruma] ++ (lib.optionals stdenv.hostPlatform.isDarwin [darwin.libutil]);
     runtimeDependencies = rlinkLibs;
 
     nativeBuildInputs =
@@ -78,10 +79,10 @@ in
         rustPlatform.bindgenHook
         ncurses
         shaderc
+        pkg-config
       ]
       ++ lib.optionals stdenv.hostPlatform.isLinux [
         cmake
-        pkg-config
         autoPatchelfHook
       ];
 
