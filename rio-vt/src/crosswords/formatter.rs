@@ -2985,7 +2985,13 @@ mod snapshot_tests {
         assert!(a.term.history_memory().compressed_rows > 0);
         let b = a.copy();
         assert_same(&a, &b);
-        assert!(b.marks().iter().filter(|&&m| m == SemanticPrompt::Prompt).count() >= 40);
+        assert!(
+            b.marks()
+                .iter()
+                .filter(|&&m| m == SemanticPrompt::Prompt)
+                .count()
+                >= 40
+        );
     }
 
     #[test]
