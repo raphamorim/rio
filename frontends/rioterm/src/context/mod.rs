@@ -1061,22 +1061,9 @@ impl<T: EventListener + Clone + std::marker::Send + 'static> ContextManager<T> {
     }
 
     /// End the divider drag, however it ends: the button released, the
-    /// window lost focus. The dragged grid sends the winsizes it held
-    /// back; every grid does when that grid cannot be found any more.
-    /// Returns whether a drag was in progress.
+    /// window lost focus. Returns whether a drag was in progress.
     pub fn end_border_drag(&mut self) -> bool {
-        let Some(drag) = self.border_drag.take() else {
-            return false;
-        };
-        match self.tab_index_for_grid(drag.grid) {
-            Some(tab) => self.contexts[tab].end_border_resize(),
-            None => {
-                for context_grid in self.contexts.iter_mut() {
-                    context_grid.end_border_resize();
-                }
-            }
-        }
-        true
+        self.border_drag.take().is_some()
     }
 
     #[inline]

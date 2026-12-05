@@ -2431,10 +2431,17 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
 
                 match route.path {
                     RoutePath::Welcome => {
-                        route.window.screen.render_welcome();
+                        let window = &route.window.winit_window;
+                        route
+                            .window
+                            .screen
+                            .render_welcome(&|| window.pre_present_notify());
                     }
                     RoutePath::Terminal => {
-                        if let Some(window_update) = route.window.screen.render() {
+                        let window = &route.window.winit_window;
+                        if let Some(window_update) =
+                            route.window.screen.render(&|| window.pre_present_notify())
+                        {
                             use crate::context::renderable::{
                                 BackgroundState, WindowUpdate,
                             };

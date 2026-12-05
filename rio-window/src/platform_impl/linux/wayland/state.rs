@@ -268,6 +268,10 @@ impl WinitState {
                 return;
             }
 
+            if window.lock().unwrap().scale_factor() == scale_factor {
+                return;
+            }
+
             // The scale factor change is for the window.
             let pos = if let Some(pos) = self
                 .window_compositor_updates
