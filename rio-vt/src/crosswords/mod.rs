@@ -617,6 +617,10 @@ where
     /// consumers flip it
     /// via [`set_grapheme_clustering`](Self::set_grapheme_clustering).
     grapheme_clustering_default: bool,
+    /// Grapheme clustering (mode 2027) has changed since the terminal
+    /// began: cells made before may have been joined in the other mode
+    /// (which a snapshot writes them in).
+    pub(crate) clustering_changed: bool,
 
     // The stack for the keyboard modes.
     modify_other_keys: u8,
@@ -678,6 +682,7 @@ impl<U: EventListener> Crosswords<U> {
                 | Mode::URGENCY_HINTS
                 | Mode::GRAPHEME_CLUSTER,
             grapheme_clustering_default: true,
+            clustering_changed: false,
             damage: TermDamageState::new(rows),
             graphics: Graphics::new(&dimensions),
             #[cfg(feature = "graphics")]
@@ -742,7 +747,15 @@ impl<U: EventListener> Crosswords<U> {
 
     pub fn set_grapheme_clustering(&mut self, enabled: bool) {
         self.grapheme_clustering_default = enabled;
-        self.mode.set(Mode::GRAPHEME_CLUSTER, enabled);
+        self.set_clustering(enabled);
+    }
+
+    /// Grapheme clustering (mode 2027) on or off, noting a change.
+    fn set_clustering(&mut self, on: bool) {
+        if self.mode.contains(Mode::GRAPHEME_CLUSTER) != on {
+            self.clustering_changed = true;
+        }
+        self.mode.set(Mode::GRAPHEME_CLUSTER, on);
     }
 
     /// Everything on screen changed. No event goes out from here: the
@@ -3504,7 +3517,7 @@ impl<U: EventListener> Handler for Crosswords<U> {
                     .send_event(RioEvent::CursorBlinkingChange, self.window_id);
             }
             NamedPrivateMode::BlinkingCursor => {}
-            NamedPrivateMode::GraphemeCluster => self.mode.insert(Mode::GRAPHEME_CLUSTER),
+            NamedPrivateMode::GraphemeCluster => self.set_clustering(true),
             NamedPrivateMode::SyncUpdate => {
                 self.mode.insert(Mode::SYNC_UPDATE);
                 self.sync_update_started = Some(crate::time::Instant::now());
@@ -3588,7 +3601,7 @@ impl<U: EventListener> Handler for Crosswords<U> {
                     .send_event(RioEvent::CursorBlinkingChange, self.window_id);
             }
             NamedPrivateMode::BlinkingCursor => {}
-            NamedPrivateMode::GraphemeCluster => self.mode.remove(Mode::GRAPHEME_CLUSTER),
+            NamedPrivateMode::GraphemeCluster => self.set_clustering(false),
             NamedPrivateMode::SyncUpdate => self.end_sync_update(),
         }
     }
@@ -4025,8 +4038,7 @@ impl<U: EventListener> Handler for Crosswords<U> {
         self.mode &= Mode::VI;
         self.sync_update_started = None;
         self.mode.insert(Mode::default());
-        self.mode
-            .set(Mode::GRAPHEME_CLUSTER, self.grapheme_clustering_default);
+        self.set_clustering(self.grapheme_clustering_default);
 
         self.event_proxy
             .send_event(RioEvent::CursorBlinkingChange, self.window_id);
@@ -5418,7 +5430,15 @@ impl<U: EventListener> Handler for Crosswords<U> {
     #[inline]
     fn sixel_graphic_start(&mut self, params: &Params) {
         let palette = self.graphics.sixel_shared_palette.take();
+        self.graphics.sixel_palette_before = palette.clone();
         self.graphics.sixel_parser = Some(Box::new(sixel::Parser::new(params, palette)));
+    }
+
+    #[inline]
+    fn sixel_graphic_abort(&mut self) {
+        if self.graphics.sixel_parser.take().is_some() {
+            self.graphics.sixel_shared_palette = self.graphics.sixel_palette_before.take();
+        }
     }
 
     #[inline]
@@ -5443,6 +5463,7 @@ impl<U: EventListener> Handler for Crosswords<U> {
 
     #[inline]
     fn sixel_graphic_finish(&mut self) {
+        self.graphics.sixel_palette_before = None;
         let parser = self.graphics.sixel_parser.take();
         if let Some(parser) = parser {
             match parser.finish() {

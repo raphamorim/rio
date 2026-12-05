@@ -35,7 +35,14 @@
 //! the row's wrap where a row next to it doesn't wrap, or the saved cursor
 //! is that same one. The blank a wide
 //! character leaves at the end of
-//! the row it didn't fit on takes the character's style and link. A soft wrap
+//! the row it didn't fit on takes the character's style and link. A
+//! cursor waiting to wrap over a character the client joins to the one
+//! before it when written again (the second of two regional indicators
+//! in cells of their own) comes back joined: only writing that cell again
+//! makes a pending wrap there. A cell joined partly with grapheme
+//! clustering (mode 2027) on and partly with it off (a VS16 added to an
+//! emoji with a skin tone once it was turned off) comes back without what
+//! the mode it is written in drops. A soft wrap
 //! flagged on the bottom row (a scroll
 //! down can leave one, wrapping into nothing) is not carried: only writing
 //! past the bottom sets it.
@@ -52,6 +59,7 @@ use crate::crosswords::square::{ContentTag, Hyperlink, Square, Wide};
 use crate::crosswords::style::{Style, StyleFlags, StyleId};
 use crate::crosswords::Mode;
 use crate::event::EventListener;
+use smallvec::SmallVec;
 use std::fmt::Write as _;
 use std::io;
 
@@ -240,6 +248,16 @@ struct Out<'w> {
     /// OSC 8 is written ([`FormatOptions::hyperlinks`]); without it every
     /// link is none.
     hyperlinks: bool,
+    /// The rows used the client's saved cursor (DECSC), so it's set again
+    /// after them even where the terminal's is as a fresh one's.
+    saved_used: bool,
+    /// Cells may have been made in either clustering mode (or the client
+    /// has the other one): see [`Out::mode_of`].
+    mixed_modes: bool,
+    /// Grapheme clustering (mode 2027) in the client while rows are
+    /// written; a cell made in the other mode is written in that one
+    /// ([`cell_mode`]).
+    clustering: bool,
 }
 
 impl<'w> Out<'w> {
@@ -254,6 +272,9 @@ impl<'w> Out<'w> {
             style_id: None,
             link_id: None,
             hyperlinks: true,
+            saved_used: false,
+            mixed_modes: true,
+            clustering: true,
         }
     }
 
@@ -291,6 +312,20 @@ impl<'w> Out<'w> {
     /// One of `grid`'s cells: its link, its style, then its text.
     #[inline]
     fn cell(&mut self, grid: &Grid<Square>, square: Square, pos: Pos, hyperlinks: bool) {
+        self.cell_in(grid, square, pos, hyperlinks, None);
+    }
+
+    /// [`cell`](Self::cell), in clustering mode `mode` ([`cell_mode`]) if
+    /// the caller knows it already.
+    #[inline]
+    fn cell_in(
+        &mut self,
+        grid: &Grid<Square>,
+        square: Square,
+        pos: Pos,
+        hyperlinks: bool,
+        mode: Option<bool>,
+    ) {
         if hyperlinks && self.hyperlinks {
             if square.has_hyperlink() {
                 let id = square.extras_id();
@@ -318,13 +353,40 @@ impl<'w> Out<'w> {
             self.style_id = id;
         }
         if square.extras_id_checked().is_some() {
-            // Combining marks live in the extras.
-            for c in grid.cell_text(pos) {
-                self.s.push(visible(c));
-            }
+            // Combining marks live in the extras, and they were joined in
+            // one clustering mode or the other.
+            let mode = mode.unwrap_or_else(|| self.mode_of(grid, &square, pos));
+            self.text(grid, pos, mode);
         } else {
             let c = square.c();
             self.s.push(visible(c));
+        }
+    }
+
+    /// The clustering mode to write a cell in ([`cell_mode`]): the
+    /// client's, when every cell was made in it.
+    #[inline]
+    fn mode_of(&self, grid: &Grid<Square>, square: &Square, pos: Pos) -> bool {
+        if self.mixed_modes {
+            cell_mode(grid, square, pos, self.clustering)
+        } else {
+            self.clustering
+        }
+    }
+
+    /// A cell's text (base and marks) written in grapheme clustering mode
+    /// `mode`: switched to it around the cell where the client's differs.
+    #[inline]
+    fn text(&mut self, grid: &Grid<Square>, pos: Pos, mode: bool) {
+        let switch = mode != self.clustering;
+        if switch {
+            self.s.push_str(if mode { "\x1b[?2027h" } else { "\x1b[?2027l" });
+        }
+        for c in grid.cell_text(pos) {
+            self.s.push(visible(c));
+        }
+        if switch {
+            self.s.push_str(if mode { "\x1b[?2027l" } else { "\x1b[?2027h" });
         }
     }
 
@@ -535,6 +597,10 @@ impl<U: EventListener> Crosswords<U> {
             return;
         }
         out.hyperlinks = opts.hyperlinks;
+        // (Without the state, the client's own: a fresh one's is on.)
+        out.clustering = !opts.state || self.mode.contains(Mode::GRAPHEME_CLUSTER);
+        out.mixed_modes = self.clustering_changed
+            || out.clustering != self.mode.contains(Mode::GRAPHEME_CLUSTER);
         // Reset, clear, home so the snapshot renders on a fresh client.
         out.s.push_str("\x1b[0m\x1b[2J\x1b[H");
         if opts.scrollback {
@@ -542,8 +608,8 @@ impl<U: EventListener> Crosswords<U> {
         }
         // Grapheme clustering decides how the rows' characters are split
         // into cells and how wide each is: set before them (the other
-        // modes come after, see `write_state`). Rows written while it was
-        // the other way are parsed as it is now.
+        // modes come after, see `write_state`). A cell made while it was
+        // the other way is written in that way (`cell_mode`).
         if opts.state && !self.mode.contains(Mode::GRAPHEME_CLUSTER) {
             out.s.push_str("\x1b[?2027l");
         }
@@ -603,8 +669,18 @@ impl<U: EventListener> Crosswords<U> {
             && primary[Line(row)][Column(primary.columns() - 1)].wrapline()
         {
             out.s.push_str("\x1b7");
-            let next = Pos::new(Line(row + 1), Column(0));
-            out.cell(primary, primary[next], next, true);
+            // (On down the rows that wrap where needed: see `rewrap`.)
+            let mut row = row;
+            loop {
+                let reaches = write_wrapping(out, primary, row);
+                row += 1;
+                if !reaches
+                    || row + 1 >= rows
+                    || !primary[Line(row)][Column(primary.columns() - 1)].wrapline()
+                {
+                    break;
+                }
+            }
             out.plain();
             out.s.push_str("\x1b8");
         }
@@ -619,6 +695,9 @@ impl<U: EventListener> Crosswords<U> {
             let _ = write!(out.s, "\x1b{intro}0");
         }
         out.s.push_str("\x1b[?1049h");
+        // (Which saved the cursor anew: the primary rows' use of it is
+        // over.)
+        out.saved_used = false;
         if primary.saved_origin {
             out.s.push_str("\x1b[?6l");
         }
@@ -677,7 +756,6 @@ impl<U: EventListener> Crosswords<U> {
     fn write_rows(&self, out: &mut Out, grid: &Grid<Square>, opts: FormatOptions) {
         let rows = grid.screen_lines() as i32;
         let cols = grid.columns();
-        let clustering = self.mode.contains(Mode::GRAPHEME_CLUSTER);
         let history = if opts.scrollback {
             grid.history_size() as i32
         } else {
@@ -708,6 +786,9 @@ impl<U: EventListener> Crosswords<U> {
             last += 1;
         }
         let mut wrapped = false;
+        // The row before ended in the blank a wide character left, which
+        // the client makes itself (it isn't waiting to wrap after it).
+        let mut lead_skipped = false;
         // What this call writes starts here: an alt screen's rows follow
         // the primary's in the same buffer.
         let start = out.s.len();
@@ -741,9 +822,31 @@ impl<U: EventListener> Crosswords<U> {
             }
             let continues = wrapped;
             wrapped = wraps;
+            // The client waits to wrap after the row above (it wrapped,
+            // and its last cell was written): this row's first character
+            // wraps it.
+            let wraps_in = continues && !lead_skipped;
+            let mut wrap_pending = wraps_in;
+            lead_skipped = false;
             if let Some(end) = end {
                 let cells = &row[..][..=end];
                 let mut col = 0;
+                // Where in the output the last cell an ASCII run wrote ends
+                // (as long as nothing came after it): a cell the client
+                // would join to it takes it back, to write the two right to
+                // left.
+                let mut ascii_tail = None;
+                // The mode of the cell a run looked at last, which is the
+                // next one the loop takes where the run stopped before it.
+                let mut looked: Option<(usize, bool)> = None;
+                // A cell's width in the client, written as a pair or alone.
+                let width = |p: usize| {
+                    if cells[p].is_wide() && p + 1 < cols && row[Column(p + 1)].is_spacer() {
+                        2
+                    } else {
+                        1
+                    }
+                };
                 while col < cells.len() {
                     // Most cells are ASCII in the style already written,
                     // with no link to close: copy the run of them as bytes.
@@ -755,14 +858,73 @@ impl<U: EventListener> Crosswords<U> {
                     };
                     if let (Some(id), Some(link)) = (out.style_id, link) {
                         let run = ascii_run(&mut out.s, &cells[col..], id, link);
-                        col += run;
+                        if run > 0 {
+                            col += run;
+                            ascii_tail = Some(out.s.len());
+                            wrap_pending = false;
+                        }
                         if col == cells.len() {
                             break;
                         }
                     }
-                    let square = cells[col];
-                    let at = col;
+                    let mut at = col;
                     col += 1;
+                    let mut pos = Pos::new(Line(line), Column(at));
+                    let mut mode = match looked {
+                        Some((col, mode)) if col == at => mode,
+                        _ => out.mode_of(grid, &cells[at], pos),
+                    };
+                    // Joined to the ASCII cell just written: take it back.
+                    // (That cell is one ASCII character, as written:
+                    // whether this one's first joins it is one step of the
+                    // break rules, not `would_join`'s walk.)
+                    if ascii_tail == Some(out.s.len()) && {
+                        let first = cells[at].c();
+                        first > '\u{ff}'
+                            && if mode {
+                                use crate::grapheme_lut::{class_of, is_break_lut, start_state};
+                                let before = class_of(visible(cells[at - 1].c()));
+                                !is_break_lut(before, class_of(first), &mut start_state(before))
+                            } else {
+                                crate::codepoint_width::codepoint_width(first as u32) == Some(0)
+                            }
+                    } {
+                        out.s.pop();
+                        at -= 1;
+                        // (If it was the first, it wrapped the client: no
+                        // longer.)
+                        if at == 0 {
+                            wrap_pending = wraps_in;
+                        }
+                        col = at + 1;
+                        pos = Pos::new(Line(line), Column(at));
+                        mode = out.clustering;
+                    }
+                    ascii_tail = None;
+                    let square = cells[at];
+                    // The first cell of a row wrapped onto, which the
+                    // client would join to the row above's last one: wrap
+                    // with a blank, which joins nothing, come back and
+                    // erase it (ECH: as never written, nothing joins it
+                    // either).
+                    // (In the cell's style, as the character itself would
+                    // wrap: a wrap at the bottom fills the row it scrolls
+                    // in with it, which the EL below goes by.)
+                    let wrap_blank = |out: &mut Out| {
+                        out.style(grid.style_of(&square));
+                        out.s.push_str(" \x1b[D\x1b[X");
+                    };
+                    if wrap_pending && at == 0 && square.wide() != Wide::LeadingSpacer {
+                        let above = &grid[Line(line - 1)][..];
+                        let mut before = cols - 1;
+                        if before > 0 && above[before].is_spacer() && above[before - 1].is_wide() {
+                            before -= 1;
+                        }
+                        if would_join(grid, Pos::new(Line(line - 1), Column(before)), pos, mode) {
+                            wrap_blank(out);
+                            wrap_pending = false;
+                        }
+                    }
                     // Wide characters, by the cell's half. The client makes
                     // a pair's second half itself, and the blank a wide
                     // character leaves where it didn't fit when one starts
@@ -774,17 +936,25 @@ impl<U: EventListener> Crosswords<U> {
                     // (overwritten since), and a character it gives two
                     // columns in a narrow cell, unless the cell after it
                     // is the orphaned half it then takes.
-                    let pos = Pos::new(Line(line), Column(at));
                     let blank = match square.wide() {
                         Wide::Narrow => {
-                            if square.c() as u32 >= 0x80 && squeezed(grid, &square, pos, clustering) {
+                            let c = square.c() as u32;
+                            if (c >= 0x80 || has_marks(grid, &square))
+                                && squeezed(grid, &square, pos, mode)
+                            {
                                 // A cluster made wide in the last column,
                                 // where autowrap was off: written so again.
-                                if at + 1 == cols && squeezed_cluster(grid, &square, pos, clustering)
-                                {
-                                    out.s.push_str("\x1b[?7l");
+                                // In one column nothing widens: written as
+                                // it comes (it wraps as it did).
+                                if at + 1 == cols && squeezed_cluster(grid, &square, pos, mode) {
+                                    if cols > 1 {
+                                        out.s.push_str("\x1b[?7l");
+                                    }
                                     out.cell(grid, square, pos, opts.hyperlinks);
-                                    out.s.push_str("\x1b[?7h");
+                                    if cols > 1 {
+                                        out.s.push_str("\x1b[?7h");
+                                    }
+                                    wrap_pending = false;
                                     continue;
                                 }
                                 let orphan_next =
@@ -804,78 +974,155 @@ impl<U: EventListener> Crosswords<U> {
                             }
                             true
                         }
+                        // Left to the wide character the next row is
+                        // written starting with, which wraps and leaves it;
+                        // not if the client would join that character to
+                        // the cell before this blank instead.
                         Wide::LeadingSpacer => {
-                            // Unless that character is written as a blank
-                            // (it lost its other half), which fits here.
-                            if line + 1 < rows
-                                && grid[Line(line + 1)][Column(0)].is_wide()
-                                && !broken_half(&grid[Line(line + 1)][..], 0)
-                            {
+                            let next_line = line + 1;
+                            let mut leave = false;
+                            if next_line < rows {
+                                let next_row = &grid[Line(next_line)][..];
+                                let next_pos = Pos::new(Line(next_line), Column(0));
+                                let next_mode =
+                                    out.mode_of(grid, &next_row[0], next_pos);
+                                let joins = at > 0 && {
+                                    let before = if at >= 2 && row[Column(at - 1)].is_spacer() {
+                                        at - 2
+                                    } else {
+                                        at - 1
+                                    };
+                                    would_join(
+                                        grid,
+                                        Pos::new(Line(line), Column(before)),
+                                        next_pos,
+                                        next_mode,
+                                    )
+                                };
+                                leave = written_wide(grid, next_row, next_line, 0, next_mode)
+                                    && !joins;
+                            }
+                            if leave {
+                                lead_skipped = at + 1 == cols;
                                 continue;
                             }
                             true
                         }
                     };
                     if blank {
-                        out.link(if opts.hyperlinks {
-                            cell_link(grid, &square)
-                        } else {
-                            None
-                        });
+                        out.link(cell_link(grid, &square));
                         out.style(grid.style_of(&square));
                         out.s.push(' ');
+                        wrap_pending = false;
                         continue;
                     }
                     // Neighbours the client would join to the cell before
                     // each (as they were written before it): the run is
                     // written from its right end back, so no cell has its
-                    // left neighbour yet when written, then on past it. Not
-                    // one ending the row, whose pending wrap the way back
-                    // would lose.
-                    let width = |sq: &Square| if sq.is_wide() { 2 } else { 1 };
-                    let mut run = vec![(at, width(&square))];
+                    // left neighbour yet when written, then on past it.
+                    let (mut last, mut last_w) = (at, width(at));
                     loop {
-                        let (start, w) = *run.last().unwrap();
-                        let next = start + w;
+                        let next = last + last_w;
                         if next >= cells.len() {
                             break;
                         }
                         let after = cells[next];
                         let next_pos = Pos::new(Line(line), Column(next));
-                        let nw = match after.wide() {
-                            Wide::Narrow if !squeezed(grid, &after, next_pos, clustering) => 1,
-                            Wide::Wide
-                                if next + 1 < cols
-                                    && row[Column(next + 1)].is_spacer() =>
-                            {
-                                2
+                        let next_mode = out.mode_of(grid, &after, next_pos);
+                        looked = Some((next, next_mode));
+                        // (A cluster squeezed into the last column is
+                        // written with autowrap off, see above.)
+                        let fits = match after.wide() {
+                            Wide::Narrow => {
+                                !squeezed(grid, &after, next_pos, next_mode)
+                                    || (cols > 1
+                                        && next + 1 == cols
+                                        && squeezed_cluster(grid, &after, next_pos, next_mode))
                             }
-                            _ => break,
+                            Wide::Wide => width(next) == 2,
+                            _ => false,
                         };
-                        let start_pos = Pos::new(Line(line), Column(start));
-                        if next + nw >= cols || !would_join(grid, start_pos, next_pos, clustering) {
+                        if !fits
+                            || !would_join(
+                                grid,
+                                Pos::new(Line(line), Column(last)),
+                                next_pos,
+                                next_mode,
+                            )
+                        {
                             break;
                         }
-                        run.push((next, nw));
+                        last = next;
+                        last_w = width(next);
                     }
-                    if run.len() > 1 {
-                        let &(last, last_w) = run.last().unwrap();
+                    // A run from a row's first cell moves to its end first,
+                    // which would lose the wrap onto the row: wrap first
+                    // (as above).
+                    if wrap_pending && at == 0 && last > at {
+                        wrap_blank(out);
+                    }
+                    wrap_pending = false;
+                    if last > at {
                         let _ = write!(out.s, "\x1b[{}C", last - at);
+                        // Where the client's cursor is: past the cell
+                        // written, or on the last column waiting to wrap,
+                        // which is kept through the cells written before
+                        // that one (DECSC; each screen's saved cursor is
+                        // set after its rows).
                         let mut cursor = last;
-                        for &(start, w) in run.iter().rev() {
-                            if cursor > start {
-                                let _ = write!(out.s, "\x1b[{}D", cursor - start);
+                        let mut saved = None;
+                        let mut p = last;
+                        loop {
+                            if cursor > p {
+                                let _ = write!(out.s, "\x1b[{}D", cursor - p);
                             }
-                            let p = Pos::new(Line(line), Column(start));
-                            out.cell(grid, cells[start], p, opts.hyperlinks);
-                            cursor = start + w;
+                            let pp = Pos::new(Line(line), Column(p));
+                            let pm = out.mode_of(grid, &cells[p], pp);
+                            let narrowed = cells[p].wide() == Wide::Narrow
+                                && squeezed(grid, &cells[p], pp, pm);
+                            if narrowed {
+                                out.s.push_str("\x1b[?7l");
+                            }
+                            out.cell(grid, cells[p], pp, opts.hyperlinks);
+                            if narrowed {
+                                out.s.push_str("\x1b[?7h");
+                            }
+                            let w = width(p);
+                            if p + w == cols {
+                                out.s.push_str("\x1b7");
+                                out.saved_used = true;
+                                saved = Some((out.style, out.link.clone()));
+                                cursor = cols - 1;
+                            } else {
+                                cursor = p + w;
+                            }
+                            if p == at {
+                                break;
+                            }
+                            p = if p >= 2 && cells[p - 1].is_spacer() && cells[p - 2].is_wide() {
+                                p - 2
+                            } else {
+                                p - 1
+                            };
                         }
                         let end = last + last_w;
-                        let _ = write!(out.s, "\x1b[{}C", end - cursor);
+                        match saved {
+                            Some((style, link)) => {
+                                // Restoring brings back the pen it saved.
+                                out.s.push_str("\x1b8");
+                                out.style = style;
+                                out.style_id = None;
+                                out.link = link;
+                                out.link_id = None;
+                            }
+                            None => {
+                                let _ = write!(out.s, "\x1b[{}C", end - cursor);
+                            }
+                        }
                         col = end;
                         continue;
                     }
-                    out.cell(grid, square, pos, opts.hyperlinks);
+                    out.cell_in(grid, square, pos, opts.hyperlinks, Some(mode));
                 }
                 // The client wrapped onto this row at its first character,
                 // and a wrap at the bottom scrolls in a row filled with the
@@ -885,7 +1132,9 @@ impl<U: EventListener> Crosswords<U> {
                 // (Not where the client's cursor already waits to wrap, as
                 // after a wide character that ends the row: EL would erase
                 // its second half in some clients.)
-                let reached = end + if written_wide(grid, &row[..], line, end, clustering) { 2 } else { 1 };
+                let end_pos = Pos::new(Line(line), Column(end));
+                let end_mode = out.mode_of(grid, &row[Column(end)], end_pos);
+                let reached = end + if written_wide(grid, &row[..], line, end, end_mode) { 2 } else { 1 };
                 if continues && reached < cols {
                     let first = if row[Column(0)].is_spacer() { 1 } else { 0 };
                     if grid.style_of(&row[Column(first)]).renders_on_blank() {
@@ -933,7 +1182,6 @@ impl<U: EventListener> Crosswords<U> {
         offset: i32,
         pending_wrap: bool,
     ) {
-        let clustering = self.mode.contains(Mode::GRAPHEME_CLUSTER);
         let row = row.clamp(0, grid.screen_lines() as i32 - 1);
         let col = col.min(grid.columns() - 1);
         let to = (row - offset).max(0) + 1;
@@ -951,18 +1199,34 @@ impl<U: EventListener> Crosswords<U> {
             // the row's end it would wrap); a cluster made wide there,
             // with autowrap off.
             let pos = Pos::new(Line(row), Column(at));
-            if squeezed_cluster(grid, square, pos, clustering) {
-                out.s.push_str("\x1b[?7l");
-                for c in grid.cell_text(pos) {
-                    out.s.push(visible(c));
+            let mut mode = out.mode_of(grid, square, pos);
+            // The cell to its left is written now: where the client would
+            // join this one to it, in the other clustering mode if that
+            // one doesn't (and makes the same cell).
+            if at > 0 {
+                let before = if at >= 2 && line[at - 1].is_spacer() { at - 2 } else { at - 1 };
+                let left = Pos::new(Line(row), Column(before));
+                if would_join(grid, left, pos, mode)
+                    && !would_join(grid, left, pos, !mode)
+                    && made_same(grid, square, pos, !mode)
+                {
+                    mode = !mode;
                 }
-                out.s.push_str("\x1b[?7h");
-            } else if broken_half(line, at) || squeezed(grid, square, pos, clustering) {
+            }
+            // (In one column nothing widens: see `write_rows`.)
+            if squeezed_cluster(grid, square, pos, mode) {
+                let one = grid.columns() == 1;
+                if !one {
+                    out.s.push_str("\x1b[?7l");
+                }
+                out.text(grid, pos, mode);
+                if !one {
+                    out.s.push_str("\x1b[?7h");
+                }
+            } else if broken_half(line, at) || squeezed(grid, square, pos, mode) {
                 out.s.push(' ');
             } else {
-                for c in grid.cell_text(Pos::new(Line(row), Column(at))) {
-                    out.s.push(visible(c));
-                }
+                out.text(grid, pos, mode);
             }
             out.plain();
         } else {
@@ -1035,15 +1299,23 @@ impl<U: EventListener> Crosswords<U> {
         // writing the next row's first cell over itself wraps it again.
         // Done before the scroll region is set, so it scrolls nothing.
         let region = &self.scroll_region;
+        // Where that cell is its row's last too (one column, a wide
+        // character in two), writing it clears that row's own wrap: on
+        // down the rows that wrap, each written over itself.
         let rewrap = |out: &mut Out, row: i32| {
-            let wraps = row >= 0
-                && row + 1 < rows as i32
-                && grid[Line(row)][Column(cols - 1)].wrapline();
-            if wraps {
-                let at = Pos::new(Line(row + 1), Column(0));
-                out.cell(grid, grid[at], at, true);
-                out.plain();
+            let wraps = |row: i32| {
+                row >= 0
+                    && row + 1 < rows as i32
+                    && grid[Line(row)][Column(cols - 1)].wrapline()
+            };
+            let mut row = row;
+            while wraps(row) {
+                if !write_wrapping(out, grid, row) {
+                    break;
+                }
+                row += 1;
             }
+            out.plain();
         };
 
         // The saved cursor (DECSC): its position (and pending wrap), pen
@@ -1068,7 +1340,8 @@ impl<U: EventListener> Crosswords<U> {
             && saved.pos == cursor.pos
             && grid.saved_origin == origin;
         if !together
-            && (saved.pos != Pos::default()
+            && (out.saved_used
+                || saved.pos != Pos::default()
                 || saved.pending_style != Style::default()
                 || saved_link.is_some()
                 || line_drawing(&saved.charsets).next().is_some()
@@ -1451,9 +1724,140 @@ fn has_marks(grid: &Grid<Square>, square: &Square) -> bool {
         .is_some_and(|extras| !extras.zerowidth.is_empty())
 }
 
-/// The cell's codepoints, its base and its marks.
-fn cluster(grid: &Grid<Square>, pos: Pos) -> Vec<u32> {
+/// The cell's codepoints, its base and its marks (on the stack: a
+/// snapshot reads them for every cell with marks, under the lock).
+fn cluster(grid: &Grid<Square>, pos: Pos) -> SmallVec<[u32; 8]> {
     grid.cell_text(pos).map(|c| c as u32).collect()
+}
+
+/// The grapheme clustering mode (2027) to write a cell in, so the client
+/// makes the same cell of its text: `main`, the client's, unless only the
+/// other one does (the cell was made in that one: `ESC[?2027l` after a
+/// flag, a heart with VS16 kept narrow before `ESC[?2027h`). A cell made
+/// the same in neither (squeezed, see [`squeezed`], or made in both) is
+/// written where it comes nearest: its text one cell, else one cell
+/// without what that mode drops, rather than two cells, which moves every
+/// column after it.
+fn cell_mode(grid: &Grid<Square>, square: &Square, pos: Pos, main: bool) -> bool {
+    if !has_marks(grid, square) {
+        return main;
+    }
+    let stored = if square.is_wide() { 2 } else { 1 };
+    let rank = |made: Made| match made {
+        Made::Whole(width) if width == stored => 3,
+        Made::Whole(_) => 2,
+        Made::Dropping => 1,
+        Made::Split => 0,
+    };
+    // (Almost always the client's: the other one isn't looked at then.)
+    let here = rank(one_cell(grid, pos, main));
+    if here == 3 || here >= rank(one_cell(grid, pos, !main)) {
+        main
+    } else {
+        !main
+    }
+}
+
+/// Whether the client, writing a cell's text in grapheme `clustering`
+/// mode (or not), makes the same cell of it: all of it in one cell, as
+/// wide as this one. A cell of one codepoint is the same either way.
+fn made_same(grid: &Grid<Square>, square: &Square, pos: Pos, clustering: bool) -> bool {
+    !has_marks(grid, square)
+        || one_cell(grid, pos, clustering) == Made::Whole(if square.is_wide() { 2 } else { 1 })
+}
+
+/// What the client makes of a cell's text written in one clustering mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Made {
+    /// One cell holding all of it, this wide.
+    Whole(usize),
+    /// One cell, without some of it (a mark it drops).
+    Dropping,
+    /// More than one cell.
+    Split,
+}
+
+/// What the client makes of a cell's text, written in grapheme
+/// `clustering` mode (or not), as its input does: each codepoint after
+/// the base joins the cell, is dropped, or starts another cell.
+fn one_cell(grid: &Grid<Square>, pos: Pos, clustering: bool) -> Made {
+    use crate::grapheme_lut::{class_of, is_break_lut, start_state};
+    let cps: SmallVec<[char; 8]> = grid.cell_text(pos).collect();
+    let base = cps[0];
+    if !matches!(crate::codepoint_width::codepoint_width(base as u32), Some(w) if w > 0) {
+        return Made::Split;
+    }
+    let (mut prev, mut last) = (class_of(base), base);
+    let mut state = start_state(prev);
+    let mut dropping = false;
+    for &c in &cps[1..] {
+        let width = crate::codepoint_width::codepoint_width(c as u32);
+        let selector = matches!(c, '\u{fe0e}' | '\u{fe0f}');
+        if clustering {
+            let class = class_of(c);
+            let mut probe = state;
+            let joins = c > '\u{ff}' && !is_break_lut(prev, class, &mut probe);
+            if !joins {
+                // Without a width it's dropped, with one another cell.
+                if width != Some(0) {
+                    return Made::Split;
+                }
+                dropping = true;
+            } else if selector && !super::vs_is_valid_base(last, c) {
+                // Joined, but a selector after what takes none is dropped.
+                dropping = true;
+            } else {
+                state = probe;
+                prev = class;
+                last = c;
+            }
+        } else if width != Some(0) {
+            // Without clustering only what has no width joins…
+            return Made::Split;
+        } else if selector
+            && class_of(last) != rio_unicode::grapheme::GraphemeClass::ExtPic as u8
+        {
+            // …and a selector only after an emoji.
+            dropping = true;
+        }
+    }
+    if dropping {
+        return Made::Dropping;
+    }
+    Made::Whole(if clustering {
+        let cps: SmallVec<[u32; 8]> = cps.iter().map(|&c| c as u32).collect();
+        crate::grapheme_lut::cluster_width(&cps).1 as usize
+    } else {
+        crate::codepoint_width::codepoint_width(base as u32).unwrap_or(1) as usize
+    })
+}
+
+/// Write the first cell of the row after `row` over itself, with the
+/// client waiting to wrap at `row`'s end: it wraps, which sets `row`'s
+/// soft wrap. Where the client would join that cell to the one it wraps
+/// from, it wraps with a blank instead, comes back and erases it (ECH:
+/// as never written, which nothing joins).
+///
+/// Whether that cell reaches the row's last column (one column, or a wide
+/// character in two), which writing clears that row's own wrap in: the
+/// next row's first cell is to be written over itself in turn.
+fn write_wrapping(out: &mut Out, grid: &Grid<Square>, row: i32) -> bool {
+    let cols = grid.columns();
+    let above = &grid[Line(row)][..];
+    let before = if cols >= 2 && above[cols - 1].is_spacer() && above[cols - 2].is_wide() {
+        cols - 2
+    } else {
+        cols - 1
+    };
+    let at = Pos::new(Line(row + 1), Column(0));
+    let mode = out.mode_of(grid, &grid[at], at);
+    if would_join(grid, Pos::new(Line(row), Column(before)), at, mode) {
+        out.s.push_str(" \x1b[D\x1b[X");
+    }
+    out.cell(grid, grid[at], at, true);
+    let next = &grid[Line(row + 1)][..];
+    let width = if cols >= 2 && next[0].is_wide() && next[1].is_spacer() { 2 } else { 1 };
+    width >= cols
 }
 
 /// Whether a narrow cell holds what takes two columns: a wide character,
@@ -1468,8 +1872,14 @@ fn squeezed(grid: &Grid<Square>, square: &Square, pos: Pos, clustering: bool) ->
     if c >= 0x80 && crate::codepoint_width::codepoint_width(c) == Some(2) {
         return true;
     }
+    // A cluster is as wide as its base (narrow, here) unless a mark has
+    // a width of its own, or is VS16 (`cluster_width`): most marks (an
+    // accent) have neither, and need no closer look.
     clustering
         && has_marks(grid, square)
+        && grid.cell_text(pos).skip(1).any(|m| {
+            m == '\u{fe0f}' || crate::codepoint_width::codepoint_width(m as u32) != Some(0)
+        })
         && crate::grapheme_lut::cluster_width(&cluster(grid, pos)).1 == 2
 }
 
@@ -1486,17 +1896,28 @@ fn squeezed_cluster(grid: &Grid<Square>, square: &Square, pos: Pos, clustering: 
 /// them. Without grapheme `clustering` it joins only a character of no
 /// width.
 fn would_join(grid: &Grid<Square>, at: Pos, next: Pos, clustering: bool) -> bool {
-    let square = &grid[next];
-    if (square.c() as u32) < 0x80 {
+    use crate::grapheme_lut::{class_of, is_break_lut, start_state};
+    // Its first codepoint decides: joined, the rest of it follows.
+    let first = grid[next].c();
+    // (What fits in a byte never continues a cluster.)
+    if first <= '\u{ff}' {
         return false;
     }
     if !clustering {
-        return crate::codepoint_width::codepoint_width(square.c() as u32) == Some(0);
+        return crate::codepoint_width::codepoint_width(first as u32) == Some(0);
     }
-    let mut cps = cluster(grid, at);
-    let len = cps.len();
-    cps.extend(grid.cell_text(next).map(|c| c as u32));
-    crate::grapheme_lut::cluster_width(&cps).0 > len
+    // The break rules' state after the cell's text, as the client has it
+    // (a cell never written comes as a blank), then one step.
+    let mut text = grid.cell_text(at);
+    let base = text.next().map_or(' ', visible);
+    let mut prev = class_of(base);
+    let mut state = start_state(prev);
+    for c in text {
+        let class = class_of(c);
+        is_break_lut(prev, class, &mut state);
+        prev = class;
+    }
+    !is_break_lut(prev, class_of(first), &mut state)
 }
 
 /// Write the SGR sequence for `style` directly into `out`, starting with `0`
@@ -2012,7 +2433,7 @@ mod snapshot_tests {
     }
 
     #[test]
-    fn only_a_string_is_an_open_string() {
+    fn every_open_sequence_is_reported() {
         use crate::performer::parser::{OpenString, StringKind};
         let mut p = Processor::default();
         let mut t = T::new(10, 3);
@@ -2020,9 +2441,18 @@ mod snapshot_tests {
             p.advance(&mut t.term, bytes);
             p.open_string()
         };
-        // An escape sequence, a character split: not strings.
-        assert_eq!(at(&mut p, b"text\x1b[3"), None);
-        assert_eq!(at(&mut p, b"1m\xe7"), None);
+        // A CSI before its final byte, counted in its parameters; a
+        // character split isn't a sequence (it ends within three bytes).
+        let csi = |len| {
+            Some(OpenString {
+                kind: StringKind::Csi,
+                len,
+            })
+        };
+        assert_eq!(at(&mut p, b"text\x1b[3"), csi(0));
+        assert_eq!(at(&mut p, b"8;5;"), csi(4));
+        assert_eq!(at(&mut p, b" ").map(|o| o.kind), Some(StringKind::Csi), "into its intermediates");
+        assert_eq!(at(&mut p, b"q1m\xe7"), None);
         assert!(!p.is_ground());
         assert_eq!(at(&mut p, b"\x95\x8c"), None);
         // Each kind, counted from its introducer, across reads.
@@ -2051,6 +2481,135 @@ mod snapshot_tests {
         assert_eq!(kind(&mut p, b"\x1b\\\x1bXsos"), Some(StringKind::Sos));
         assert_eq!(kind(&mut p, b"\x1b\\\x1b^pm"), Some(StringKind::Pm));
         assert_eq!(kind(&mut p, b"\x18"), None);
+        // Headers too.
+        assert_eq!(kind(&mut p, b"\x1b"), Some(StringKind::Escape));
+        assert_eq!(kind(&mut p, b"\r\n"), Some(StringKind::Escape));
+        assert_eq!(kind(&mut p, b" "), Some(StringKind::EscapeIntermediates));
+        assert_eq!(kind(&mut p, b"F\x1bP"), Some(StringKind::DcsEntry));
+        assert_eq!(kind(&mut p, b"1;2"), Some(StringKind::DcsParams));
+        assert_eq!(kind(&mut p, b"$"), Some(StringKind::DcsIntermediates));
+        assert_eq!(kind(&mut p, b"q"), Some(StringKind::Dcs));
+    }
+
+    /// Where every kind of open sequence ends, by `StringKind::rest`, is
+    /// where the parser leaves it: random bodies after each introducer,
+    /// whole and in two reads.
+    #[test]
+    fn every_sequence_ends_where_the_parser_ends_it() {
+        let introducers: &[&[u8]] = &[
+            b"\x1b", b"\x1b ", b"\x1b[", b"\x1b[1", b"\x1b[ ", b"\x1b[?", b"\x1bP",
+            b"\x1bP1", b"\x1bP ", b"\x1bP1<", b"\x1bPq", b"\x1b]", b"\x1b_", b"\x1bX",
+            b"\x1b^",
+        ];
+        // Bytes that keep sequences going, end them, or begin others.
+        let alphabet: &[u8] = b"0123456789;:< !$?\r\n\x00\x05\x7f[]P_X^q@m~\\\x07\x18\x1a\x1b\x9c\x90\x9b\xc3\xa9\xff";
+        let mut seed = 0x2545_f491_u32;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for round in 0..20_000 {
+            let intro = introducers[round % introducers.len()];
+            let len = (next() % 24) as usize;
+            let body: Vec<u8> = (0..len)
+                .map(|_| {
+                    // Mostly what keeps it going.
+                    let r = next() as usize;
+                    if r.is_multiple_of(4) {
+                        alphabet[r / 4 % alphabet.len()]
+                    } else {
+                        b"12;  \r"[r / 4 % 6]
+                    }
+                })
+                .collect();
+            let mut p = Processor::default();
+            let mut t = T::new(10, 3);
+            p.advance(&mut t.term, intro);
+            let kind = p.open_string().unwrap().kind;
+            // The truth: an ESC, CAN or SUB ends it before itself; else
+            // where the parser gets between sequences.
+            let mut truth = None;
+            let mut kinds = Vec::new();
+            for (i, &b) in body.iter().enumerate() {
+                kinds.push(p.open_string().map(|o| o.kind));
+                if matches!(b, 0x18 | 0x1A | 0x1B) {
+                    truth = Some(i);
+                    break;
+                }
+                p.advance(&mut t.term, &[b]);
+                if p.is_ground() {
+                    truth = Some(i + 1);
+                    break;
+                }
+            }
+            let ctx = format!("{intro:?} {body:?}");
+            assert_eq!(kind.end(&body), truth, "{ctx}");
+            let cut = if len == 0 { 0 } else { next() as usize % len };
+            // (`kinds[i]`: before `body[i]`.)
+            let at_cut = if cut == 0 { Some(kind) } else { kinds.get(cut).copied().flatten() };
+            match kind.rest(&body[..cut]) {
+                Ok(end) => assert_eq!(Some(end), truth, "{ctx} cut {cut}"),
+                Err(k) => {
+                    assert!(truth.is_none_or(|t| t >= cut), "{ctx} cut {cut}");
+                    if truth.is_none_or(|t| t > cut) {
+                        assert_eq!(Some(k), at_cut, "{ctx} cut {cut}");
+                    }
+                    let end = k.end(&body[cut..]).map(|e| cut + e);
+                    assert_eq!(end, truth, "{ctx} cut {cut}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_control_sequence_that_runs_on_can_be_dropped() {
+        // Parameters, or C0 controls after an ESC, without end: never
+        // between sequences, until dropped.
+        for (open, rest, kind) in [
+            (&b"\x1b["[..], &b"11m"[..], crate::performer::parser::StringKind::Csi),
+            (b"\x1bP", b"1;1$q;x\x9c", crate::performer::parser::StringKind::DcsParams),
+            (b"\x1b", b"\r\r[1;31m", crate::performer::parser::StringKind::Escape),
+        ] {
+            let mut p = Processor::default();
+            let mut t = T::new(20, 3);
+            p.advance(&mut t.term, b"before ");
+            p.advance(&mut t.term, open);
+            // (A C0 control after an ESC is acted on: a NUL does nothing.)
+            let filler: &[u8] = if open == b"\x1b" { b"\0" } else { b"1" };
+            for _ in 0..1000 {
+                p.advance(&mut t.term, &filler.repeat(1000));
+            }
+            assert!(!p.is_ground());
+            let o = p.open_string().unwrap();
+            assert!(o.len >= 999_000, "{open:?} {}", o.len);
+            assert_eq!(p.abort_string(&mut t.term), Some(kind));
+            assert!(p.is_ground());
+            let after = [rest, b"after"].concat();
+            let end = kind.end(&after).unwrap();
+            assert_eq!(&after[end..], b"after", "{open:?}");
+            p.advance(&mut t.term, &after[end..]);
+            let text = t.term.format(FormatOptions::plain());
+            assert!(text.ends_with("after"), "{open:?} {text:?}");
+        }
+    }
+
+    #[test]
+    fn an_aborted_sixel_leaves_the_shared_palette_as_it_was() {
+        let mut p = Processor::default();
+        let mut t = T::new(10, 3);
+        t.term.graphics.cell_width = 8.0;
+        t.term.graphics.cell_height = 16.0;
+        // A sixel that defines color 1, which the next one shares.
+        p.advance(&mut t.term, b"\x1bPq#1;2;100;0;0#1~\x1b\\");
+        let shared = t.term.graphics.sixel_shared_palette.clone();
+        assert!(shared.is_some());
+        // One that redefines it, cut off.
+        p.advance(&mut t.term, b"\x1bPq#1;2;0;100;0#1~~");
+        assert!(t.term.graphics.sixel_shared_palette.is_none(), "the parser has it");
+        p.abort_string(&mut t.term);
+        assert_eq!(t.term.graphics.sixel_shared_palette, shared);
     }
 
     #[test]
@@ -3584,6 +4143,100 @@ mod snapshot_tests {
         s
     }
 
+    /// A terminal of `a`'s size rebuilt from its checkpoint.
+    fn rebuilt(a: &T) -> T {
+        let (cols, rows) = (a.term.columns(), a.term.screen_lines());
+        let mut b = T::new(cols, rows);
+        b.feed(a.term.format(FormatOptions::snapshot().with_palette(true)).as_bytes());
+        b.parser.set_preceding_char(a.parser.preceding_char());
+        b
+    }
+
+    /// `a` rebuilt is `a`, and stays it after `then`.
+    fn resumes(cols: usize, rows: usize, input: &str, then: &str) {
+        let mut a = T::new(cols, rows);
+        a.feed(input.as_bytes());
+        let mut b = rebuilt(&a);
+        let (sa, sb) = (state(&a), state(&b));
+        assert!(sa == sb, "{input:?} at the checkpoint\n{}", diff(&sa, &sb));
+        a.feed(then.as_bytes());
+        b.feed(then.as_bytes());
+        let (sa, sb) = (state(&a), state(&b));
+        assert!(sa == sb, "{input:?} after {then:?}\n{}", diff(&sa, &sb));
+    }
+
+    #[test]
+    fn a_cluster_in_one_column_wraps_as_it_did() {
+        // Nothing widens in one column: written with autowrap off, it
+        // wouldn't wrap off the row above.
+        resumes(1, 4, "x\u{1f1fa}\u{1f1f8}", "y");
+        resumes(1, 4, "x\u{263a}\u{fe0f}", "y");
+    }
+
+    #[test]
+    fn a_cluster_on_an_ascii_base_in_the_last_column() {
+        resumes(5, 3, "\x1b[?7l\x1b[5G1\u{fe0f}\u{20e3}", "\x1b[?7hz");
+        resumes(5, 3, "\x1b[?7l\x1b[5Go\u{1f3fd}", "\x1b[?7hz");
+    }
+
+    #[test]
+    fn neighbours_stay_apart_up_to_the_last_column_and_across_a_wrap() {
+        resumes(3, 2, "\x1b[3G\u{263a}\x1b[1G\u{263a}\u{fe0f}\u{200d}", "x");
+        resumes(3, 2, "\x1b[3G\u{1f1fa}\x1b[2G\u{1f1f8}", "x");
+        resumes(4, 3, "abc\u{1f1fa}x\x1b[2;1H\u{1f1f8}", "y");
+    }
+
+    #[test]
+    fn a_cell_keeps_the_clustering_it_was_made_in() {
+        resumes(8, 2, "\u{1f1fa}\u{1f1f8}\x1b[?2027l", "\u{1f1fa}\u{1f1f8}");
+        resumes(8, 2, "\u{1f469}\u{200d}\u{1f466}\x1b[?2027l", "x");
+        resumes(8, 2, "\x1b[?2027l\u{2764}\u{fe0f}\u{1f1fa}\u{1f1f8}\x1b[?2027h", "\u{2764}\u{fe0f}");
+        // In history too, and on a line of both.
+        resumes(
+            8,
+            2,
+            "\u{1f1fa}\u{1f1f8}a\x1b[?2027l\u{1f1fa}\u{1f1f8}\r\n\r\n\r\n\x1b[?2027h",
+            "x",
+        );
+    }
+
+    #[test]
+    fn a_mark_after_a_cell_never_written_stays_apart() {
+        resumes(6, 2, "\x1b[2G\u{1f3fd}", "x");
+        // And after one written.
+        resumes(6, 2, "a\x1b[3Gb\x1b[2D\x1b[C\u{1f3fd}", "x");
+    }
+
+    #[test]
+    fn a_wide_characters_leftover_blank_before_one_in_a_narrow_cell() {
+        // Row 1 starts with a wide character in a narrow cell, its second
+        // half orphaned after it: written as a pair, it wraps from the
+        // blank row 0 ends in, which is left to it.
+        let mut a = T::new(10, 3);
+        a.feed("abcdefghi\u{754c}".as_bytes());
+        a.term.grid[Line(1)][Column(0)].set_wide(Wide::Narrow);
+        let b = rebuilt(&a);
+        assert!(b.term.grid[Line(0)][Column(9)].is_leading_spacer());
+        assert_eq!(a.text(), b.text());
+    }
+
+    #[test]
+    fn rows_allocate_nothing_per_cell() {
+        // A snapshot of CJK, emoji and marks into a sink that was used
+        // before: no allocation in the walk (what it reserves up front
+        // aside).
+        let mut a = T::new(40, 4);
+        for i in 0..200 {
+            a.feed(format!("{i} \u{754c}\u{754c} \u{1f1fa}\u{1f1f8} e\u{301} \u{2764}\u{fe0f}\r\n").as_bytes());
+        }
+        let mut sink = Vec::new();
+        a.term.format_to(FormatOptions::snapshot(), &mut sink).unwrap();
+        let before = crate::test_alloc::count();
+        sink.clear();
+        a.term.format_to(FormatOptions::snapshot(), &mut sink).unwrap();
+        assert!(crate::test_alloc::count() - before < 8, "{}", crate::test_alloc::count() - before);
+    }
+
     /// A terminal fed P then Q, and one rebuilt from the first one's
     /// checkpoint after P (palette and REP's character included) then fed
     /// Q, end up the same: state compared at the checkpoint and after Q.
@@ -3609,6 +4262,15 @@ mod snapshot_tests {
             "\u{1f1f8}",
             "\u{200d}",
             "\u{fe0f}",
+            "\u{2764}",
+            "\u{263a}",
+            "1",
+            "\u{20e3}",
+            "\u{1f3fd}",
+            "\u{1f469}",
+            "\u{1f466}",
+            "\x1b[?2027l",
+            "\x1b[?2027h",
             "\x1b[31m",
             "\x1b[1;4m",
             "\x1b[48;5;33m",
@@ -3689,7 +4351,9 @@ mod snapshot_tests {
         // blank that was written but not one never written, and the copy
         // can't tell those apart (it writes the gaps in a row as blanks
         // and trims the blanks at its end).
-        let marks = ["\u{301}", "e\u{301}", "\u{200d}", "\u{fe0f}"];
+        let marks = [
+            "\u{301}", "e\u{301}", "\u{200d}", "\u{fe0f}", "\u{20e3}", "\u{1f3fd}",
+        ];
         let q: Vec<&str> = tokens
             .iter()
             .copied()
@@ -3706,7 +4370,7 @@ mod snapshot_tests {
         let opts = FormatOptions::snapshot().with_palette(true);
         let mut compared = 0;
         for seed in 0..1_500 {
-            let cols = 4 + rnd(12);
+            let cols = 1 + rnd(15);
             let rows = 2 + rnd(6);
             let mut a = T::new(cols, rows);
             let mut input = String::new();
@@ -3729,8 +4393,10 @@ mod snapshot_tests {
                 diff(&sa, &sb)
             );
             input.push_str("\u{0}Q\u{0}");
+            // (What joins a blank: a mark, a skin tone.)
             let mark = a.parser.preceding_char().is_some_and(|c| {
                 crate::codepoint_width::codepoint_width(c as u32) == Some(0)
+                    || crate::grapheme_lut::cluster_width(&[0x20, c as u32]).0 > 1
             });
             let q = if mark { &no_rep } else { &q };
             for _ in 0..rnd(40) {
@@ -3784,8 +4450,7 @@ mod snapshot_tests {
     }
 
     /// What a snapshot is known not to carry (see the module docs and
-    /// `random_terminals_round_trip`), and what the ignored tests above
-    /// show it gets wrong.
+    /// `random_terminals_round_trip`).
     fn beyond_a_snapshot(a: &T) -> bool {
         let term = &a.term;
         let (g, ig) = (&term.grid, &term.inactive_grid);
@@ -3798,10 +4463,25 @@ mod snapshot_tests {
         if c.should_wrap && wraps(g, c.pos.row.0) && !together {
             return true;
         }
-        // `waiting_to_wrap_on_a_wrapped_row_at_the_regions_bottom`.
         let region = &term.scroll_region;
-        let row = saved.pos.row.0;
-        if saved.should_wrap && row + 1 == region.end.0 && wraps(g, row) {
+        // A cursor waiting to wrap over a cell whose rewrite joins the one
+        // before it, in either clustering mode (see the module docs).
+        let main = term.mode().contains(Mode::GRAPHEME_CLUSTER);
+        let rejoins = |g: &Grid<Square>, cur: &crate::crosswords::pos::Cursor<Square>| {
+            let cols = g.columns();
+            let row = cur.pos.row.0.clamp(0, g.screen_lines() as i32 - 1);
+            let line = &g[Line(row)][..];
+            let at = if cols >= 2 && line[cols - 1].is_spacer() { cols - 2 } else { cols - 1 };
+            if !cur.should_wrap || at == 0 {
+                return false;
+            }
+            let before = if at >= 2 && line[at - 1].is_spacer() { at - 2 } else { at - 1 };
+            let (left, here) = (Pos::new(Line(row), Column(before)), Pos::new(Line(row), Column(at)));
+            let mode = cell_mode(g, &line[at], here, main);
+            would_join(g, left, here, mode)
+                && (would_join(g, left, here, !mode) || !made_same(g, &line[at], here, !mode))
+        };
+        if rejoins(g, c) || rejoins(g, saved) || rejoins(ig, &ig.cursor) {
             return true;
         }
         if term.mode().contains(Mode::ORIGIN) && !region.contains(&c.pos.row) {
@@ -3814,22 +4494,14 @@ mod snapshot_tests {
         if on_lead(g, c) || on_lead(g, saved) || on_lead(ig, &ig.cursor) {
             return true;
         }
-        let ri = |c: char| ('\u{1f1e6}'..='\u{1f1ff}').contains(&c);
         let any = |g: &Grid<Square>| {
             let rows = g.screen_lines() as i32;
-            let mut last: Option<char> = None;
             (-(g.history_size() as i32)..rows).any(|line| {
                 let row = &g[Line(line)][..];
-                // Joins carry over a soft wrap: the copy writes on.
-                if line > -(g.history_size() as i32) && !wraps(g, line - 1) {
-                    last = None;
-                }
                 let bottom_wraps = line == rows - 1 && row[row.len() - 1].wrapline();
                 bottom_wraps
                     || (0..row.len()).any(|col| {
                         let cell = row[col];
-                        let text: Vec<char> =
-                            g.cell_text(Pos::new(Line(line), Column(col))).collect();
                         // A split or squeezed wide character.
                         let split = cell.is_leading_spacer()
                             || broken_half(row, col)
@@ -3845,25 +4517,17 @@ mod snapshot_tests {
                             && row[col - 1].is_wide()
                             && (g.style_of(&cell) != g.style_of(&row[col - 1])
                                 || cell_link(g, &cell) != cell_link(g, &row[col - 1]));
-                        // `a_combining_mark_on_a_trailing_blank`.
-                        let marked_blank =
-                            matches!(cell.c(), ' ' | '\0') && text.len() > 1;
-                        // `a_flag_in_the_last_column_without_autowrap`.
-                        let squeezed_cluster = !cell.is_wide()
-                            && (text.contains(&'\u{fe0f}')
-                                || text.iter().filter(|&&c| ri(c)).count() > 1);
-                        // `neighbours_that_would_join_stay_apart`.
-                        let joins = !cell.is_spacer()
-                            && last.is_some_and(|p| {
-                                p == '\u{200d}' || (ri(p) && ri(text[0]))
-                            });
-                        if !cell.is_spacer() {
-                            last = text
-                                .last()
-                                .copied()
-                                .filter(|&l| text.len() == 1 || l == '\u{200d}');
-                        }
-                        split || two_pens || marked_blank || squeezed_cluster || joins
+                        // Joined partly in each clustering mode: made as it
+                        // is in neither (see the module docs), but for one
+                        // squeezed (narrow, wide in one mode: written so).
+                        let pos = Pos::new(Line(line), Column(col));
+                        let stored = if cell.is_wide() { 2 } else { 1 };
+                        let made = [one_cell(g, pos, true), one_cell(g, pos, false)];
+                        let mixed = !cell.is_spacer()
+                            && has_marks(g, &cell)
+                            && !made.contains(&Made::Whole(stored))
+                            && !(stored == 1 && made.contains(&Made::Whole(2)));
+                        split || two_pens || mixed
                     })
             })
         };
