@@ -72,6 +72,10 @@ pub fn prepare(shell_program: Option<&str>, args: &[String]) -> SpawnIntegration
     ));
     #[cfg(unix)]
     if shell_name == "bash" {
+        if is_apple_system_bash(&program) {
+            tracing::info!("shell integration skipped: macOS's /bin/bash ignores ENV");
+            return SpawnIntegration { env, command: None };
+        }
         let bash = bash_integration(
             shell_program,
             args,
@@ -190,6 +194,14 @@ fn powershell_command(
         configured_program.map(str::to_string)
     };
     Some((program, powershell_args()))
+}
+
+/// macOS's /bin/bash (3.2) reads `~/.bashrc` even with `--posix` and
+/// never `ENV`, so the rewrite would leave it in POSIX mode with rio's
+/// variables in its environment.
+#[cfg(unix)]
+fn is_apple_system_bash(program: &str) -> bool {
+    cfg!(target_os = "macos") && program == "/bin/bash"
 }
 
 /// Rewrites a bash spawn to load rio's script: `--posix` ahead of the
@@ -870,6 +882,9 @@ mod test {
         assert_eq!(get(&env, "RIO_BASH_ENV").as_deref(), Some("/home/u/.envrc"));
         assert_eq!(get(&env, "RIO_BASH_HISTFILE"), None);
 
+        assert_eq!(is_apple_system_bash("/bin/bash"), cfg!(target_os = "macos"));
+        assert!(!is_apple_system_bash("/opt/homebrew/bin/bash"));
+
         // Anything that would change what the shell runs, or a flag the
         // script can't stand in for, leaves the spawn as configured.
         for unsupported in [
@@ -946,8 +961,14 @@ mod test {
         use std::io::Write as _;
         use std::process::Stdio;
 
+        let bash = std::env::split_paths(&std::env::var_os("PATH")?)
+            .map(|dir| dir.join("bash"))
+            .find(|path| path.is_file())?;
+        if is_apple_system_bash(&bash.to_string_lossy()) {
+            return None;
+        }
         let (argv, env) = fixture.spawn(args);
-        let mut child = match std::process::Command::new("bash")
+        let mut child = match std::process::Command::new(&bash)
             .args(argv)
             .env_remove("ENV")
             .env_remove("HISTFILE")
