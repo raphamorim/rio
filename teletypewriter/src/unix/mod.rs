@@ -1359,7 +1359,10 @@ mod working_dir_spawn_tests {
 
     #[test]
     fn both_spawn_paths_expand_a_tilde() {
-        let home = real(std::env::home_dir().expect("home"));
+        let Some(home) = std::env::home_dir().filter(|home| home.is_dir()) else {
+            return;
+        };
+        let home = real(home);
         for path in ran_in(Some("~")) {
             assert_eq!(path, home);
         }
