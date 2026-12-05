@@ -392,15 +392,15 @@ impl VulkanContext {
         }
 
         let slot = self.frame_index;
-        let sync = &self.frames[slot];
 
         unsafe {
             self.shared
-                .wait_for_fences(&[sync.in_flight], true, u64::MAX)
+                .wait_for_fences(&[self.frames[slot].in_flight], true, u64::MAX)
                 .expect("wait_for_fences");
         }
         self.poll_present_fences();
         self.destroy_retired(false);
+        let sync = &self.frames[slot];
 
         let (image_index, suboptimal) = unsafe {
             match self.swapchain_loader.acquire_next_image(
