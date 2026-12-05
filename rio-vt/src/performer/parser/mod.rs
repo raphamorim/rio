@@ -155,9 +155,10 @@ impl StringKind {
             State::PmString => Self::Pm,
             // Every CSI state ends on the same bytes: a final byte, or
             // CAN, SUB or ESC.
-            State::CsiEntry | State::CsiParam | State::CsiIntermediate | State::CsiIgnore => {
-                Self::Csi
-            }
+            State::CsiEntry
+            | State::CsiParam
+            | State::CsiIntermediate
+            | State::CsiIgnore => Self::Csi,
             State::DcsEntry => Self::DcsEntry,
             State::DcsParam => Self::DcsParams,
             State::DcsIntermediate => Self::DcsIntermediates,
@@ -184,7 +185,6 @@ impl StringKind {
         }
     }
 }
-
 
 /// The string the parser is in the middle of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

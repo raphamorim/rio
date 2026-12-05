@@ -5491,7 +5491,8 @@ impl<U: EventListener> Handler for Crosswords<U> {
     #[inline]
     fn sixel_graphic_abort(&mut self) {
         if self.graphics.sixel_parser.take().is_some() {
-            self.graphics.sixel_shared_palette = self.graphics.sixel_palette_before.take();
+            self.graphics.sixel_shared_palette =
+                self.graphics.sixel_palette_before.take();
         }
     }
 
