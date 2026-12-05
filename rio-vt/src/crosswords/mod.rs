@@ -1543,6 +1543,17 @@ impl<U: EventListener> Crosswords<U> {
         }
     }
 
+    /// IL and DL move the cursor to column one and drop a pending wrap,
+    /// as in xterm (DEC STD 070); outside the scroll region they do
+    /// nothing at all.
+    #[inline]
+    fn lines_moved_to_column_one(&mut self) {
+        self.damage_cursor();
+        self.grid.cursor.pos.col = Column(0);
+        self.grid.cursor.should_wrap = false;
+        self.damage_cursor();
+    }
+
     #[inline]
     pub fn damage_cursor(&mut self) {
         self.damage_cursor_line();
@@ -3882,6 +3893,7 @@ impl<U: EventListener> Handler for Crosswords<U> {
 
         if lines > 0 && self.scroll_region.contains(&origin) {
             self.scroll_up_relative(origin, lines);
+            self.lines_moved_to_column_one();
         }
     }
 
@@ -3979,8 +3991,9 @@ impl<U: EventListener> Handler for Crosswords<U> {
     #[inline]
     fn insert_blank_lines(&mut self, lines: usize) {
         let origin = self.grid.cursor.pos.row;
-        if self.scroll_region.contains(&origin) {
+        if lines > 0 && self.scroll_region.contains(&origin) {
             self.scroll_down_relative(origin, lines);
+            self.lines_moved_to_column_one();
         }
     }
 
@@ -4036,8 +4049,12 @@ impl<U: EventListener> Handler for Crosswords<U> {
     fn reverse_index(&mut self) {
         // If cursor is at the top.
         if self.grid.cursor.pos.row == self.scroll_region.start {
+            // Scrolling leaves the cursor where it is, pending wrap
+            // included, as SD does.
             self.scroll_down(1);
         } else {
+            // Moving up drops a pending wrap, as CUU does.
+            self.grid.cursor.should_wrap = false;
             self.damage_cursor();
             self.grid.cursor.pos.row =
                 std::cmp::max(self.grid.cursor.pos.row - 1, Line(0));
@@ -5071,6 +5088,10 @@ impl<U: EventListener> Handler for Crosswords<U> {
 
     #[inline]
     fn linefeed(&mut self) {
+        // A line feed drops a pending wrap, as in xterm: a character
+        // written after it lands in the last column of the new row
+        // rather than wrapping to the row after.
+        self.grid.cursor.should_wrap = false;
         let next = self.grid.cursor.pos.row + 1;
         if next == self.scroll_region.end {
             self.scroll_up_relative(self.scroll_region.start, 1);
@@ -7478,6 +7499,93 @@ mod tests {
             assert_eq!(cw.grid[Line(row)][Column(4)].c(), 'X');
             assert_eq!(cw.grid.cursor.pos.row, Line(row));
         }
+    }
+
+    // LF, VT, FF, IND, NEL and RI drop a pending wrap, as in xterm; RI at
+    // the top of the region scrolls instead and keeps it.
+
+    #[test]
+    fn line_feeds_and_ri_reset_the_pending_wrap() {
+        for (input, pos) in [
+            (&b"\x1b[3;1HABCDE\n"[..], (3, 4)),
+            (b"\x1b[3;1HABCDE\x0b", (3, 4)),
+            (b"\x1b[3;1HABCDE\x0c", (3, 4)),
+            (b"\x1b[3;1HABCDE\x1bD", (3, 4)),
+            (b"\x1b[3;1HABCDE\x1bE", (3, 0)),
+            (b"\x1b[3;1HABCDE\x1bM", (1, 4)),
+            // On the bottom row the line feed scrolls.
+            (b"\x1b[5;1HABCDE\n", (4, 4)),
+        ] {
+            let (mut cw, at) = cursor_after(input);
+            assert_eq!(at, pos, "{:?}", String::from_utf8_lossy(input));
+            assert!(!cw.grid.cursor.should_wrap);
+            cw.input('X');
+            assert_eq!(cw.grid[Line(pos.0)][Column(pos.1)].c(), 'X');
+            assert_eq!(cw.grid.cursor.pos.row, Line(pos.0));
+        }
+        // A line feed leaves the row it left alone: it doesn't wrap.
+        let (cw, _) = cursor_after(b"\x1b[3;1HABCDE\nX");
+        assert!(!cw.grid[Line(2)][Column(4)].wrapline());
+    }
+
+    #[test]
+    fn lnm_makes_lf_vt_and_ff_return_the_carriage_but_not_ind() {
+        for (input, pos) in [
+            (&b"\x1b[20h\x1b[2;3H\n"[..], (2, 0)),
+            (b"\x1b[20h\x1b[2;3H\x0b", (2, 0)),
+            (b"\x1b[20h\x1b[2;3H\x0c", (2, 0)),
+            (b"\x1b[20h\x1b[2;3H\x1bD", (2, 2)),
+            (b"\x1b[20h\x1b[20l\x1b[2;3H\n", (2, 2)),
+            // With a pending wrap too.
+            (b"\x1b[20h\x1b[3;1HABCDE\n", (3, 0)),
+        ] {
+            let (_, at) = cursor_after(input);
+            assert_eq!(at, pos, "{:?}", String::from_utf8_lossy(input));
+        }
+    }
+
+    #[test]
+    fn il_and_dl_return_to_column_one_and_drop_the_pending_wrap() {
+        for input in [&b"\x1b[3;1HABCDE\x1b[L"[..], b"\x1b[3;1HABCDE\x1b[M"] {
+            let (mut cw, pos) = cursor_after(input);
+            assert_eq!(pos, (2, 0));
+            assert!(!cw.grid.cursor.should_wrap);
+            cw.input('X');
+            assert_eq!(cw.grid[Line(2)][Column(0)].c(), 'X');
+            assert_eq!(cw.grid.cursor.pos, Pos::new(Line(2), Column(1)));
+        }
+        // From the middle of a row.
+        let (cw, pos) = cursor_after(b"\x1b[2;4Hab\x1b[2L");
+        assert_eq!(pos, (1, 0));
+        assert_eq!(cw.grid[Line(3)][Column(3)].c(), 'a');
+        let (_, pos) = cursor_after(b"\x1b[2;4H\x1b[M");
+        assert_eq!(pos, (1, 0));
+        // Outside the scroll region they do nothing, the cursor included.
+        for input in [&b"\x1b[2;3r\x1b[5;1HABCDE\x1b[L"[..], b"\x1b[2;3r\x1b[5;1HABCDE\x1b[M"] {
+            let (cw, pos) = cursor_after(input);
+            assert_eq!(pos, (4, 4));
+            assert!(cw.grid.cursor.should_wrap);
+            assert_eq!(cw.grid[Line(4)][Column(0)].c(), 'A');
+        }
+    }
+
+    #[test]
+    fn ri_at_the_top_of_the_region_scrolls_and_keeps_the_pending_wrap() {
+        let (mut cw, pos) = cursor_after(b"\x1b[2;4r\x1b[2;1HABCDE\x1bM");
+        assert_eq!(pos, (1, 4));
+        assert!(cw.grid.cursor.should_wrap);
+        assert_eq!(cw.grid[Line(2)][Column(0)].c(), 'A');
+        cw.input('X');
+        assert_eq!(cw.grid[Line(2)][Column(0)].c(), 'X');
+    }
+
+    #[test]
+    fn text_wrapping_off_the_bottom_row_still_scrolls_once() {
+        let (cw, pos) = cursor_after(b"\x1b[5;1HABCDEFGH");
+        assert_eq!(pos, (4, 3));
+        assert_eq!(cw.grid[Line(3)][Column(0)].c(), 'A');
+        assert!(cw.grid[Line(3)][Column(4)].wrapline());
+        assert_eq!(cw.grid[Line(4)][Column(0)].c(), 'F');
     }
 
     // DECSC saves origin mode with the cursor and DECRC restores it, as in
