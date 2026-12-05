@@ -774,7 +774,9 @@ impl<U: EventListener> Crosswords<U> {
                         // Only a wide character the next row is written
                         // starting with wraps and leaves it.
                         Wide::LeadingSpacer => {
-                            if line + 1 < rows && written_wide(&grid[Line(line + 1)][..], 0) {
+                            if line + 1 < rows
+                                && written_wide(&grid[Line(line + 1)][..], 0)
+                            {
                                 continue;
                             }
                             true
@@ -1869,7 +1871,9 @@ mod snapshot_tests {
         a.feed("abcdefghi\u{754C}\x1b[4h\x1b[2;2Hy\x1b[4l\x1b[3;1H$ ".as_bytes());
         let b = a.copy();
         let row = |t: &T, line: i32| -> String {
-            (0..10).map(|c| t.term.grid[Line(line)][Column(c)].c()).collect()
+            (0..10)
+                .map(|c| t.term.grid[Line(line)][Column(c)].c())
+                .collect()
         };
         assert_eq!(row(&b, 1).trim_end_matches(['\0', ' ']), " y");
         assert_eq!(row(&b, 0), row(&a, 0).replace('\0', " "));
@@ -1912,7 +1916,10 @@ mod snapshot_tests {
     fn prompt_marks_and_a_running_command_come_along() {
         let mut a = T::new(20, 4);
         for i in 0..6 {
-            a.feed(format!("\x1b]133;A\x07$ cmd {i}\r\n\x1b]133;P;k=s\x07> more\r\nout\r\n").as_bytes());
+            a.feed(
+                format!("\x1b]133;A\x07$ cmd {i}\r\n\x1b]133;P;k=s\x07> more\r\nout\r\n")
+                    .as_bytes(),
+            );
         }
         // A blank prompt row at the bottom, and a command running.
         a.feed(b"\x1b]133;A\x07\x1b]133;C\x07");
@@ -1924,7 +1931,9 @@ mod snapshot_tests {
         // No mark, no command: nothing written for them.
         let mut c = T::new(20, 4);
         c.feed(b"$ ls");
-        assert!(!String::from_utf8(c.term.snapshot_formatted()).unwrap().contains("133"));
+        assert!(!String::from_utf8(c.term.snapshot_formatted())
+            .unwrap()
+            .contains("133"));
     }
 
     #[test]
