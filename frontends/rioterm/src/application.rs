@@ -494,12 +494,6 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
         match event.payload {
             RioEventType::Rio(RioEvent::Render) => {
                 if let Some(route) = self.router.routes.get_mut(&window_id) {
-                    if let Some(new_size) = route.window.pending_resize.take() {
-                        route.window.screen.resize(new_size);
-                        if self.title_tracks_size {
-                            route.window.screen.refresh_titles();
-                        }
-                    }
                     // Skip rendering for unfocused windows if configured
                     if self.config.renderer.disable_unfocused_render
                         && !route.window.is_focused
@@ -2412,21 +2406,9 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                     return;
                 }
 
-                if route.window.defer_resize {
-                    route.window.pending_resize = Some(new_size);
-                    let timer_id = pending_resize_timer(window_id);
-                    self.scheduler.unschedule(timer_id);
-                    self.scheduler.schedule(
-                        EventPayload::new(RioEventType::Rio(RioEvent::Render), window_id),
-                        route.window.vblank_interval,
-                        false,
-                        timer_id,
-                    );
-                } else {
-                    route.window.screen.resize(new_size);
-                    if self.title_tracks_size {
-                        route.window.screen.refresh_titles();
-                    }
+                route.window.screen.resize(new_size);
+                if self.title_tracks_size {
+                    route.window.screen.refresh_titles();
                 }
                 route.request_redraw();
             }
@@ -2436,7 +2418,6 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                 scale_factor,
             } => {
                 let scale = scale_factor as f32;
-                route.window.pending_resize = None;
                 route
                     .window
                     .screen
@@ -2446,21 +2427,21 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
             }
 
             WindowEvent::RedrawRequested => {
-                if let Some(new_size) = route.window.pending_resize.take() {
-                    self.scheduler.unschedule(pending_resize_timer(window_id));
-                    route.window.screen.resize(new_size);
-                    if self.title_tracks_size {
-                        route.window.screen.refresh_titles();
-                    }
-                }
                 route.begin_render();
 
                 match route.path {
                     RoutePath::Welcome => {
-                        route.window.screen.render_welcome();
+                        let window = &route.window.winit_window;
+                        route
+                            .window
+                            .screen
+                            .render_welcome(&|| window.pre_present_notify());
                     }
                     RoutePath::Terminal => {
-                        if let Some(window_update) = route.window.screen.render() {
+                        let window = &route.window.winit_window;
+                        if let Some(window_update) =
+                            route.window.screen.render(&|| window.pre_present_notify())
+                        {
                             use crate::context::renderable::{
                                 BackgroundState, WindowUpdate,
                             };
@@ -2731,8 +2712,4 @@ mod tests {
         assert_eq!(format_duration(Duration::from_micros(1_000_500)), "1s 1ms");
         assert_eq!(format_duration(Duration::from_micros(400)), "0ms");
     }
-}
-
-fn pending_resize_timer(window_id: rio_backend::event::WindowId) -> TimerId {
-    TimerId::new(Topic::PendingResize, u64::from(window_id) as usize)
 }

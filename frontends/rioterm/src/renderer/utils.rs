@@ -44,11 +44,11 @@ pub fn padding_top_from_config(
 
 #[inline]
 pub fn terminal_dimensions(layout: &ContextDimension) -> rio_backend::event::WindowSize {
-    let width = layout.width - layout.margin.left - layout.margin.right;
-    let height = layout.height - layout.margin.top - layout.margin.bottom;
+    let width = layout.columns as u32 * layout.cell.cell_width;
+    let height = layout.lines as u32 * layout.cell.cell_height;
     rio_backend::event::WindowSize {
-        width: width as u16,
-        height: height as u16,
+        width: width.min(u16::MAX as u32) as u16,
+        height: height.min(u16::MAX as u32) as u16,
         cols: layout.columns as u16,
         rows: layout.lines as u16,
     }

@@ -14,6 +14,7 @@ pub struct WgpuContext<'a> {
     pub supports_f16: bool,
     pub colorspace: Colorspace,
     pub max_texture_dimension_2d: u32,
+    needs_configure: bool,
 }
 
 impl<'a> WgpuContext<'a> {
@@ -251,6 +252,7 @@ impl<'a> WgpuContext<'a> {
             supports_f16: false,
             colorspace: renderer_config.colorspace,
             max_texture_dimension_2d,
+            needs_configure: false,
         }
     }
 
@@ -278,8 +280,24 @@ impl<'a> WgpuContext<'a> {
 
     #[inline]
     pub fn resize(&mut self, width: u32, height: u32) {
+        if self.size.width as u32 != width || self.size.height as u32 != height {
+            self.needs_configure = true;
+        }
         self.size.width = width as f32;
         self.size.height = height as f32;
+    }
+
+    pub fn reconfigure(&mut self) {
+        self.needs_configure = true;
+    }
+
+    pub fn configure_if_needed(&mut self) {
+        if !self.needs_configure {
+            return;
+        }
+        self.needs_configure = false;
+        let width = self.size.width as u32;
+        let height = self.size.height as u32;
 
         // Configure view formats for wide color gamut support
         let view_formats = match self.colorspace {

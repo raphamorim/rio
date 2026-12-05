@@ -1007,7 +1007,7 @@ mod relayout {
             let (ctx, rx) = tapped_context(id);
             grid.inner.insert(node, ContextGridItem::new(ctx));
             grid.current = node;
-            assert!(grid.apply_taffy_layout(false));
+            assert!(grid.apply_taffy_layout());
             (node, rx)
         };
         let (b, rx_b) = split(&mut grid, 1);
@@ -1022,9 +1022,8 @@ mod relayout {
         grid.inner[&node].val.dimension.columns
     }
 
-    fn pixel_width(grid: &Grid, node: NodeId) -> u16 {
+    fn grid_winsize(grid: &Grid, node: NodeId) -> WindowSize {
         crate::renderer::utils::terminal_dimensions(&grid.inner[&node].val.dimension)
-            .width
     }
 
     // Splitting sent each pane its first winsize; a relayout that moves
@@ -1033,8 +1032,7 @@ mod relayout {
     fn a_relayout_that_moves_nothing_sends_nothing() {
         let (mut grid, nodes, rxs) = row_of_three();
         let before: Vec<usize> = nodes.iter().map(|&n| columns(&grid, n)).collect();
-        assert!(grid.apply_taffy_layout(false));
-        assert!(grid.apply_taffy_layout(true));
+        assert!(grid.apply_taffy_layout());
         for rx in &rxs {
             assert!(winsizes(rx).is_empty());
         }
@@ -1042,52 +1040,46 @@ mod relayout {
         assert_eq!(before, after);
     }
 
-    // Mid drag, a step that keeps the columns sends no winsize, so the
-    // programs beside the divider get no SIGWINCH per pixel. Letting go
-    // sends the final pixel size once to the two panes that moved.
+    // The winsize is built from the grid, so its pixel size is the
+    // columns and lines times the cell size, not the pane's own pixels.
+    #[test]
+    fn the_winsize_pixel_size_is_the_grid_size() {
+        let (grid, [a, _b, _d], _rxs) = row_of_three();
+        let dimension = grid.inner[&a].val.dimension;
+        let size = grid_winsize(&grid, a);
+        assert_eq!(size.cols as usize, dimension.columns);
+        assert_eq!(size.rows as usize, dimension.lines);
+        assert_eq!(
+            size.width as u32,
+            dimension.columns as u32 * dimension.cell.cell_width
+        );
+        assert_eq!(
+            size.height as u32,
+            dimension.lines as u32 * dimension.cell.cell_height
+        );
+    }
+
+    // A divider step that keeps the columns sends no winsize, so the
+    // programs beside the divider get no SIGWINCH per pixel.
     #[test]
     fn a_drag_step_that_keeps_the_columns_sends_no_winsize() {
-        let (mut grid, [_a, b, d], [rx_a, rx_b, rx_d]) = row_of_three();
-        let (bw, dw) = (pixel_width(&grid, b), pixel_width(&grid, d));
+        let (mut grid, [_a, b, d], rxs) = row_of_three();
         let (bc, dc) = (columns(&grid, b), columns(&grid, d));
 
         grid.current = d;
         assert!(grid.resize_divider(true, true, SMALL));
-        assert!(grid.apply_taffy_layout(true));
+        assert!(grid.apply_taffy_layout());
         assert_eq!((columns(&grid, b), columns(&grid, d)), (bc, dc));
-        for rx in [&rx_a, &rx_b, &rx_d] {
+        for rx in &rxs {
             assert!(
                 winsizes(rx).is_empty(),
                 "a pixel-only drag step sent a winsize"
             );
         }
-        assert_ne!(pixel_width(&grid, b), bw);
-
-        grid.end_border_resize();
-        assert!(
-            winsizes(&rx_a).is_empty(),
-            "the pane that did not move got a winsize"
-        );
-        let sent_b = winsizes(&rx_b);
-        let sent_d = winsizes(&rx_d);
-        assert_eq!(sent_b.len(), 1);
-        assert_eq!(sent_d.len(), 1);
-        assert_eq!(sent_b[0].width, pixel_width(&grid, b));
-        assert_eq!(sent_d[0].width, pixel_width(&grid, d));
-        assert_ne!(sent_d[0].width, dw);
-        assert_eq!(sent_b[0].cols as usize, columns(&grid, b));
-
-        // Nothing is pending once the final size is out.
-        grid.end_border_resize();
-        for rx in [&rx_a, &rx_b, &rx_d] {
-            assert!(winsizes(rx).is_empty());
-        }
     }
 
     // A drag step that changes the columns sends one winsize to each
-    // pane beside the divider, with the pixel size of that moment, and
-    // nothing to the pane that did not move. Letting go then has
-    // nothing left to send.
+    // pane beside the divider and nothing to the pane that did not move.
     #[test]
     fn a_drag_step_that_changes_the_columns_sends_one_winsize_per_pane() {
         let (mut grid, [_a, b, d], [rx_a, rx_b, rx_d]) = row_of_three();
@@ -1095,33 +1087,26 @@ mod relayout {
 
         grid.current = d;
         assert!(grid.resize_divider(true, true, LARGE));
-        assert!(grid.apply_taffy_layout(true));
+        assert!(grid.apply_taffy_layout());
         assert!(columns(&grid, b) < bc && columns(&grid, d) > dc);
         assert!(winsizes(&rx_a).is_empty());
         let sent_b = winsizes(&rx_b);
         let sent_d = winsizes(&rx_d);
         assert_eq!(sent_b.len(), 1);
         assert_eq!(sent_d.len(), 1);
-        assert_eq!(sent_b[0].cols as usize, columns(&grid, b));
-        assert_eq!(sent_b[0].width, pixel_width(&grid, b));
-        assert_eq!(sent_d[0].cols as usize, columns(&grid, d));
-
-        grid.end_border_resize();
-        for rx in [&rx_a, &rx_b, &rx_d] {
-            assert!(winsizes(rx).is_empty());
-        }
+        assert_eq!(sent_b[0], grid_winsize(&grid, b));
+        assert_eq!(sent_d[0], grid_winsize(&grid, d));
     }
 
-    // A key move is a single step, so the pixel size goes out at once,
-    // whether or not the columns changed.
+    // A key move that keeps the columns sends nothing either.
     #[test]
-    fn a_key_move_sends_the_pixel_size_at_once() {
-        let (mut grid, [_a, _b, d], [rx_a, rx_b, rx_d]) = row_of_three();
+    fn a_key_move_that_keeps_the_columns_sends_nothing() {
+        let (mut grid, [_a, _b, d], rxs) = row_of_three();
         grid.current = d;
         assert!(grid.move_divider_left(SMALL));
-        assert!(winsizes(&rx_a).is_empty());
-        assert_eq!(winsizes(&rx_b).len(), 1);
-        assert_eq!(winsizes(&rx_d).len(), 1);
+        for rx in &rxs {
+            assert!(winsizes(rx).is_empty());
+        }
     }
 
     // The terminal is only reflowed when its dimension changed: the
@@ -1133,9 +1118,8 @@ mod relayout {
         grid.current = d;
         for _ in 0..3 {
             assert!(grid.resize_divider(true, true, LARGE));
-            assert!(grid.apply_taffy_layout(true));
+            assert!(grid.apply_taffy_layout());
         }
-        grid.end_border_resize();
         assert_eq!(grid.inner[&a].val.terminal.lock().grid.columns(), cols);
         assert_eq!(columns(&grid, a), cols);
     }
@@ -1154,32 +1138,15 @@ mod relayout {
 
         grid.current = d;
         assert!(grid.resize_divider(true, true, SMALL));
-        assert!(grid.apply_taffy_layout(true));
+        assert!(grid.apply_taffy_layout());
         assert!(
             grid.inner[&b].val.terminal.lock().synchronized_output(),
             "a pixel-only step ended the synchronized update"
         );
 
         assert!(grid.resize_divider(true, true, LARGE));
-        assert!(grid.apply_taffy_layout(true));
+        assert!(grid.apply_taffy_layout());
         assert!(!grid.inner[&b].val.terminal.lock().synchronized_output());
-    }
-
-    // A winsize held back by a drag is not lost if the drag never gets
-    // its release: the next relayout of any kind sends it.
-    #[test]
-    fn a_held_back_winsize_goes_out_with_the_next_relayout() {
-        let (mut grid, [_a, _b, d], [rx_a, rx_b, rx_d]) = row_of_three();
-        grid.current = d;
-        assert!(grid.resize_divider(true, true, SMALL));
-        assert!(grid.apply_taffy_layout(true));
-        for rx in [&rx_a, &rx_b, &rx_d] {
-            assert!(winsizes(rx).is_empty());
-        }
-        assert!(grid.apply_taffy_layout(false));
-        assert!(winsizes(&rx_a).is_empty());
-        assert_eq!(winsizes(&rx_b).len(), 1);
-        assert_eq!(winsizes(&rx_d).len(), 1);
     }
 }
 
@@ -1551,7 +1518,7 @@ mod grid {
         );
 
         grid.update_scale(2.0);
-        assert!(grid.apply_taffy_layout(false));
+        assert!(grid.apply_taffy_layout());
         assert_px(
             width(&grid, left) + width(&grid, right),
             avail - 4.0 * MARGIN * 2.0,
@@ -1625,7 +1592,7 @@ mod grid {
                 .dimension
                 .update_dimensions(taller, cell_for(taller));
         }
-        assert!(grid.apply_taffy_layout(false));
+        assert!(grid.apply_taffy_layout());
         assert_eq!(
             [rect(&grid, a), rect(&grid, b)],
             rects,

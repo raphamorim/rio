@@ -30,7 +30,6 @@ pub enum Topic {
     CursorBlinking,
     SelectionScrolling,
     ProgressTimeout,
-    PendingResize,
 }
 
 /// Event scheduled to be emitted at a specific time.

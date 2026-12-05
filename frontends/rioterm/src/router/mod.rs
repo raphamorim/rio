@@ -801,8 +801,6 @@ pub struct RouteWindow<'a> {
     pub vblank_interval: Duration,
     pub winit_window: Window,
     pub screen: Screen<'a>,
-    pub pending_resize: Option<PhysicalSize<u32>>,
-    pub defer_resize: bool,
 }
 
 impl<'a> RouteWindow<'a> {
@@ -978,23 +976,6 @@ impl<'a> RouteWindow<'a> {
         // correcting a hardcoded `true`; a stale-true default makes
         // focus-gated paths (the bell mark, its clear) treat an
         // invisible window as watched.
-        #[cfg(all(feature = "wayland", not(any(target_os = "macos", windows))))]
-        let defer_resize =
-            {
-                use rio_window::platform::wayland::WindowExtWayland;
-                match winit_window.frame_notifier() {
-                    Some(notifier) => {
-                        screen.sugarloaf.set_pre_present_notify(Some(Box::new(
-                            move || notifier.notify(),
-                        )));
-                        true
-                    }
-                    None => false,
-                }
-            };
-        #[cfg(not(all(feature = "wayland", not(any(target_os = "macos", windows)))))]
-        let defer_resize = false;
-
         let is_focused = winit_window.has_focus();
         screen.renderer.is_window_focused = is_focused;
         screen.context_manager.set_window_focus(is_focused);
@@ -1011,8 +992,6 @@ impl<'a> RouteWindow<'a> {
             initial_frame_rendered: false,
             winit_window,
             screen,
-            pending_resize: None,
-            defer_resize,
         }
     }
 }

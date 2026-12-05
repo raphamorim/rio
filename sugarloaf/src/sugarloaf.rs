@@ -63,7 +63,6 @@ pub struct Sugarloaf<'a> {
     /// Rebuilt by `Renderer::run` for dirty panels each frame.
     pub image_overlays:
         rustc_hash::FxHashMap<usize, Vec<crate::sugarloaf::graphics::GraphicOverlay>>,
-    pre_present: Option<Box<dyn FnMut()>>,
     /// Owned context (device + swapchain + queue). Last so the device
     /// outlives every Vulkan-handle-owning field above. See note at
     /// the top of the struct.
@@ -260,7 +259,6 @@ impl Sugarloaf<'_> {
             warned_filters_opacity: false,
             image_data: rustc_hash::FxHashMap::default(),
             cpu_cache: crate::renderer::cpu::CpuCache::new(),
-            pre_present: None,
             font_cache,
             text,
             image_overlays: rustc_hash::FxHashMap::default(),
@@ -912,10 +910,6 @@ impl Sugarloaf<'_> {
         self.render_with_grids(&mut []);
     }
 
-    pub fn set_pre_present_notify(&mut self, notify: Option<Box<dyn FnMut()>>) {
-        self.pre_present = notify;
-    }
-
     /// Render variant that takes terminal grid renderers. Each grid's
     /// cell draws land inside the same render pass as sugarloaf's own
     /// UI overlays, so grid cells composite under island / assistant /
@@ -927,6 +921,16 @@ impl Sugarloaf<'_> {
     pub fn render_with_grids(
         &mut self,
         grids: &mut [(&mut crate::grid::GridRenderer, crate::grid::GridUniforms)],
+    ) {
+        self.render_with_grids_notify(grids, &|| {});
+    }
+
+    /// [`Self::render_with_grids`] that calls `pre_present` right before
+    /// the frame is presented, and only when one is.
+    pub fn render_with_grids_notify(
+        &mut self,
+        grids: &mut [(&mut crate::grid::GridRenderer, crate::grid::GridUniforms)],
+        pre_present: &dyn Fn(),
     ) {
         self.state.compute_dimensions();
         self.state.compute_updates(
@@ -940,7 +944,7 @@ impl Sugarloaf<'_> {
         match self.ctx.inner {
             #[cfg(feature = "wgpu")]
             crate::context::ContextType::Wgpu(_) => {
-                self.render_wgpu(grids);
+                self.render_wgpu(grids, pre_present);
             }
             #[cfg(target_os = "macos")]
             crate::context::ContextType::Metal(_) => {
@@ -948,7 +952,7 @@ impl Sugarloaf<'_> {
             }
             #[cfg(target_os = "linux")]
             crate::context::ContextType::Vulkan(_) => {
-                self.render_vulkan(grids);
+                self.render_vulkan(grids, pre_present);
             }
             crate::context::ContextType::Cpu(_) => {
                 self.render_cpu(grids);
@@ -1028,6 +1032,7 @@ impl Sugarloaf<'_> {
     pub fn render_vulkan(
         &mut self,
         grids: &mut [(&mut crate::grid::GridRenderer, crate::grid::GridUniforms)],
+        pre_present: &dyn Fn(),
     ) {
         use crate::renderer::vulkan as vkr;
 
@@ -1041,6 +1046,7 @@ impl Sugarloaf<'_> {
             None => {
                 // Swapchain was recreated this turn — skip drawing,
                 // try again next frame.
+                self.renderer.frame_dropped = true;
                 self.reset();
                 return;
             }
@@ -1129,9 +1135,7 @@ impl Sugarloaf<'_> {
         }
         vkr::cmd_release_image_to_present(&device, cmd, frame.image);
 
-        if let Some(notify) = self.pre_present.as_mut() {
-            notify();
-        }
+        pre_present();
         ctx.present_frame(frame);
 
         self.reset();
@@ -1142,15 +1146,22 @@ impl Sugarloaf<'_> {
     pub fn render_wgpu(
         &mut self,
         grids: &mut [(&mut crate::grid::GridRenderer, crate::grid::GridUniforms)],
+        pre_present: &dyn Fn(),
     ) {
         let ctx = match &mut self.ctx.inner {
             crate::context::ContextType::Wgpu(wgpu) => wgpu,
             _ => return,
         };
 
+        ctx.configure_if_needed();
         let frame = match ctx.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame)
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
+            wgpu::CurrentSurfaceTexture::Outdated => {
+                ctx.reconfigure();
+                self.reset();
+                return;
+            }
             _ => {
                 self.reset();
                 return;
@@ -1263,9 +1274,7 @@ impl Sugarloaf<'_> {
             filters_brush.render(ctx, &mut encoder, &frame.texture, &frame.texture);
         }
         ctx.queue.submit(Some(encoder.finish()));
-        if let Some(notify) = self.pre_present.as_mut() {
-            notify();
-        }
+        pre_present();
         ctx.queue.present(frame);
         self.reset();
     }
