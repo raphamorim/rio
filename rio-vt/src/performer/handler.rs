@@ -336,6 +336,11 @@ pub trait Handler {
         Ok(())
     }
     fn sixel_graphic_reset(&mut self) {}
+    /// Drop the Sixel graphic being parsed as if it had never begun:
+    /// unlike a reset, the shared palette is as it was before it.
+    fn sixel_graphic_abort(&mut self) {
+        self.sixel_graphic_reset();
+    }
     fn sixel_graphic_finish(&mut self) {}
 
     /// Insert a new graphic item into grid cells (for sixel/iTerm2).
@@ -595,21 +600,27 @@ impl Processor {
         self.parser.is_ground()
     }
 
-    /// The string (OSC, DCS, APC, SOS or PM) the input so far ends in, if
-    /// it does. See [`Parser::open_string`].
+    /// The sequence (a string, or a control or escape sequence before its
+    /// final byte) the input so far ends in, if it does. See
+    /// [`Parser::open_string`].
     #[inline]
     pub fn open_string(&self) -> Option<OpenString> {
         self.parser.open_string()
     }
 
-    /// Drop the string the input so far ends in without acting on it: a
-    /// half OSC sets no title or link, a half sixel isn't drawn, a half
-    /// XTGETTCAP or kitty image isn't answered or kept. After it the
-    /// processor is between sequences ([`Processor::is_ground`]), as if the
-    /// string had never begun. Its kind, which says where the rest of it
-    /// ends ([`StringKind::end`]): the caller skips that, or it is parsed
-    /// as text. For a host that can't wait for a string to end (one a
-    /// killed program left open takes all the output after it).
+    /// Drop the sequence the input so far ends in ([`Processor::open_string`])
+    /// without acting on what is still to act on: a half OSC sets no title
+    /// or link, a half sixel isn't drawn (nor changes the shared palette),
+    /// a half XTGETTCAP isn't answered, a half kitty graphics chunk isn't
+    /// kept (an upload in chunks goes on from the ones before it, as if
+    /// this one had never been sent), a CSI without its final byte does
+    /// nothing. What came before stands: the C0 controls inside a control
+    /// sequence, and a DCS's header, acted on when it ended (`DCS = 1 s`
+    /// began a synchronized update). After it the processor is between
+    /// sequences ([`Processor::is_ground`]). Its kind, which says where the
+    /// rest of it ends ([`StringKind::rest`]): the caller skips that, or it
+    /// is parsed as text. For a host that can't wait for a sequence to end
+    /// (one a killed program left open takes all the output after it).
     pub fn abort_string<H: Handler>(&mut self, handler: &mut H) -> Option<StringKind> {
         let kind = self.parser.abort_string()?;
         let xtgettcap = &mut self.state.xtgettcap_state;
@@ -619,7 +630,7 @@ impl Processor {
         let apc = &mut self.state.apc_state;
         apc.overflowed = false;
         super::clear_or_release(&mut apc.buffer, APC_RETAIN_BYTES);
-        handler.sixel_graphic_reset();
+        handler.sixel_graphic_abort();
         Some(kind)
     }
 
