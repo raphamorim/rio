@@ -5512,7 +5512,8 @@ impl<U: EventListener> Handler for Crosswords<U> {
     #[inline]
     fn sixel_graphic_abort(&mut self) {
         if self.graphics.sixel_parser.take().is_some() {
-            self.graphics.sixel_shared_palette = self.graphics.sixel_palette_before.take();
+            self.graphics.sixel_shared_palette =
+                self.graphics.sixel_palette_before.take();
         }
     }
 
@@ -7561,7 +7562,10 @@ mod tests {
         let (_, pos) = cursor_after(b"\x1b[2;4H\x1b[M");
         assert_eq!(pos, (1, 0));
         // Outside the scroll region they do nothing, the cursor included.
-        for input in [&b"\x1b[2;3r\x1b[5;1HABCDE\x1b[L"[..], b"\x1b[2;3r\x1b[5;1HABCDE\x1b[M"] {
+        for input in [
+            &b"\x1b[2;3r\x1b[5;1HABCDE\x1b[L"[..],
+            b"\x1b[2;3r\x1b[5;1HABCDE\x1b[M",
+        ] {
             let (cw, pos) = cursor_after(input);
             assert_eq!(pos, (4, 4));
             assert!(cw.grid.cursor.should_wrap);
