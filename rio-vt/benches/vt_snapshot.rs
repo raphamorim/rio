@@ -69,7 +69,10 @@ fn rainbow(i: usize) -> String {
 
 /// CJK, wide all of it.
 fn cjk(i: usize) -> String {
-    format!("{i:05} {}\r\n", "\u{754c}\u{8a9e}\u{6587}\u{5b57} ".repeat(10))
+    format!(
+        "{i:05} {}\r\n",
+        "\u{754c}\u{8a9e}\u{6587}\u{5b57} ".repeat(10)
+    )
 }
 
 /// Emoji, flags and combining marks.
