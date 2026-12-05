@@ -3427,11 +3427,11 @@ mod snapshot_tests {
         assert_eq!(b.term.cursor_shape, CursorShape::Beam);
         assert!(b.term.blinking_cursor);
         assert_eq!(b.term.title, "my title");
-        // (Windows keeps a path without the URL's leading slash.)
-        let dir = if cfg!(windows) { "tmp/a b" } else { "/tmp/a b" };
+        // (The URL's leading slash is kept on Windows too, but before a
+        // drive letter.)
         assert_eq!(
             b.term.current_directory.as_deref(),
-            Some(std::path::Path::new(dir))
+            Some(std::path::Path::new("/tmp/a b"))
         );
         assert!(!b.term.mode().contains(Mode::SHOW_CURSOR));
     }
