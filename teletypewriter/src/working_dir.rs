@@ -138,9 +138,11 @@ mod tests {
 
     #[test]
     fn home_and_a_tilde_are_the_home_directory() {
-        assert_eq!(check_working_dir("home"), Ok(Some(home())));
         assert_eq!(expand_tilde("~", home_dir), Ok(home()));
-        assert_eq!(resolve_working_dir(&Some("~".into())), Some(home()));
+        if std::path::Path::new(&home()).is_dir() {
+            assert_eq!(check_working_dir("home"), Ok(Some(home())));
+            assert_eq!(resolve_working_dir(&Some("~".into())), Some(home()));
+        }
     }
 
     #[test]

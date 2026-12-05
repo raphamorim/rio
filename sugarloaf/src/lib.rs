@@ -38,6 +38,11 @@ pub use wgpu;
 
 pub use swash::{Attributes, Stretch, Style, Weight};
 
+/// Frames of a [`Sugarloaf::new_offscreen_gpu`], shared as dmabufs.
+#[cfg(target_os = "linux")]
+pub use crate::context::vulkan::{
+    DmabufFrame, DmabufHold, DmabufPlane, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR,
+};
 pub use crate::font_cache::ResolvedGlyph;
 pub use crate::sugarloaf::{
     graphics::{

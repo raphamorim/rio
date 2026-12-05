@@ -18,9 +18,12 @@
 //! rewritten to `-NoExit -EncodedCommand <script>` carrying the script
 //! inline, which runs after the user's profile and is exempt from
 //! execution policy (the default Windows client policy blocks script
-//! FILES, so a dot-sourced file would error in every pane). Shells
-//! with neither hook (bash needs `--posix` argv surgery, cmd.exe only
-//! has a machine-wide registry key) are left untouched, and every
+//! FILES, so a dot-sourced file would error in every pane). bash reads
+//! a startup file named by the environment only in POSIX mode, so a
+//! unix bash spawn gets `--posix` with `ENV` naming rio's script, which
+//! leaves POSIX mode and reads the user's startup files itself (see
+//! [`bash_integration`]). cmd.exe, whose only hook is a machine-wide
+//! registry key, is left untouched, and every
 //! integrated pane exports `RIO_SHELL_INTEGRATION` pointing at the
 //! script directory so any shell can source the integration manually.
 //!
@@ -36,9 +39,10 @@ const ZSH_ZSHENV: &str = include_str!("zshenv.zsh");
 const ZSH_INTEGRATION: &str = include_str!("rio-integration.zsh");
 const FISH_INTEGRATION: &str = include_str!("rio.fish");
 const POWERSHELL_INTEGRATION: &str = include_str!("rio.ps1");
+const BASH_INTEGRATION: &str = include_str!("rio.bash");
 
 /// Everything shell integration wants applied to one spawn: extra
-/// environment, and for PowerShell a replacement `(program, args)`
+/// environment, and for PowerShell and bash a replacement `(program, args)`
 /// command (the program stays `None` when the shell was unconfigured,
 /// so platform default-shell handling such as macOS `login(1)` still
 /// wraps the spawn).
@@ -66,6 +70,25 @@ pub fn prepare(shell_program: Option<&str>, args: &[String]) -> SpawnIntegration
         "RIO_SHELL_INTEGRATION".to_string(),
         dir.to_string_lossy().to_string(),
     ));
+    #[cfg(unix)]
+    if shell_name == "bash" {
+        if is_apple_system_bash(&program) {
+            tracing::info!("shell integration skipped: macOS's /bin/bash ignores ENV");
+            return SpawnIntegration { env, command: None };
+        }
+        let bash = bash_integration(
+            shell_program,
+            args,
+            dir,
+            std::env::var("ENV").ok(),
+            std::env::var_os("HISTFILE").is_some(),
+        );
+        let command = bash.and_then(|bash| {
+            env.extend(bash.env);
+            bash.command
+        });
+        return SpawnIntegration { env, command };
+    }
     let command = powershell_command(&shell_name, shell_program, &program, args);
     SpawnIntegration { env, command }
 }
@@ -173,6 +196,86 @@ fn powershell_command(
     Some((program, powershell_args()))
 }
 
+/// macOS's /bin/bash (3.2) reads `~/.bashrc` even with `--posix` and
+/// never `ENV`, so the rewrite would leave it in POSIX mode with rio's
+/// variables in its environment.
+#[cfg(unix)]
+fn is_apple_system_bash(program: &str) -> bool {
+    cfg!(target_os = "macos") && program == "/bin/bash"
+}
+
+/// Rewrites a bash spawn to load rio's script: `--posix` ahead of the
+/// user's arguments, and `ENV` naming the script, which bash reads in
+/// POSIX mode in place of its usual startup files. The script leaves
+/// POSIX mode and reads those files itself, so what the arguments asked
+/// for travels to it in the environment: `--norc` and `--noprofile` in
+/// `RIO_BASH_INJECT`, an `--rcfile` in `RIO_BASH_RCFILE`, a user `ENV`
+/// in `RIO_BASH_ENV`, and in `RIO_BASH_HISTFILE` that HISTFILE was
+/// unset (POSIX mode defaults it to `~/.sh_history`).
+///
+/// Only an interactive shell is rewritten, and only when every argument
+/// is understood: a script, `-c`, or bash already in POSIX mode would
+/// change meaning, so anything else leaves the spawn as configured. The
+/// program stays as configured, so an unconfigured shell keeps the
+/// platform's default-shell handling (macOS `login(1)`), which passes
+/// the arguments through.
+#[cfg(unix)]
+fn bash_integration(
+    configured_program: Option<&str>,
+    args: &[String],
+    dir: &Path,
+    current_env: Option<String>,
+    histfile_set: bool,
+) -> Option<SpawnIntegration> {
+    let mut argv = vec!["--posix".to_string()];
+    let mut flags = String::from("1");
+    let mut rcfile = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--login" => argv.push(arg.clone()),
+            "--norc" | "--noprofile" => {
+                flags.push(' ');
+                flags.push_str(arg);
+            }
+            "--rcfile" | "--init-file" => rcfile = Some(iter.next()?.clone()),
+            // `-l`, `-i`, `-il`: login and interactive, nothing else.
+            short
+                if short.len() > 1
+                    && short.starts_with('-')
+                    && short[1..].chars().all(|c| c == 'l' || c == 'i') =>
+            {
+                argv.push(arg.clone())
+            }
+            _ => {
+                tracing::info!(
+                    "shell integration skipped: bash argument {arg:?} is not one it supports"
+                );
+                return None;
+            }
+        }
+    }
+
+    let script = dir.join("bash").join("rio.bash");
+    let mut env = vec![
+        ("ENV".to_string(), script.to_string_lossy().into_owned()),
+        ("RIO_BASH_INJECT".to_string(), flags),
+    ];
+    if let Some(old) = current_env {
+        env.push(("RIO_BASH_ENV".to_string(), old));
+    }
+    if let Some(rcfile) = rcfile {
+        env.push(("RIO_BASH_RCFILE".to_string(), rcfile));
+    }
+    if !histfile_set {
+        env.push(("RIO_BASH_HISTFILE".to_string(), "1".to_string()));
+    }
+    Some(SpawnIntegration {
+        env,
+        command: Some((configured_program.map(str::to_string), argv)),
+    })
+}
+
 /// `-NoExit -EncodedCommand <base64 of the UTF-16LE script>`: the
 /// script travels inline, so no file is dot-sourced (script FILES are
 /// what the default Windows execution policy blocks) and no quoting
@@ -222,6 +325,10 @@ fn materialize(base: &Path) -> std::io::Result<()> {
     let fish = base.join("data").join("fish").join("vendor_conf.d");
     std::fs::create_dir_all(&fish)?;
     write_if_changed(&fish.join("rio.fish"), FISH_INTEGRATION)?;
+
+    let bash = base.join("bash");
+    std::fs::create_dir_all(&bash)?;
+    write_if_changed(&bash.join("rio.bash"), BASH_INTEGRATION)?;
 
     let powershell = base.join("powershell");
     std::fs::create_dir_all(&powershell)?;
@@ -637,10 +744,10 @@ mod test {
     #[cfg(unix)]
     #[test]
     fn zsh_integration_reports_finished_commands_through_the_parser() {
-        use rio_backend::ansi::CursorShape;
-        use rio_backend::crosswords::{Crosswords, CrosswordsSize};
-        use rio_backend::event::{EventListener, RioEvent, WindowId};
-        use rio_backend::performer::handler::Processor;
+        use crate::ansi::CursorShape;
+        use crate::crosswords::{Crosswords, CrosswordsSize};
+        use crate::event::{EventListener, RioEvent, WindowId};
+        use crate::performer::handler::Processor;
         use std::cell::RefCell;
         use std::io::{Read as _, Write as _};
         use std::rc::Rc;
@@ -715,6 +822,349 @@ mod test {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn bash_integration_rewrites_only_what_it_understands() {
+        let dir = Path::new("/cache/rio/shell-integration-1.0.0");
+        let script = dir
+            .join("bash")
+            .join("rio.bash")
+            .to_string_lossy()
+            .into_owned();
+        let args = |list: &[&str]| -> Vec<String> {
+            list.iter().map(|arg| arg.to_string()).collect()
+        };
+        let get = |env: &[(String, String)], key: &str| {
+            env.iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, value)| value.clone())
+        };
+
+        // Rio's default on Linux: a login shell, the program left
+        // unconfigured so the platform still resolves it.
+        let SpawnIntegration {
+            env,
+            command: Some((program, argv)),
+        } = bash_integration(None, &args(&["--login"]), dir, None, false).unwrap()
+        else {
+            panic!("no command");
+        };
+        assert_eq!(program, None);
+        assert_eq!(argv, ["--posix", "--login"]);
+        assert_eq!(get(&env, "ENV").as_deref(), Some(script.as_str()));
+        assert_eq!(get(&env, "RIO_BASH_INJECT").as_deref(), Some("1"));
+        assert_eq!(get(&env, "RIO_BASH_HISTFILE").as_deref(), Some("1"));
+        assert_eq!(get(&env, "RIO_BASH_ENV"), None);
+
+        // Startup-file flags go to the script, which does the reading;
+        // a user ENV and HISTFILE are kept for it to restore.
+        let SpawnIntegration {
+            env,
+            command: Some((program, argv)),
+        } = bash_integration(
+            Some("/bin/bash"),
+            &args(&["-il", "--norc", "--noprofile", "--rcfile", "/x/rc"]),
+            dir,
+            Some("/home/u/.envrc".into()),
+            true,
+        )
+        .unwrap()
+        else {
+            panic!("no command");
+        };
+        assert_eq!(program.as_deref(), Some("/bin/bash"));
+        assert_eq!(argv, ["--posix", "-il"]);
+        assert_eq!(
+            get(&env, "RIO_BASH_INJECT").as_deref(),
+            Some("1 --norc --noprofile")
+        );
+        assert_eq!(get(&env, "RIO_BASH_RCFILE").as_deref(), Some("/x/rc"));
+        assert_eq!(get(&env, "RIO_BASH_ENV").as_deref(), Some("/home/u/.envrc"));
+        assert_eq!(get(&env, "RIO_BASH_HISTFILE"), None);
+
+        assert_eq!(is_apple_system_bash("/bin/bash"), cfg!(target_os = "macos"));
+        assert!(!is_apple_system_bash("/opt/homebrew/bin/bash"));
+
+        // Anything that would change what the shell runs, or a flag the
+        // script can't stand in for, leaves the spawn as configured.
+        for unsupported in [
+            &["-c", "echo hi"][..],
+            &["-lc", "echo hi"],
+            &["--posix"],
+            &["script.sh"],
+            &["-s"],
+            &["--rcfile"],
+            &["-o", "vi"],
+        ] {
+            assert!(
+                bash_integration(None, &args(unsupported), dir, None, false).is_none(),
+                "{unsupported:?}"
+            );
+        }
+    }
+
+    /// The materialized scripts plus a fake HOME holding `files`, so the
+    /// developer's own bash config stays out of a test. Removed on drop.
+    #[cfg(unix)]
+    struct BashFixture {
+        base: PathBuf,
+        home: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl BashFixture {
+        fn new(tag: &str, files: &[(&str, &str)]) -> Self {
+            let base = std::env::temp_dir()
+                .join(format!("rio-si-bash-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            materialize(&base).unwrap();
+            let home = base.join("home");
+            std::fs::create_dir_all(&home).unwrap();
+            for (name, content) in files {
+                std::fs::write(home.join(name), content).unwrap();
+            }
+            Self { base, home }
+        }
+
+        /// The spawn rio would make for `args`: rewritten argv and env.
+        fn spawn(&self, args: &[&str]) -> (Vec<String>, Vec<(String, String)>) {
+            let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+            let SpawnIntegration {
+                mut env,
+                command: Some((_, argv)),
+            } = bash_integration(Some("bash"), &args, &self.base, None, false).unwrap()
+            else {
+                panic!("no command");
+            };
+            env.push(("HOME".to_string(), self.home.to_string_lossy().into_owned()));
+            (argv, env)
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for BashFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.base);
+        }
+    }
+
+    /// Runs bash as rio would spawn it with `args`, commands on a pipe
+    /// (so prompts and PS0 go to stderr, the prompt hooks' marks to
+    /// stdout), and returns `(stdout, stderr)`. `None` where bash is not
+    /// installed.
+    #[cfg(unix)]
+    fn run_bash(
+        fixture: &BashFixture,
+        args: &[&str],
+        input: &[u8],
+    ) -> Option<(String, String)> {
+        use std::io::Write as _;
+        use std::process::Stdio;
+
+        let bash = std::env::split_paths(&std::env::var_os("PATH")?)
+            .map(|dir| dir.join("bash"))
+            .find(|path| path.is_file())?;
+        if is_apple_system_bash(&bash.to_string_lossy()) {
+            return None;
+        }
+        let (argv, env) = fixture.spawn(args);
+        let mut child = match std::process::Command::new(&bash)
+            .args(argv)
+            .env_remove("ENV")
+            .env_remove("HISTFILE")
+            .env_remove("PROMPT_COMMAND")
+            .envs(env)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(e) => panic!("spawning bash: {e}"),
+        };
+        let _ = child.stdin.take().unwrap().write_all(input);
+        let output = child.wait_with_output().unwrap();
+        Some((
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        ))
+    }
+
+    /// A login shell, as rio spawns one on Linux: the script must leave
+    /// POSIX mode with nothing of it left behind, read the user's
+    /// profile, take its plumbing out of the environment, report the
+    /// directory, close each command with its status, and hand that
+    /// status on to the user's own prompt command.
+    #[cfg(unix)]
+    #[test]
+    fn bash_integration_loads_the_profile_and_marks_commands() {
+        let profile = "RIO_TEST_PROFILE=loaded\n\
+                       PROMPT_COMMAND='echo \"USER_PC=$?\"'\n";
+        let fixture = BashFixture::new("login", &[(".bash_profile", profile)]);
+        let input = b"echo \"STATE profile=$RIO_TEST_PROFILE \
+                      posix=$(shopt -qo posix && echo on || echo off) \
+                      errexit=$(shopt -q inherit_errexit && echo on || echo off) \
+                      histfile=${HISTFILE##*/} env=${ENV-unset} \
+                      inject=${RIO_BASH_INJECT-unset}\"\n\
+                      false\ntrue\nexit\n";
+        let Some((stdout, stderr)) = run_bash(&fixture, &["--login", "-i"], input) else {
+            return;
+        };
+
+        assert!(
+            stdout.contains(
+                "STATE profile=loaded posix=off errexit=off \
+                 histfile=.bash_history env=unset inject=unset"
+            ),
+            "stdout: {stdout:?}, stderr: {stderr:?}"
+        );
+        assert!(
+            stdout.contains("\x1b]7;kitty-shell-cwd://"),
+            "no OSC 7; stdout: {stdout:?}"
+        );
+        // `false` closes with 1 and the user's hook sees 1; `true` with 0.
+        let after_false = stdout.find("\x1b]133;D;1\x07USER_PC=1\n");
+        let after_true = stdout.rfind("\x1b]133;D;0\x07USER_PC=0\n");
+        assert!(
+            matches!((after_false, after_true), (Some(f), Some(t)) if f < t),
+            "stdout: {stdout:?}"
+        );
+    }
+
+    /// Not a login shell: `--rcfile` names the file read instead of
+    /// ~/.bashrc, and `--norc` reads none.
+    #[cfg(unix)]
+    #[test]
+    fn bash_integration_honors_rcfile_and_norc() {
+        let fixture = BashFixture::new(
+            "rc",
+            &[
+                (".bashrc", "RIO_TEST_RC=bashrc\n"),
+                ("other-rc", "RIO_TEST_RC=other\n"),
+            ],
+        );
+        let input = b"echo \"RC=${RIO_TEST_RC-none}\"\nexit\n";
+        let other = fixture.home.join("other-rc").to_string_lossy().into_owned();
+
+        let Some((stdout, _)) = run_bash(&fixture, &["-i"], input) else {
+            return;
+        };
+        assert!(stdout.contains("RC=bashrc\n"), "stdout: {stdout:?}");
+
+        let (stdout, _) = run_bash(&fixture, &["-i", "--rcfile", &other], input).unwrap();
+        assert!(stdout.contains("RC=other\n"), "stdout: {stdout:?}");
+
+        let (stdout, _) = run_bash(&fixture, &["-i", "--norc"], input).unwrap();
+        assert!(stdout.contains("RC=none\n"), "stdout: {stdout:?}");
+        // Still integrated without any rc file.
+        assert!(
+            stdout.contains("\x1b]7;kitty-shell-cwd://"),
+            "stdout: {stdout:?}"
+        );
+    }
+
+    /// The whole path, as a pane runs it: bash on a real PTY with the
+    /// integration, its output fed through rio's parser, which must
+    /// report each command once with its status. Commands are marked
+    /// from bash 4.4 (PS0); older bash, macOS's /bin/bash among them,
+    /// skips this. Skips silently where bash is not installed.
+    #[cfg(unix)]
+    #[test]
+    fn bash_integration_reports_finished_commands_through_the_parser() {
+        use crate::ansi::CursorShape;
+        use crate::crosswords::{Crosswords, CrosswordsSize};
+        use crate::event::{EventListener, RioEvent, WindowId};
+        use crate::performer::handler::Processor;
+        use std::cell::RefCell;
+        use std::io::{Read as _, Write as _};
+        use std::rc::Rc;
+        use std::time::{Duration, Instant};
+
+        let Ok(version) = std::process::Command::new("bash")
+            .args(["-c", "echo $((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1]))"])
+            .output()
+        else {
+            return;
+        };
+        let version: u32 = String::from_utf8_lossy(&version.stdout)
+            .trim()
+            .parse()
+            .unwrap_or(0);
+        if version < 404 {
+            return;
+        }
+
+        #[derive(Clone, Default)]
+        struct Finished(Rc<RefCell<Vec<Option<i32>>>>);
+        impl EventListener for Finished {
+            fn send_event(&self, event: RioEvent, _: WindowId) {
+                if let RioEvent::CommandFinished { exit_status, .. } = event {
+                    self.0.borrow_mut().push(exit_status);
+                }
+            }
+        }
+
+        let fixture = BashFixture::new("pty", &[]);
+        let (argv, mut env) = fixture.spawn(&["-i"]);
+        env.push(("TERM".to_string(), "xterm-256color".to_string()));
+        env.push(("PROMPT_COMMAND".to_string(), String::new()));
+
+        let mut pty = match teletypewriter::create_pty_with_spawn(
+            Some("bash"),
+            argv,
+            &Some(fixture.base.to_string_lossy().into_owned()),
+            Some(env),
+            80,
+            24,
+            800,
+            480,
+        ) {
+            Ok(pty) => pty,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => panic!("spawning bash on a pty: {e}"),
+        };
+
+        let finished = Finished::default();
+        let mut term = Crosswords::new(
+            CrosswordsSize::new(80, 24),
+            CursorShape::Block,
+            finished.clone(),
+            WindowId::from(0),
+            0,
+            100,
+        );
+        let mut parser = Processor::default();
+
+        // Typed ahead: readline takes them one line at a time.
+        pty.write_all(b"false\rtrue\rexit\r").unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut buf = [0u8; 4096];
+        let mut transcript = Vec::new();
+        while Instant::now() < deadline && finished.0.borrow().len() < 2 {
+            match pty.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    transcript.extend_from_slice(&buf[..n]);
+                    parser.advance(&mut term, &buf[..n]);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+
+        drop(pty);
+        assert_eq!(
+            *finished.0.borrow(),
+            [Some(1), Some(0)],
+            "transcript: {:?}",
+            String::from_utf8_lossy(&transcript)
+        );
+    }
+
     #[test]
     fn materialize_writes_scripts_idempotently() {
         let base = std::env::temp_dir()
@@ -732,6 +1182,10 @@ mod test {
         assert!(base.join("zsh").join("rio-integration.zsh").exists());
         assert_eq!(std::fs::read_to_string(&fish).unwrap(), FISH_INTEGRATION);
         assert!(base.join("powershell").join("rio.ps1").exists());
+        assert_eq!(
+            std::fs::read_to_string(base.join("bash").join("rio.bash")).unwrap(),
+            BASH_INTEGRATION
+        );
 
         // A second run over existing content is a no-op, not an error.
         materialize(&base).unwrap();

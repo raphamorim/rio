@@ -5204,7 +5204,9 @@ mod working_dir_error_tests {
         assert!(working_dir_error(&with_dir(None)).is_none());
         let tmp = std::env::temp_dir().to_string_lossy().into_owned();
         assert!(working_dir_error(&with_dir(Some(tmp))).is_none());
-        assert!(working_dir_error(&with_dir(Some("~".into()))).is_none());
+        if std::env::home_dir().is_some_and(|home| home.is_dir()) {
+            assert!(working_dir_error(&with_dir(Some("~".into()))).is_none());
+        }
     }
 
     #[test]

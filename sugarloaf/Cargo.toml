@@ -115,6 +115,8 @@ yeslogic-fontconfig-sys = "6.0.0"
 # would need khr::win32_surface added to context::vulkan, and macOS keeps
 # the native Metal path.
 ash = "0.38.0"
+# dma-buf sync-file ioctls, for the offscreen Vulkan context's frames.
+libc = { workspace = true }
 
 # Windows uses font-kit's `SystemSource::all_fonts()` walk for codepoint
 # discovery (see `font/windows.rs`). Pure DirectWrite via `IDWriteFontFallback`

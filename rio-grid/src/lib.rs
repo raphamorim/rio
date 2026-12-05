@@ -58,7 +58,12 @@ fn bound_glyph_version(extras_table: &ExtrasMap, sq: Square) -> Option<u32> {
     extras_table.get(&sq.extras_id_checked()?)?.glyph
 }
 
+mod kitty_virtual;
+mod palette;
 pub mod preedit;
+
+pub use kitty_virtual::{push_virtual_placeholder_overlays, VirtualSources};
+pub use palette::Palette;
 use preedit::{PreeditCaret, PreeditCell, PreeditLine};
 
 /// The IME composition threaded into a row build. Only handed to the
@@ -137,6 +142,7 @@ pub trait GridPalette {
 /// A single hint-mode label overlaid on a cell (leader-key jump
 /// target). Mirrors the frontend's own `HintLabel`; the frontend
 /// copies its fields into this at the call sites.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HintLabel {
     pub position: Pos,
     pub label: char,
