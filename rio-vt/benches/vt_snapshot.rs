@@ -2,7 +2,8 @@
 // snapshot (`FormatOptions::snapshot`) of a 120 by 40 terminal with 10k
 // lines of styled history. Variants: OSC 8 links on every line, a color
 // per cell (the most SGR a snapshot writes), an alt-screen program over
-// the history, the visible screen alone, and the plain text of it all;
+// the history, the visible screen alone, the plain text of it all, CJK
+// and emoji with marks (the cells a snapshot checks for joins);
 // and streamed (`snapshot_to`) into a sink, or a buffer kept between runs.
 
 use criterion::{criterion_group, criterion_main, Criterion};
@@ -66,6 +67,22 @@ fn rainbow(i: usize) -> String {
     line
 }
 
+/// CJK, wide all of it.
+fn cjk(i: usize) -> String {
+    format!(
+        "{i:05} {}\r\n",
+        "\u{754c}\u{8a9e}\u{6587}\u{5b57} ".repeat(10)
+    )
+}
+
+/// Emoji, flags and combining marks.
+fn emoji(i: usize) -> String {
+    format!(
+        "{i:05} {}\r\n",
+        "\u{1f1fa}\u{1f1f8} \u{2764}\u{fe0f} e\u{301} \u{1f469}\u{1f3fd} ".repeat(5)
+    )
+}
+
 fn bench(c: &mut Criterion) {
     let mut g = c.benchmark_group("snapshot");
 
@@ -109,6 +126,13 @@ fn bench(c: &mut Criterion) {
         );
     }
     g.bench_function("alt_over_10k", |b| b.iter(|| t.snapshot_formatted()));
+
+    let t = term(cjk);
+    eprintln!("cjk: {} bytes", t.snapshot_formatted().len());
+    g.bench_function("cjk_10k", |b| b.iter(|| t.snapshot_formatted()));
+    let t = term(emoji);
+    eprintln!("emoji: {} bytes", t.snapshot_formatted().len());
+    g.bench_function("emoji_10k", |b| b.iter(|| t.snapshot_formatted()));
 
     let t = term(|i| if i < 5 { styled(i) } else { String::new() });
     g.bench_function("screen_only", |b| b.iter(|| t.snapshot_formatted()));
