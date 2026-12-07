@@ -64,7 +64,7 @@ $(APP_NAME)-%: $(TARGET)-%
 install-terminfo:
 	@tic -xe xterm-rio,rio -o $(APP_EXTRAS_DIR) $(TERMINFO)
 
-.PHONY: librio-ctest librio-xcframework
+.PHONY: librio-ctest librio-ctest-host librio-xcframework
 librio-ctest:
 	cargo build -p librio
 	@mkdir -p target/librio
@@ -74,6 +74,16 @@ librio-ctest:
 		-framework CoreGraphics -framework CoreText -framework Metal \
 		-framework QuartzCore -framework CoreVideo -liconv -lc++
 	target/librio/ctest
+
+# The host-transport build: no PTY, no frameworks. The archive is copied
+# out because the next librio build rewrites target/debug/liblibrio.a.
+librio-ctest-host:
+	cargo build -p librio --no-default-features
+	@mkdir -p target/librio
+	cp target/debug/liblibrio.a target/librio/liblibrio-host.a
+	cc librio/ctest/host.c target/librio/liblibrio-host.a \
+		-o target/librio/ctest-host -liconv -lc++
+	target/librio/ctest-host
 
 LIBRIO_XCF = target/librio/RioKit.xcframework
 librio-xcframework:

@@ -32,5 +32,9 @@ jobs:
       - run: rustup toolchain install stable --profile minimal
       - run: cargo test -p librio
       - run: make librio-ctest
+      # The host-transport build: no PTY, the host carries the bytes.
+      - run: cargo test -p librio --no-default-features
+      - run: cargo test -p librio --no-default-features --features graphics
+      - run: make librio-ctest-host
       - if: github.ref == 'refs/heads/main'
         run: make librio-xcframework
