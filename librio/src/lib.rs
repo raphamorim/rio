@@ -1,4 +1,4 @@
-#[cfg(feature = "pty")]
+#[cfg(not(target_arch = "wasm32"))]
 pub mod capi;
 
 pub mod key;
@@ -1566,14 +1566,19 @@ impl Surface {
         out
     }
 
-    /// All regex matches across scrollback + screen, top to bottom, as
-    /// `(start_line, start_col, end_line, end_col)` with lines relative to
-    /// the top of the scrollback ring. `None` when the pattern is invalid.
-    pub fn search(&self, pattern: &str, max: usize) -> Option<Vec<(u32, u16, u32, u16)>> {
+    /// The first `max` regex matches across scrollback + screen, top to
+    /// bottom, as `(start_line, start_col, end_line, end_col)` with lines
+    /// relative to the top of the scrollback ring and the end inclusive.
+    /// The error says why the pattern is invalid.
+    pub fn search(
+        &self,
+        pattern: &str,
+        max: usize,
+    ) -> Result<Vec<(u32, u16, u32, u16)>, String> {
         use rio_vt::crosswords::pos::Direction;
         use rio_vt::crosswords::search::{RegexIter, RegexSearch};
 
-        let mut regex = RegexSearch::new(pattern).ok()?;
+        let mut regex = RegexSearch::new(pattern).map_err(|err| err.to_string())?;
         let term = self.terminal.lock();
         let history = term.history_size() as i32;
         let rows = term.screen_lines() as i32;
@@ -1581,20 +1586,29 @@ impl Surface {
         let start = Pos::new(Line(-history), PosColumn(0));
         let end = Pos::new(Line(rows - 1), PosColumn(cols - 1));
 
-        let mut matches = Vec::new();
-        for m in RegexIter::new(start, end, Direction::Right, &term, &mut regex) {
-            let (s, e) = (m.start(), m.end());
-            matches.push((
-                (s.row.0 + history) as u32,
-                s.col.0 as u16,
-                (e.row.0 + history) as u32,
-                e.col.0 as u16,
-            ));
-            if matches.len() >= max {
-                break;
-            }
-        }
-        Some(matches)
+        Ok(
+            RegexIter::new(start, end, Direction::Right, &term, &mut regex)
+                .take(max)
+                .map(|m| {
+                    let (s, e) = (m.start(), m.end());
+                    (
+                        (s.row.0 + history) as u32,
+                        s.col.0 as u16,
+                        (e.row.0 + history) as u32,
+                        e.col.0 as u16,
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    /// How long until the active synchronized update (mode 2026) expires,
+    /// or `None` when none is active. A host without a PTY thread runs
+    /// one [`RenderState::update`] then, so a held frame is shown even
+    /// when the program never ends the update and sends nothing more.
+    pub fn sync_remaining(&self) -> Option<rio_vt::time::Duration> {
+        let deadline = self.terminal.lock().sync_update_deadline()?;
+        Some(deadline.saturating_duration_since(rio_vt::time::Instant::now()))
     }
 
     /// The pid of the program this surface spawned (the shell, or the
@@ -2593,7 +2607,8 @@ mod tests {
         assert_eq!(end_col, 5);
 
         assert_eq!(surface.search("filler", 3).unwrap().len(), 3);
-        assert!(surface.search("[", 10).is_none());
+        assert!(surface.search("filler", 0).unwrap().is_empty());
+        assert!(surface.search("[", 10).is_err());
     }
 
     // The parser must survive chunk boundaries: transports split output

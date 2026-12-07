@@ -183,6 +183,15 @@ typedef struct {
      with reason=unknown, so answer the codepoint
      rio_surface_glyph_query_pending reports, not the one given here. */
   void (*glyph_query_cb)(void *userdata, rio_surface_id_t surface, uint32_t cp);
+  /* Bytes the terminal sends to the program (key encodings, mouse reports,
+     replies to queries). Only builds without a PTY call it; with a PTY the
+     bytes go to the child. Called synchronously inside the rio_surface_*
+     call that produced them, in order, and maybe with the terminal locked:
+     copy the bytes and return, and call nothing in librio from it.
+     `bytes` is valid only for the call. Program output goes the other way
+     through rio_surface_inject_output. */
+  void (*output_cb)(void *userdata, rio_surface_id_t surface,
+                    const uint8_t *bytes, size_t len);
 } rio_runtime_config_s;
 
 #define RIO_GLYPH_FORMAT_GLYF (1u << 0)
@@ -429,10 +438,13 @@ char *rio_surface_selection_text(const rio_surface_t *surface);
 /* Session persistence: current working directory (OSC 7), NULL if unknown.
  * Free with rio_text_free. */
 char *rio_surface_working_dir(const rio_surface_t *surface);
-/* Foreground process name (the running program). Free with rio_text_free. */
+/* Foreground process name (the running program), NULL without a PTY.
+ * Free with rio_text_free. */
 char *rio_surface_foreground_process_name(const rio_surface_t *surface);
 /* Inject bytes into the terminal DISPLAY (not the PTY input), for replaying
- * persisted scrollback on restore. */
+ * persisted scrollback on restore. Without a PTY this is how program
+ * output enters: the parser keeps its state across calls, so a sequence
+ * may be split anywhere. */
 void rio_surface_inject_output(rio_surface_t *surface, const char *bytes,
                                size_t len);
 /* Whole buffer (scrollback + screen) as UTF-8 text, for persist/replay.
@@ -441,7 +453,9 @@ char *rio_surface_dump(const rio_surface_t *surface);
 
 void rio_text_free(char *text);
 
-/* Render-state calls must all come from one thread. */
+/* Render-state calls must all come from one thread. Use one render state
+ * per surface: rio_render_state_update consumes the surface's dirty rows,
+ * so a second render state on the same surface can miss row updates. */
 rio_render_state_t *rio_render_state_new(const rio_surface_t *surface);
 void rio_render_state_free(rio_render_state_t *state);
 void rio_render_state_update(rio_render_state_t *state);
@@ -513,6 +527,9 @@ bool rio_render_state_dynamic_color(const rio_render_state_t *state,
 size_t rio_render_state_display_offset(const rio_render_state_t *state);
 bool rio_render_state_alt_screen(const rio_render_state_t *state);
 
+/* The embedded symbols-only Nerd Font (TTF), static for the process.
+ * Without the nerd-font feature (RIO_FEATURE_NERD_FONT unset) *len is 0
+ * and the result NULL. */
 const uint8_t *rio_symbols_nerd_font(size_t *len);
 
 /* A kitty image placement resolved to pixels. x/y are relative to the
@@ -614,6 +631,95 @@ bool rio_nerd_constrain(uint32_t codepoint, rio_glyph_box_s glyph,
                         double icon_height_single, uint8_t constraint_width,
                         rio_glyph_box_s *out);
 rio_selection_s rio_render_state_selection(const rio_render_state_t *state);
+
+/* Bumped when a change breaks hosts built against an earlier header;
+ * additions keep it. */
+#define RIO_ABI_VERSION 1u
+/* RIO_ABI_VERSION of the built library. */
+uint32_t rio_abi_version(void);
+
+/* The features the library was built with, as RIO_FEATURE_* bits. */
+#define RIO_FEATURE_PTY (1u << 0)
+#define RIO_FEATURE_GRAPHICS (1u << 1)
+#define RIO_FEATURE_NERD_FONT (1u << 2)
+uint32_t rio_features(void);
+
+/* Copy the calling thread's last error message (UTF-8, NUL-terminated,
+ * cut at a character boundary) into buf; returns the full length without
+ * the NUL, 0 when none. A NULL buf or a cap of 0 copies nothing. Set by
+ * rio_engine_new / rio_surface_new failures, by rio_surface_search on a
+ * bad pattern, and by any caught panic; cleared by the next successful
+ * rio_engine_new or rio_surface_new. */
+size_t rio_last_error(char *buf, size_t cap);
+
+#define RIO_CELL_WIDTH_NARROW 0u
+/* First cell of a double-width char. */
+#define RIO_CELL_WIDTH_WIDE 1u
+/* Second cell of a double-width char: draw nothing, WIDE covers it. */
+#define RIO_CELL_WIDTH_SPACER 2u
+/* Last column, left blank when a wide char wrapped to the next row. */
+#define RIO_CELL_WIDTH_LEADING_SPACER 3u
+
+/* The row continues on the next one (soft wrap); set on its last cell. */
+#define RIO_CELL_FLAG_WRAPLINE (1u << 0)
+/* Attached cluster codepoints: see rio_render_state_cell_cluster. */
+#define RIO_CELL_FLAG_CLUSTER (1u << 1)
+/* An SGR 58 underline color, in `underline`. */
+#define RIO_CELL_FLAG_UNDERLINE_COLOR (1u << 2)
+/* An OSC 8 link: see rio_render_state_link_at. */
+#define RIO_CELL_FLAG_HYPERLINK (1u << 3)
+
+typedef struct {
+  /* Never 0: blank cells read as ' '. */
+  uint32_t codepoint;
+  rio_color_s fg;
+  rio_color_s bg;
+  /* Kind RIO_COLOR_NONE without SGR 58. */
+  rio_color_s underline;
+  /* RIO_STYLE_* bits only (0-12). */
+  uint16_t style_flags;
+  /* RIO_CELL_WIDTH_* */
+  uint8_t width;
+  /* RIO_CELL_FLAG_* */
+  uint8_t flags;
+} rio_row_cell_s;
+
+/* Copy one snapshot row into out[0..min(columns, cap)). Returns the row's
+ * column count (call again with a bigger buffer when it exceeds cap); 0 for
+ * a NULL state or a line out of range. Same colors as rio_render_state_cell. */
+size_t rio_render_state_row_cells(const rio_render_state_t *state, uint16_t line,
+                                  rio_row_cell_s *out, size_t cap);
+
+/* Milliseconds until an active synchronized update (mode 2026) expires,
+ * rounded up; -1 when none is active. A host without a PTY schedules one
+ * rio_render_state_update at that time so a held frame is released. */
+int64_t rio_surface_sync_remaining_ms(const rio_surface_t *surface);
+
+/* Lines held in scrollback; search lines count from its top. */
+size_t rio_surface_history_size(const rio_surface_t *surface);
+/* Whole buffer as a VT stream (SGR + OSC 8) that rebuilds it when injected
+ * into a surface of the same width. Free with rio_text_free. */
+char *rio_surface_serialize(const rio_surface_t *surface);
+
+typedef struct {
+  uint32_t start_line;
+  uint16_t start_col;
+  uint32_t end_line;
+  uint16_t end_col;
+} rio_match_s;
+
+/* Regex (Rio's regex-automata syntax) over scrollback + screen, top to
+ * bottom; lines counted from the top of scrollback; end inclusive.
+ * Writes up to cap matches and returns how many were found (stops at max).
+ * Returns -1 for an invalid pattern (message via rio_last_error), and for
+ * a NULL surface or pattern. */
+int64_t rio_surface_search(const rio_surface_t *surface, const char *pattern,
+                           size_t pattern_len, size_t max, rio_match_s *out,
+                           size_t cap);
+
+/* OSC 8 URI of a snapshot cell, NULL when none; free with rio_text_free. */
+char *rio_render_state_link_at(const rio_render_state_t *state, uint16_t line,
+                               uint16_t column);
 
 #ifdef __cplusplus
 }

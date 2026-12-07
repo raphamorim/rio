@@ -575,7 +575,7 @@ impl RioTerm {
     /// relative to the top of the scrollback ring. Empty on no match or
     /// an invalid pattern.
     pub fn search(&self, pattern: &str, max: u32) -> Vec<u32> {
-        let Some(matches) = self.surface.search(pattern, max as usize) else {
+        let Ok(matches) = self.surface.search(pattern, max as usize) else {
             return Vec::new();
         };
         let mut out = Vec::with_capacity(matches.len() * 4);

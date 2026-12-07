@@ -6,9 +6,51 @@ use crate::{
     SurfaceDelegate, SurfaceDesc, SurfaceId,
 };
 use rio_vt::config::colors::{AnsiColor, ColorRgb, NamedColor};
+use std::cell::RefCell;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
+
+/// Bumped when a change to this ABI breaks a host built against an
+/// earlier header; additions keep it.
+pub const RIO_ABI_VERSION: u32 = 1;
+
+pub const RIO_FEATURE_PTY: u32 = 1 << 0;
+pub const RIO_FEATURE_GRAPHICS: u32 = 1 << 1;
+pub const RIO_FEATURE_NERD_FONT: u32 = 1 << 2;
+
+thread_local! {
+    /// What `rio_last_error` reports: the calling thread's last failure.
+    static LAST_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+fn set_last_error(message: String) {
+    LAST_ERROR.with(|last| *last.borrow_mut() = Some(message));
+}
+
+fn clear_last_error() {
+    LAST_ERROR.with(|last| *last.borrow_mut() = None);
+}
+
+/// The fallback for an entry point whose body panicked, with the panic
+/// kept for `rio_last_error`.
+trait OrPanic<T> {
+    fn or_panic(self, fallback: T) -> T;
+}
+
+impl<T> OrPanic<T> for std::thread::Result<T> {
+    fn or_panic(self, fallback: T) -> T {
+        self.unwrap_or_else(|payload| {
+            let message = payload
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown panic".to_string());
+            set_last_error(format!("librio panicked: {message}"));
+            fallback
+        })
+    }
+}
 
 pub const RIO_ACTION_SET_TITLE: u32 = 0;
 pub const RIO_ACTION_RING_BELL: u32 = 1;
@@ -146,6 +188,9 @@ pub struct rio_runtime_config_s {
     /// protocol off.
     pub glyph_formats: u32,
     pub glyph_query_cb: Option<extern "C" fn(*mut c_void, usize, u32)>,
+    /// Bytes the terminal sends to the program. Only builds without a
+    /// PTY call it; see [`SurfaceDelegate::output`].
+    pub output_cb: Option<extern "C" fn(*mut c_void, usize, *const u8, usize)>,
 }
 
 /// Glyph Protocol payload formats (spec §8), for
@@ -420,6 +465,12 @@ impl SurfaceDelegate for CDelegate {
     fn glyph_query(&self, surface: SurfaceId, cp: u32) {
         if let Some(cb) = self.config.glyph_query_cb {
             cb(self.config.userdata, surface, cp);
+        }
+    }
+
+    fn output(&self, surface: SurfaceId, bytes: &[u8]) {
+        if let Some(cb) = self.config.output_cb {
+            cb(self.config.userdata, surface, bytes.as_ptr(), bytes.len());
         }
     }
 }
@@ -744,6 +795,7 @@ pub unsafe extern "C" fn rio_engine_new(
 ) -> *mut Engine {
     catch_unwind(AssertUnwindSafe(|| {
         if config.is_null() {
+            set_last_error("rio_engine_new: config is NULL".to_string());
             return std::ptr::null_mut();
         }
         let config = unsafe { *config };
@@ -756,18 +808,20 @@ pub unsafe extern "C" fn rio_engine_new(
             config,
             glyph_formats,
         });
+        clear_last_error();
         Box::into_raw(Box::new(Engine::new(delegate)))
     }))
-    .unwrap_or(std::ptr::null_mut())
+    .or_panic(std::ptr::null_mut())
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn rio_engine_free(engine: *mut Engine) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
+    catch_unwind(AssertUnwindSafe(|| {
         if !engine.is_null() {
             drop(unsafe { Box::from_raw(engine) });
         }
-    }));
+    }))
+    .or_panic(());
 }
 
 #[no_mangle]
@@ -777,6 +831,7 @@ pub unsafe extern "C" fn rio_surface_new(
 ) -> *mut Surface {
     catch_unwind(AssertUnwindSafe(|| {
         if engine.is_null() || config.is_null() {
+            set_last_error("rio_surface_new: engine or config is NULL".to_string());
             return std::ptr::null_mut();
         }
         let engine = unsafe { &*engine };
@@ -799,23 +854,28 @@ pub unsafe extern "C" fn rio_surface_new(
             scrollback: config.scrollback,
         };
         match engine.create_surface(&desc) {
-            Ok(surface) => Box::into_raw(Box::new(surface)),
+            Ok(surface) => {
+                clear_last_error();
+                Box::into_raw(Box::new(surface))
+            }
             Err(err) => {
                 tracing::error!("rio_surface_new failed: {err}");
+                set_last_error(format!("rio_surface_new: {err}"));
                 std::ptr::null_mut()
             }
         }
     }))
-    .unwrap_or(std::ptr::null_mut())
+    .or_panic(std::ptr::null_mut())
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn rio_surface_free(surface: *mut Surface) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
+    catch_unwind(AssertUnwindSafe(|| {
         if !surface.is_null() {
             drop(unsafe { Box::from_raw(surface) });
         }
-    }));
+    }))
+    .or_panic(());
 }
 
 #[no_mangle]
@@ -826,7 +886,7 @@ pub unsafe extern "C" fn rio_surface_id(surface: *const Surface) -> usize {
         }
         unsafe { &*surface }.id()
     }))
-    .unwrap_or(0)
+    .or_panic(0)
 }
 
 /// Pid of the spawned program (a session leader on unix, the conpty
@@ -849,7 +909,7 @@ pub unsafe extern "C" fn rio_surface_child_pid(surface: *const Surface) -> u32 {
             0
         }
     }))
-    .unwrap_or(0)
+    .or_panic(0)
 }
 
 /// Deliver SIGHUP to the surface's child process group through its
@@ -871,7 +931,7 @@ pub unsafe extern "C" fn rio_surface_hangup_child(surface: *const Surface) -> bo
             false
         }
     }))
-    .unwrap_or(false)
+    .or_panic(false)
 }
 
 #[no_mangle]
@@ -880,13 +940,14 @@ pub unsafe extern "C" fn rio_surface_text(
     bytes: *const c_char,
     len: usize,
 ) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
+    catch_unwind(AssertUnwindSafe(|| {
         if surface.is_null() || bytes.is_null() {
             return;
         }
         let slice = unsafe { std::slice::from_raw_parts(bytes as *const u8, len) };
         unsafe { &*surface }.write(slice.to_vec());
-    }));
+    }))
+    .or_panic(());
 }
 
 #[no_mangle]
@@ -895,7 +956,7 @@ pub unsafe extern "C" fn rio_surface_paste(
     bytes: *const c_char,
     len: usize,
 ) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
+    catch_unwind(AssertUnwindSafe(|| {
         if surface.is_null() || bytes.is_null() {
             return;
         }
@@ -904,7 +965,8 @@ pub unsafe extern "C" fn rio_surface_paste(
         // for this call), or not at all when invalid UTF-8 was already
         // repaired into an owned string.
         unsafe { &*surface }.paste(String::from_utf8_lossy(slice));
-    }));
+    }))
+    .or_panic(());
 }
 
 #[no_mangle]
@@ -920,7 +982,7 @@ pub unsafe extern "C" fn rio_surface_paste_is_safe(
         let slice = unsafe { std::slice::from_raw_parts(bytes as *const u8, len) };
         unsafe { &*surface }.paste_is_safe(&String::from_utf8_lossy(slice))
     }))
-    .unwrap_or(true)
+    .or_panic(true)
 }
 
 #[no_mangle]
@@ -999,7 +1061,7 @@ pub unsafe extern "C" fn rio_surface_key(
         };
         unsafe { &*surface }.key(&event)
     }))
-    .unwrap_or(false)
+    .or_panic(false)
 }
 
 #[no_mangle]
@@ -1010,17 +1072,18 @@ pub unsafe extern "C" fn rio_surface_mode_bits(surface: *const Surface) -> u32 {
         }
         unsafe { &*surface }.mode_bits()
     }))
-    .unwrap_or(0)
+    .or_panic(0)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn rio_surface_set_focus(surface: *mut Surface, focused: bool) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
+    catch_unwind(AssertUnwindSafe(|| {
         if surface.is_null() {
             return;
         }
         unsafe { &*surface }.set_focus(focused);
-    }));
+    }))
+    .or_panic(());
 }
 
 #[no_mangle]
@@ -1028,12 +1091,13 @@ pub unsafe extern "C" fn rio_surface_set_alt_is_meta(
     surface: *mut Surface,
     enabled: bool,
 ) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
+    catch_unwind(AssertUnwindSafe(|| {
         if surface.is_null() {
             return;
         }
         unsafe { &*surface }.set_alt_is_meta(enabled);
-    }));
+    }))
+    .or_panic(());
 }
 
 #[no_mangle]
@@ -1041,12 +1105,13 @@ pub unsafe extern "C" fn rio_surface_set_grapheme_clustering(
     surface: *mut Surface,
     enabled: bool,
 ) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
+    catch_unwind(AssertUnwindSafe(|| {
         if surface.is_null() {
             return;
         }
         unsafe { &*surface }.set_grapheme_clustering(enabled);
-    }));
+    }))
+    .or_panic(());
 }
 
 #[no_mangle]
@@ -1054,12 +1119,13 @@ pub unsafe extern "C" fn rio_surface_set_cursor_shaping_break(
     surface: *mut Surface,
     enabled: bool,
 ) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
+    catch_unwind(AssertUnwindSafe(|| {
         if surface.is_null() {
             return;
         }
         unsafe { &*surface }.set_cursor_shaping_break(enabled);
-    }));
+    }))
+    .or_panic(());
 }
 
 #[no_mangle]
@@ -1070,22 +1136,24 @@ pub unsafe extern "C" fn rio_surface_resize(
     pixel_width: u16,
     pixel_height: u16,
 ) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
+    catch_unwind(AssertUnwindSafe(|| {
         if surface.is_null() {
             return;
         }
         unsafe { &*surface }.resize(cols.max(2), rows.max(2), pixel_width, pixel_height);
-    }));
+    }))
+    .or_panic(());
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn rio_surface_scroll(surface: *mut Surface, delta_lines: i32) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
+    catch_unwind(AssertUnwindSafe(|| {
         if surface.is_null() {
             return;
         }
         unsafe { &*surface }.scroll(delta_lines);
-    }));
+    }))
+    .or_panic(());
 }
 
 #[no_mangle]
@@ -1096,7 +1164,7 @@ pub unsafe extern "C" fn rio_surface_selection_begin(
     kind: u8,
     side_right: bool,
 ) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
+    catch_unwind(AssertUnwindSafe(|| {
         if surface.is_null() {
             return;
         }
@@ -1112,7 +1180,8 @@ pub unsafe extern "C" fn rio_surface_selection_begin(
             kind,
             if side_right { Side::Right } else { Side::Left },
         );
-    }));
+    }))
+    .or_panic(());
 }
 
 #[no_mangle]
@@ -1122,7 +1191,7 @@ pub unsafe extern "C" fn rio_surface_selection_update(
     col: u16,
     side_right: bool,
 ) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
+    catch_unwind(AssertUnwindSafe(|| {
         if surface.is_null() {
             return;
         }
@@ -1131,17 +1200,19 @@ pub unsafe extern "C" fn rio_surface_selection_update(
             col as usize,
             if side_right { Side::Right } else { Side::Left },
         );
-    }));
+    }))
+    .or_panic(());
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn rio_surface_selection_clear(surface: *mut Surface) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
+    catch_unwind(AssertUnwindSafe(|| {
         if surface.is_null() {
             return;
         }
         unsafe { &*surface }.selection_clear();
-    }));
+    }))
+    .or_panic(());
 }
 
 #[no_mangle]
@@ -1157,16 +1228,17 @@ pub unsafe extern "C" fn rio_surface_selection_text(
             None => std::ptr::null_mut(),
         }
     }))
-    .unwrap_or(std::ptr::null_mut())
+    .or_panic(std::ptr::null_mut())
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn rio_text_free(text: *mut c_char) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
+    catch_unwind(AssertUnwindSafe(|| {
         if !text.is_null() {
             drop(unsafe { CString::from_raw(text) });
         }
-    }));
+    }))
+    .or_panic(());
 }
 
 /// Inject bytes into the terminal's display (VT parser), NOT the PTY input.
@@ -1178,13 +1250,14 @@ pub unsafe extern "C" fn rio_surface_inject_output(
     bytes: *const c_char,
     len: usize,
 ) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
+    catch_unwind(AssertUnwindSafe(|| {
         if surface.is_null() || bytes.is_null() {
             return;
         }
         let slice = unsafe { std::slice::from_raw_parts(bytes as *const u8, len) };
         unsafe { &*surface }.inject_output(slice);
-    }));
+    }))
+    .or_panic(());
 }
 
 /// The shell's current working directory (OSC 7), or NULL if unknown.
@@ -1200,7 +1273,111 @@ pub unsafe extern "C" fn rio_surface_working_dir(surface: *const Surface) -> *mu
             None => std::ptr::null_mut(),
         }
     }))
-    .unwrap_or(std::ptr::null_mut())
+    .or_panic(std::ptr::null_mut())
+}
+
+/// Milliseconds until the active synchronized update (mode 2026)
+/// expires, rounded up, or -1 when none is active (also for NULL).
+#[no_mangle]
+pub unsafe extern "C" fn rio_surface_sync_remaining_ms(surface: *const Surface) -> i64 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if surface.is_null() {
+            return -1;
+        }
+        match unsafe { &*surface }.sync_remaining() {
+            Some(left) => left.as_nanos().div_ceil(1_000_000) as i64,
+            None => -1,
+        }
+    }))
+    .or_panic(-1)
+}
+
+/// Lines held in scrollback; search lines count from its top.
+#[no_mangle]
+pub unsafe extern "C" fn rio_surface_history_size(surface: *const Surface) -> usize {
+    catch_unwind(AssertUnwindSafe(|| {
+        if surface.is_null() {
+            return 0;
+        }
+        unsafe { &*surface }.history_size()
+    }))
+    .or_panic(0)
+}
+
+/// Scrollback + screen as a VT stream (SGR + OSC 8) that rebuilds the
+/// buffer when injected into a terminal of the same width. Free with
+/// `rio_text_free`; NULL for a NULL surface.
+#[no_mangle]
+pub unsafe extern "C" fn rio_surface_serialize(surface: *const Surface) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        if surface.is_null() {
+            return std::ptr::null_mut();
+        }
+        CString::new(unsafe { &*surface }.serialize())
+            .unwrap_or_default()
+            .into_raw()
+    }))
+    .or_panic(std::ptr::null_mut())
+}
+
+/// A search hit: lines count from the top of scrollback, and the end
+/// is inclusive.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct rio_match_s {
+    pub start_line: u32,
+    pub start_col: u16,
+    pub end_line: u32,
+    pub end_col: u16,
+}
+
+/// Find up to `max` regex matches over scrollback + screen, top to
+/// bottom; write the first `min(found, cap)` into `out` and return how
+/// many were found. -1 for an invalid pattern, with the reason in
+/// `rio_last_error`; -1 also for a NULL surface or pattern.
+#[no_mangle]
+pub unsafe extern "C" fn rio_surface_search(
+    surface: *const Surface,
+    pattern: *const c_char,
+    pattern_len: usize,
+    max: usize,
+    out: *mut rio_match_s,
+    cap: usize,
+) -> i64 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if surface.is_null() || pattern.is_null() {
+            return -1;
+        }
+        let bytes =
+            unsafe { std::slice::from_raw_parts(pattern as *const u8, pattern_len) };
+        let Ok(pattern) = std::str::from_utf8(bytes) else {
+            set_last_error("rio_surface_search: pattern is not UTF-8".to_string());
+            return -1;
+        };
+        let matches = match unsafe { &*surface }.search(pattern, max) {
+            Ok(matches) => matches,
+            Err(err) => {
+                set_last_error(format!("rio_surface_search: {err}"));
+                return -1;
+            }
+        };
+        if !out.is_null() {
+            let out =
+                unsafe { std::slice::from_raw_parts_mut(out, cap.min(matches.len())) };
+            for (slot, &(start_line, start_col, end_line, end_col)) in
+                out.iter_mut().zip(&matches)
+            {
+                *slot = rio_match_s {
+                    start_line,
+                    start_col,
+                    end_line,
+                    end_col,
+                };
+            }
+        }
+        matches.len() as i64
+    }))
+    .or_panic(-1)
 }
 
 /// Dump the whole buffer (scrollback + screen) as UTF-8 text, for
@@ -1216,7 +1393,7 @@ pub unsafe extern "C" fn rio_surface_dump(surface: *const Surface) -> *mut c_cha
             .unwrap_or_default()
             .into_raw()
     }))
-    .unwrap_or(std::ptr::null_mut())
+    .or_panic(std::ptr::null_mut())
 }
 
 #[no_mangle]
@@ -1239,7 +1416,7 @@ pub unsafe extern "C" fn rio_render_state_selection(
             None => rio_selection_s::default(),
         }
     }))
-    .unwrap_or_default()
+    .or_panic(Default::default())
 }
 
 #[no_mangle]
@@ -1252,25 +1429,27 @@ pub unsafe extern "C" fn rio_render_state_new(
         }
         Box::into_raw(Box::new(RenderState::new(unsafe { &*surface })))
     }))
-    .unwrap_or(std::ptr::null_mut())
+    .or_panic(std::ptr::null_mut())
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn rio_render_state_free(state: *mut RenderState) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
+    catch_unwind(AssertUnwindSafe(|| {
         if !state.is_null() {
             drop(unsafe { Box::from_raw(state) });
         }
-    }));
+    }))
+    .or_panic(());
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn rio_render_state_update(state: *mut RenderState) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
+    catch_unwind(AssertUnwindSafe(|| {
         if !state.is_null() {
             unsafe { &mut *state }.update();
         }
-    }));
+    }))
+    .or_panic(());
 }
 
 #[no_mangle]
@@ -1281,7 +1460,7 @@ pub unsafe extern "C" fn rio_render_state_lines(state: *const RenderState) -> u1
         }
         unsafe { &*state }.lines() as u16
     }))
-    .unwrap_or(0)
+    .or_panic(0)
 }
 
 #[no_mangle]
@@ -1292,7 +1471,7 @@ pub unsafe extern "C" fn rio_render_state_columns(state: *const RenderState) -> 
         }
         unsafe { &*state }.columns() as u16
     }))
-    .unwrap_or(0)
+    .or_panic(0)
 }
 
 #[no_mangle]
@@ -1306,16 +1485,68 @@ pub unsafe extern "C" fn rio_render_state_row_dirty(
         }
         unsafe { &*state }.row_dirty(line as usize)
     }))
-    .unwrap_or(false)
+    .or_panic(false)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn rio_render_state_reset_dirty(state: *mut RenderState) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
+    catch_unwind(AssertUnwindSafe(|| {
         if !state.is_null() {
             unsafe { &mut *state }.reset_dirty();
         }
-    }));
+    }))
+    .or_panic(());
+}
+
+/// [`RIO_ABI_VERSION`] of the built library, for a host to compare
+/// with the header it was built against.
+#[no_mangle]
+pub extern "C" fn rio_abi_version() -> u32 {
+    RIO_ABI_VERSION
+}
+
+/// The `RIO_FEATURE_*` bits the library was built with.
+#[no_mangle]
+pub extern "C" fn rio_features() -> u32 {
+    let mut features = 0;
+    if cfg!(feature = "pty") {
+        features |= RIO_FEATURE_PTY;
+    }
+    if cfg!(feature = "graphics") {
+        features |= RIO_FEATURE_GRAPHICS;
+    }
+    if cfg!(feature = "nerd-font") {
+        features |= RIO_FEATURE_NERD_FONT;
+    }
+    features
+}
+
+/// Copy the calling thread's last error into `buf` (at most `cap - 1`
+/// bytes, cut at a character boundary, then a NUL) and return its full
+/// length without the NUL; 0 when there is none. A NULL `buf` or a
+/// `cap` of 0 copies nothing, which asks for the length.
+#[no_mangle]
+pub unsafe extern "C" fn rio_last_error(buf: *mut c_char, cap: usize) -> usize {
+    catch_unwind(AssertUnwindSafe(|| {
+        LAST_ERROR.with(|last| {
+            let last = last.borrow();
+            let Some(message) = last.as_deref() else {
+                return 0;
+            };
+            if !buf.is_null() && cap > 0 {
+                let mut n = message.len().min(cap - 1);
+                while !message.is_char_boundary(n) {
+                    n -= 1;
+                }
+                unsafe {
+                    std::ptr::copy_nonoverlapping(message.as_ptr(), buf as *mut u8, n);
+                    *buf.add(n) = 0;
+                }
+            }
+            message.len()
+        })
+    }))
+    .or_panic(0)
 }
 
 /// The no-color value: kind [`RIO_COLOR_NONE`], everything else zero.
@@ -1367,7 +1598,7 @@ pub unsafe extern "C" fn rio_render_state_cell(
             style_flags: style.flags.bits() | markers,
         }
     }))
-    .unwrap_or_else(|_| empty_cell())
+    .or_panic(empty_cell())
 }
 
 /// Shared lookup for the per-cell accessors: the square at (line, column)
@@ -1415,7 +1646,7 @@ pub unsafe extern "C" fn rio_render_state_cell_glyph(
         }
         true
     }))
-    .unwrap_or(false)
+    .or_panic(false)
 }
 
 /// The codepoint of the oldest Glyph Protocol query still waiting for
@@ -1437,7 +1668,7 @@ pub unsafe extern "C" fn rio_surface_glyph_query_pending(
         }
         false
     }))
-    .unwrap_or(false)
+    .or_panic(false)
 }
 
 /// Answer the oldest Glyph Protocol query `glyph_query_cb` reported for
@@ -1465,7 +1696,7 @@ pub unsafe extern "C" fn rio_surface_glyph_query_reply(
             false
         }
     }))
-    .unwrap_or(false)
+    .or_panic(false)
 }
 
 /// The cell's explicit SGR 58 underline color, or kind
@@ -1491,7 +1722,7 @@ pub unsafe extern "C" fn rio_render_state_cell_underline_color(
         };
         resolve_cell_color(underline, state.term_colors())
     }))
-    .unwrap_or_else(|_| none_color())
+    .or_panic(none_color())
 }
 
 /// Set in `rio_cell_s.style_flags` when the cell carries attached
@@ -1536,6 +1767,128 @@ const _: () = {
     );
 };
 
+pub const RIO_CELL_WIDTH_NARROW: u8 = 0;
+pub const RIO_CELL_WIDTH_WIDE: u8 = 1;
+pub const RIO_CELL_WIDTH_SPACER: u8 = 2;
+pub const RIO_CELL_WIDTH_LEADING_SPACER: u8 = 3;
+
+pub const RIO_CELL_FLAG_WRAPLINE: u8 = 1 << 0;
+pub const RIO_CELL_FLAG_CLUSTER: u8 = 1 << 1;
+pub const RIO_CELL_FLAG_UNDERLINE_COLOR: u8 = 1 << 2;
+pub const RIO_CELL_FLAG_HYPERLINK: u8 = 1 << 3;
+
+/// One cell of [`rio_render_state_row_cells`]: what `rio_render_state_cell`
+/// and its per-cell accessors give, in one copy, plus the width marker
+/// and the soft wrap.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct rio_row_cell_s {
+    pub codepoint: u32,
+    pub fg: rio_color_s,
+    pub bg: rio_color_s,
+    pub underline: rio_color_s,
+    pub style_flags: u16,
+    pub width: u8,
+    pub flags: u8,
+}
+
+// The width markers are rio-vt's `Wide` discriminants, and librio.h
+// spells out the layout.
+const _: () = {
+    use rio_vt::crosswords::square::Wide;
+    assert!(Wide::Narrow as u8 == RIO_CELL_WIDTH_NARROW);
+    assert!(Wide::Wide as u8 == RIO_CELL_WIDTH_WIDE);
+    assert!(Wide::Spacer as u8 == RIO_CELL_WIDTH_SPACER);
+    assert!(Wide::LeadingSpacer as u8 == RIO_CELL_WIDTH_LEADING_SPACER);
+    assert!(std::mem::size_of::<rio_row_cell_s>() == 32);
+};
+
+/// Copy one snapshot row into `out[0..min(columns, cap)]` and return the
+/// row's column count, which exceeds `cap` when the buffer is short.
+/// 0 for a NULL state or a line out of range.
+#[no_mangle]
+pub unsafe extern "C" fn rio_render_state_row_cells(
+    state: *const RenderState,
+    line: u16,
+    out: *mut rio_row_cell_s,
+    cap: usize,
+) -> usize {
+    catch_unwind(AssertUnwindSafe(|| {
+        use rio_vt::crosswords::square::CellFlags;
+
+        if state.is_null() {
+            return 0;
+        }
+        let state = unsafe { &*state };
+        if line as usize >= state.lines() {
+            return 0;
+        }
+        let columns = state.columns();
+        if out.is_null() {
+            return columns;
+        }
+        let out = unsafe { std::slice::from_raw_parts_mut(out, cap.min(columns)) };
+        let tc = state.term_colors();
+        for (column, slot) in out.iter_mut().enumerate() {
+            let Some((square, style)) = cell_style(state, line, column as u16) else {
+                break;
+            };
+            let mut flags = 0;
+            if square.cell_flags().contains(CellFlags::WRAPLINE) {
+                flags |= RIO_CELL_FLAG_WRAPLINE;
+            }
+            if state.cluster_of(square).is_some() {
+                flags |= RIO_CELL_FLAG_CLUSTER;
+            }
+            if style.underline_color.is_some() {
+                flags |= RIO_CELL_FLAG_UNDERLINE_COLOR;
+            }
+            if state.link_at(line as usize, column).is_some() {
+                flags |= RIO_CELL_FLAG_HYPERLINK;
+            }
+            // Blank and background-only cells hold '\0', and a tab
+            // stop's cell holds '\t'; both draw as a space.
+            let codepoint = match square.c() {
+                '\0' | '\t' => ' ',
+                c => c,
+            };
+            *slot = rio_row_cell_s {
+                codepoint: codepoint as u32,
+                fg: resolve_cell_color(style.fg, tc),
+                bg: resolve_cell_color(style.bg, tc),
+                underline: style
+                    .underline_color
+                    .map_or_else(none_color, |color| resolve_cell_color(color, tc)),
+                style_flags: style.flags.bits(),
+                width: square.wide() as u8,
+                flags,
+            };
+        }
+        columns
+    }))
+    .or_panic(0)
+}
+
+/// The OSC 8 URI of a snapshot cell, or NULL when it has none. Free
+/// with `rio_text_free`.
+#[no_mangle]
+pub unsafe extern "C" fn rio_render_state_link_at(
+    state: *const RenderState,
+    line: u16,
+    column: u16,
+) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        if state.is_null() {
+            return std::ptr::null_mut();
+        }
+        unsafe { &*state }
+            .link_at(line as usize, column as usize)
+            .and_then(|uri| CString::new(uri).ok())
+            .map_or(std::ptr::null_mut(), CString::into_raw)
+    }))
+    .or_panic(std::ptr::null_mut())
+}
+
 /// Write the full text of a cell (base codepoint plus attached
 /// cluster codepoints) as UTF-32 into `out` (capacity `cap` code
 /// units). Returns the total codepoint count, which may exceed `cap`
@@ -1571,7 +1924,7 @@ pub unsafe extern "C" fn rio_render_state_cell_cluster(
         }
         total
     }))
-    .unwrap_or(0)
+    .or_panic(0)
 }
 
 /// Measure the first grapheme cluster in a UTF-32 buffer: returns the
@@ -1605,7 +1958,7 @@ pub unsafe extern "C" fn rio_cluster_width(
         }
         cluster_len
     }))
-    .unwrap_or(0)
+    .or_panic(0)
 }
 
 /// Lines the view is scrolled up into history; 0 means the live screen.
@@ -1620,23 +1973,33 @@ pub unsafe extern "C" fn rio_render_state_display_offset(
         }
         unsafe { &*state }.display_offset()
     }))
-    .unwrap_or(0)
+    .or_panic(0)
 }
 
 /// Symbols-only Nerd Font, embedded in the library itself, so every
 /// embedder can offer icon glyphs (Powerline, Font Awesome, Material, ...)
 /// without shipping a font file or requiring one installed. Pair with
 /// [`rio_nerd_constrain`] for patched-font-quality scaling.
+#[cfg(feature = "nerd-font")]
 static SYMBOLS_NERD_FONT: &[u8] = rio_fonts::SYMBOLS_NERD_FONT;
 
 /// The embedded symbols-only Nerd Font as raw TTF bytes. The pointer is
-/// static; never freed, valid for the process lifetime.
+/// static; never freed, valid for the process lifetime. Without the
+/// `nerd-font` feature, `*len` is 0 and the pointer NULL.
 #[no_mangle]
 pub unsafe extern "C" fn rio_symbols_nerd_font(len: *mut usize) -> *const u8 {
+    #[cfg(feature = "nerd-font")]
+    let font = SYMBOLS_NERD_FONT;
+    #[cfg(not(feature = "nerd-font"))]
+    let font: &[u8] = &[];
     if !len.is_null() {
-        unsafe { *len = SYMBOLS_NERD_FONT.len() };
+        unsafe { *len = font.len() };
     }
-    SYMBOLS_NERD_FONT.as_ptr()
+    if font.is_empty() {
+        std::ptr::null()
+    } else {
+        font.as_ptr()
+    }
 }
 
 /// A glyph's bounding box in pixels, y-up, origin at the pen/baseline.
@@ -1705,7 +2068,7 @@ pub unsafe extern "C" fn rio_nerd_constrain(
         }
         true
     }))
-    .unwrap_or(false)
+    .or_panic(false)
 }
 
 /// A wheel scroll. librio decides what it means: a mouse report when the
@@ -1732,7 +2095,7 @@ pub unsafe extern "C" fn rio_surface_scroll_wheel(
             Modifiers::from_bits_truncate(mods),
         )
     }))
-    .unwrap_or(false)
+    .or_panic(false)
 }
 
 /// Report a mouse button press/release to the program if it asked for mouse
@@ -1761,7 +2124,7 @@ pub unsafe extern "C" fn rio_surface_mouse_button(
             Modifiers::from_bits_truncate(mods),
         )
     }))
-    .unwrap_or(false)
+    .or_panic(false)
 }
 
 /// Report pointer motion for button-event (1002) / any-event (1003) modes.
@@ -1786,11 +2149,12 @@ pub unsafe extern "C" fn rio_surface_mouse_motion(
             Modifiers::from_bits_truncate(mods),
         )
     }))
-    .unwrap_or(false)
+    .or_panic(false)
 }
 
 /// The foreground process's name, for host-side program detection
-/// (agent state, tab icons). Free with rio_text_free.
+/// (agent state, tab icons), or NULL without a PTY. Free with
+/// rio_text_free.
 #[no_mangle]
 pub unsafe extern "C" fn rio_surface_foreground_process_name(
     surface: *const Surface,
@@ -1799,12 +2163,17 @@ pub unsafe extern "C" fn rio_surface_foreground_process_name(
         if surface.is_null() {
             return std::ptr::null_mut();
         }
-        let name = unsafe { &*surface }.foreground_process_name();
-        CString::new(name)
-            .map(CString::into_raw)
-            .unwrap_or(std::ptr::null_mut())
+        #[cfg(feature = "pty")]
+        {
+            let name = unsafe { &*surface }.foreground_process_name();
+            CString::new(name)
+                .map(CString::into_raw)
+                .unwrap_or(std::ptr::null_mut())
+        }
+        #[cfg(not(feature = "pty"))]
+        std::ptr::null_mut()
     }))
-    .unwrap_or(std::ptr::null_mut())
+    .or_panic(std::ptr::null_mut())
 }
 
 /// Whether the alternate screen (full-screen TUIs) was active at the
@@ -1817,7 +2186,7 @@ pub unsafe extern "C" fn rio_render_state_alt_screen(state: *const RenderState) 
         }
         unsafe { &*state }.alt_screen()
     }))
-    .unwrap_or(false)
+    .or_panic(false)
 }
 
 /// A kitty graphics placement resolved to viewport pixels. `x`/`y` are
@@ -1851,7 +2220,7 @@ pub unsafe extern "C" fn rio_render_state_kitty_count(
         }
         unsafe { &*state }.kitty_count()
     }))
-    .unwrap_or(0)
+    .or_panic(0)
 }
 
 /// Resolve placement `index` against the current viewport with the
@@ -1891,7 +2260,7 @@ pub unsafe extern "C" fn rio_render_state_kitty_placement(
         }
         true
     }))
-    .unwrap_or(false)
+    .or_panic(false)
 }
 
 /// Pixel dimensions and a change stamp for a kitty image; the stamp
@@ -1926,7 +2295,7 @@ pub unsafe extern "C" fn rio_render_state_kitty_image_info(
         }
         true
     }))
-    .unwrap_or(false)
+    .or_panic(false)
 }
 
 /// Copy a kitty image into `buf` as tightly-packed RGBA8. Returns the
@@ -1946,7 +2315,7 @@ pub unsafe extern "C" fn rio_render_state_kitty_image_rgba(
         let slice = unsafe { std::slice::from_raw_parts_mut(buf, cap) };
         unsafe { &*state }.kitty_image_rgba(image_id, slice)
     }))
-    .unwrap_or(0)
+    .or_panic(0)
 }
 
 /// Image protocols, for `rio_image_placement_s.protocol` and the
@@ -2012,7 +2381,7 @@ pub unsafe extern "C" fn rio_render_state_image_count(
         }
         unsafe { &*state }.image_count()
     }))
-    .unwrap_or(0)
+    .or_panic(0)
 }
 
 /// Changes whenever an update changes the placement list or moves it
@@ -2029,7 +2398,7 @@ pub unsafe extern "C" fn rio_render_state_image_placements_generation(
         }
         unsafe { &*state }.image_placements_generation()
     }))
-    .unwrap_or(0)
+    .or_panic(0)
 }
 
 /// Resolve placement `index` against the current viewport with the
@@ -2078,7 +2447,7 @@ pub unsafe extern "C" fn rio_render_state_image_placement(
         }
         true
     }))
-    .unwrap_or(false)
+    .or_panic(false)
 }
 
 /// Pixel dimensions and change stamp of an image of either protocol;
@@ -2117,7 +2486,7 @@ pub unsafe extern "C" fn rio_render_state_image_info(
         }
         true
     }))
-    .unwrap_or(false)
+    .or_panic(false)
 }
 
 /// Copy an image of either protocol into `buf` as tightly-packed
@@ -2141,7 +2510,7 @@ pub unsafe extern "C" fn rio_render_state_image_rgba(
         let slice = unsafe { std::slice::from_raw_parts_mut(buf, cap) };
         unsafe { &*state }.image_rgba(protocol, image_id, slice)
     }))
-    .unwrap_or(0)
+    .or_panic(0)
 }
 
 #[no_mangle]
@@ -2158,7 +2527,7 @@ pub unsafe extern "C" fn rio_render_state_cursor(
             column: column as u16,
         }
     }))
-    .unwrap_or(rio_cursor_s { line: 0, column: 0 })
+    .or_panic(rio_cursor_s { line: 0, column: 0 })
 }
 
 /// The cursor's visual shape for this frame, as RIO_CURSOR_*: the program's
@@ -2183,7 +2552,7 @@ pub unsafe extern "C" fn rio_render_state_cursor_shape(state: *const RenderState
             CursorShape::Hidden => RIO_CURSOR_HIDDEN,
         }
     }))
-    .unwrap_or(RIO_CURSOR_HIDDEN)
+    .or_panic(RIO_CURSOR_HIDDEN)
 }
 
 /// This frame's dynamic (OSC 10/11/12) default colors. `which`:
@@ -2226,7 +2595,7 @@ pub unsafe extern "C" fn rio_render_state_dynamic_color(
             None => false,
         }
     }))
-    .unwrap_or(false)
+    .or_panic(false)
 }
 
 #[cfg(test)]
@@ -2340,7 +2709,7 @@ mod color_tests {
     }
 }
 
-#[cfg(all(test, not(target_os = "windows")))]
+#[cfg(all(test, feature = "pty", not(target_os = "windows")))]
 mod persistence_tests {
     use crate::{SurfaceDelegate, SurfaceId};
     use std::sync::Arc;
@@ -2575,6 +2944,7 @@ mod tests {
                 program_status_cb: None,
                 glyph_formats: 0,
                 glyph_query_cb: None,
+                output_cb: None,
             },
             glyph_formats: &[],
         };
@@ -2603,5 +2973,334 @@ mod tests {
                 ),
             ]
         );
+    }
+}
+
+#[cfg(all(test, not(target_os = "windows")))]
+mod host_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    extern "C" fn ignore_wakeup(_userdata: *mut c_void, _surface: usize) {}
+
+    // `userdata` is the test's own `Mutex<Vec<u8>>`, so tests running at
+    // once keep their bytes apart.
+    extern "C" fn record_output(
+        userdata: *mut c_void,
+        _surface: usize,
+        bytes: *const u8,
+        len: usize,
+    ) {
+        let sink = unsafe { &*(userdata as *const Mutex<Vec<u8>>) };
+        let bytes = unsafe { std::slice::from_raw_parts(bytes, len) };
+        sink.lock().unwrap().extend_from_slice(bytes);
+    }
+
+    /// An 80x24 surface. Without a PTY the shell is ignored; with one it
+    /// sleeps and prints nothing, so injected bytes are all the screen
+    /// shows.
+    unsafe fn new_surface(sink: &Mutex<Vec<u8>>) -> (*mut Engine, *mut Surface) {
+        let mut config: rio_runtime_config_s = unsafe { std::mem::zeroed() };
+        config.userdata = sink as *const _ as *mut c_void;
+        config.wakeup_cb = Some(ignore_wakeup);
+        config.output_cb = Some(record_output);
+        let engine = unsafe { rio_engine_new(&config) };
+        assert!(!engine.is_null());
+        let shell = CString::new("/bin/sh").unwrap();
+        let args = [
+            CString::new("-c").unwrap(),
+            CString::new("sleep 300").unwrap(),
+        ];
+        let argv: Vec<*const c_char> = args.iter().map(|a| a.as_ptr()).collect();
+        let desc = rio_surface_config_s {
+            shell: shell.as_ptr(),
+            working_dir: std::ptr::null(),
+            cols: 80,
+            rows: 24,
+            pixel_width: 800,
+            pixel_height: 480,
+            scrollback: 100,
+            args: argv.as_ptr(),
+            args_len: argv.len(),
+        };
+        let surface = unsafe { rio_surface_new(engine, &desc) };
+        assert!(!surface.is_null());
+        (engine, surface)
+    }
+
+    unsafe fn inject(surface: *mut Surface, bytes: &[u8]) {
+        unsafe { rio_surface_inject_output(surface, bytes.as_ptr().cast(), bytes.len()) };
+    }
+
+    unsafe fn row(state: *const RenderState, line: u16) -> Vec<rio_row_cell_s> {
+        let columns =
+            unsafe { rio_render_state_row_cells(state, line, std::ptr::null_mut(), 0) };
+        let mut cells = Vec::with_capacity(columns);
+        let written = unsafe {
+            rio_render_state_row_cells(state, line, cells.as_mut_ptr(), columns)
+        };
+        assert_eq!(written, columns);
+        unsafe { cells.set_len(columns) };
+        cells
+    }
+
+    fn last_error() -> String {
+        let len = unsafe { rio_last_error(std::ptr::null_mut(), 0) };
+        let mut buf = vec![0u8; len + 1];
+        assert_eq!(
+            unsafe { rio_last_error(buf.as_mut_ptr().cast(), buf.len()) },
+            len
+        );
+        buf.truncate(len);
+        String::from_utf8(buf).unwrap()
+    }
+
+    // Replies the parser makes go out through output_cb in the order the
+    // queries came, inside the call that injected them.
+    #[cfg(not(feature = "pty"))]
+    #[test]
+    fn replies_reach_output_cb_in_order() {
+        let sink = Mutex::new(Vec::new());
+        unsafe {
+            let (engine, surface) = new_surface(&sink);
+            inject(surface, b"ab\x1b[6n\r\n\x1b[5n\x1b[6n");
+            assert_eq!(*sink.lock().unwrap(), b"\x1b[1;3R\x1b[0n\x1b[2;1R");
+
+            sink.lock().unwrap().clear();
+            let text = CString::new("ls").unwrap();
+            rio_surface_text(surface, text.as_ptr(), 2);
+            assert_eq!(*sink.lock().unwrap(), b"ls");
+
+            assert_eq!(rio_surface_child_pid(surface), 0);
+            assert!(rio_surface_foreground_process_name(surface).is_null());
+            rio_surface_free(surface);
+            rio_engine_free(engine);
+        }
+    }
+
+    #[test]
+    fn features_name_the_build() {
+        assert_eq!(rio_abi_version(), RIO_ABI_VERSION);
+        let features = rio_features();
+        assert_eq!(features & RIO_FEATURE_PTY != 0, cfg!(feature = "pty"));
+        assert_eq!(
+            features & RIO_FEATURE_GRAPHICS != 0,
+            cfg!(feature = "graphics")
+        );
+        let mut len = 1;
+        let font = unsafe { rio_symbols_nerd_font(&mut len) };
+        assert_eq!(features & RIO_FEATURE_NERD_FONT != 0, !font.is_null());
+        assert_eq!(len == 0, font.is_null());
+    }
+
+    #[test]
+    fn row_cells_carry_width_and_wrap() {
+        let sink = Mutex::new(Vec::new());
+        unsafe {
+            let (engine, surface) = new_surface(&sink);
+            // Row 0: a wide char, a combining cluster, an underline color,
+            // a link. Row 1 ends one column short of a wide char, which
+            // wraps to row 2 and leaves a leading spacer.
+            let mut bytes = b"\xe4\xb8\x80e\xcc\x81\x1b[4;58;2;1;2;3mu\x1b[0m\
+                \x1b]8;;https://rio.test\x1b\\L\x1b]8;;\x1b\\\r\n"
+                .to_vec();
+            bytes.extend(std::iter::repeat_n(b'x', 79));
+            bytes.extend("\u{4e00}".as_bytes());
+            inject(surface, &bytes);
+
+            let state = rio_render_state_new(surface);
+            rio_render_state_update(state);
+
+            let cells = row(state, 0);
+            assert_eq!(cells.len(), 80);
+            assert_eq!(cells[0].codepoint, 0x4e00);
+            assert_eq!(cells[0].width, RIO_CELL_WIDTH_WIDE);
+            assert_eq!(cells[1].width, RIO_CELL_WIDTH_SPACER);
+            assert_eq!(cells[2].codepoint, 'e' as u32);
+            assert_eq!(cells[2].width, RIO_CELL_WIDTH_NARROW);
+            assert_ne!(cells[2].flags & RIO_CELL_FLAG_CLUSTER, 0);
+            assert_ne!(cells[3].flags & RIO_CELL_FLAG_UNDERLINE_COLOR, 0);
+            assert_eq!(cells[3].underline.kind, RIO_COLOR_RGB);
+            assert_eq!(
+                (
+                    cells[3].underline.r,
+                    cells[3].underline.g,
+                    cells[3].underline.b
+                ),
+                (1, 2, 3)
+            );
+            assert_ne!(cells[3].style_flags & StyleFlags::UNDERLINE.bits(), 0);
+            assert_eq!(cells[2].underline.kind, RIO_COLOR_NONE);
+            assert_ne!(cells[4].flags & RIO_CELL_FLAG_HYPERLINK, 0);
+            assert_eq!(cells[5].flags, 0);
+            assert_eq!(cells[5].codepoint, ' ' as u32);
+
+            let link = rio_render_state_link_at(state, 0, 4);
+            assert_eq!(CStr::from_ptr(link).to_str().unwrap(), "https://rio.test");
+            rio_text_free(link);
+            assert!(rio_render_state_link_at(state, 0, 5).is_null());
+
+            let wrapped = row(state, 1);
+            assert_eq!(wrapped[79].width, RIO_CELL_WIDTH_LEADING_SPACER);
+            assert_ne!(wrapped[79].flags & RIO_CELL_FLAG_WRAPLINE, 0);
+            let next = row(state, 2);
+            assert_eq!(next[0].codepoint, 0x4e00);
+            assert_eq!(next[0].width, RIO_CELL_WIDTH_WIDE);
+
+            // A short buffer gets its prefix and the full count back.
+            let mut two = [row(state, 0)[0]; 2];
+            assert_eq!(
+                rio_render_state_row_cells(state, 0, two.as_mut_ptr(), 2),
+                80
+            );
+            assert_eq!(two[1].width, RIO_CELL_WIDTH_SPACER);
+            assert_eq!(
+                rio_render_state_row_cells(state, 24, two.as_mut_ptr(), 2),
+                0
+            );
+            assert_eq!(
+                rio_render_state_row_cells(std::ptr::null(), 0, two.as_mut_ptr(), 2),
+                0
+            );
+
+            rio_render_state_free(state);
+            rio_surface_free(surface);
+            rio_engine_free(engine);
+        }
+    }
+
+    #[test]
+    fn sync_remaining_counts_down_to_the_deadline() {
+        let sink = Mutex::new(Vec::new());
+        unsafe {
+            let (engine, surface) = new_surface(&sink);
+            assert_eq!(rio_surface_sync_remaining_ms(surface), -1);
+            inject(surface, b"\x1b[?2026h");
+            let left = rio_surface_sync_remaining_ms(surface);
+            assert!((1..=1000).contains(&left), "{left}");
+
+            (*surface).terminal().lock().sync_update_started =
+                rio_vt::time::Instant::now()
+                    .checked_sub(rio_vt::time::Duration::from_secs(2));
+            assert_eq!(rio_surface_sync_remaining_ms(surface), 0);
+            // The update a host runs at the deadline ends the hold.
+            let state = rio_render_state_new(surface);
+            rio_render_state_update(state);
+            assert_eq!(rio_surface_sync_remaining_ms(surface), -1);
+            rio_render_state_free(state);
+
+            inject(surface, b"\x1b[?2026h\x1b[?2026l");
+            assert_eq!(rio_surface_sync_remaining_ms(surface), -1);
+            assert_eq!(rio_surface_sync_remaining_ms(std::ptr::null()), -1);
+            rio_surface_free(surface);
+            rio_engine_free(engine);
+        }
+    }
+
+    #[test]
+    fn search_reports_matches_and_bad_patterns() {
+        let sink = Mutex::new(Vec::new());
+        unsafe {
+            let (engine, surface) = new_surface(&sink);
+            inject(surface, b"foo bar\r\nbar foo foo");
+            let pattern = "foo";
+            let search = |max, out: *mut rio_match_s, cap| {
+                rio_surface_search(surface, pattern.as_ptr().cast(), 3, max, out, cap)
+            };
+            let mut out = [rio_match_s::default(); 2];
+            assert_eq!(search(10, out.as_mut_ptr(), 2), 3);
+            assert_eq!(
+                (
+                    out[0].start_line,
+                    out[0].start_col,
+                    out[0].end_line,
+                    out[0].end_col
+                ),
+                (0, 0, 0, 2)
+            );
+            assert_eq!((out[1].start_line, out[1].start_col), (1, 4));
+            assert_eq!(search(2, std::ptr::null_mut(), 0), 2);
+            assert_eq!(search(0, out.as_mut_ptr(), 2), 0);
+
+            let bad = "(";
+            assert_eq!(
+                rio_surface_search(
+                    surface,
+                    bad.as_ptr().cast(),
+                    1,
+                    10,
+                    out.as_mut_ptr(),
+                    2
+                ),
+                -1
+            );
+            assert!(
+                last_error().starts_with("rio_surface_search: "),
+                "{}",
+                last_error()
+            );
+
+            // A cut at a character boundary, with the full length back.
+            let mut small = [0x7f_u8; 4];
+            let len = rio_last_error(small.as_mut_ptr().cast(), small.len());
+            assert_eq!(len, last_error().len());
+            assert_eq!(&small, b"rio\0");
+
+            rio_surface_free(surface);
+            rio_engine_free(engine);
+        }
+    }
+
+    #[test]
+    fn serialize_rebuilds_text_and_links() {
+        let sink = Mutex::new(Vec::new());
+        unsafe {
+            let (engine, surface) = new_surface(&sink);
+            inject(
+                surface,
+                b"\x1b[1mbold\x1b[0m \x1b]8;;https://rio.test\x1b\\link\x1b]8;;\x1b\\",
+            );
+            assert_eq!(rio_surface_history_size(surface), 0);
+            let stream = rio_surface_serialize(surface);
+            let bytes = CStr::from_ptr(stream).to_bytes().to_vec();
+            rio_text_free(stream);
+
+            let (engine2, copy) = new_surface(&sink);
+            inject(copy, &bytes);
+            let state = rio_render_state_new(copy);
+            rio_render_state_update(state);
+            let cells = row(state, 0);
+            let text: String = cells[..9]
+                .iter()
+                .map(|c| char::from_u32(c.codepoint).unwrap())
+                .collect();
+            assert_eq!(text, "bold link");
+            assert_ne!(cells[0].style_flags & StyleFlags::BOLD.bits(), 0);
+            let link = rio_render_state_link_at(state, 0, 5);
+            assert_eq!(CStr::from_ptr(link).to_str().unwrap(), "https://rio.test");
+            rio_text_free(link);
+            rio_render_state_free(state);
+
+            assert!(rio_surface_serialize(std::ptr::null()).is_null());
+            rio_surface_free(copy);
+            rio_engine_free(engine2);
+            rio_surface_free(surface);
+            rio_engine_free(engine);
+        }
+    }
+
+    #[test]
+    fn engine_and_surface_failures_set_last_error() {
+        unsafe {
+            assert!(rio_engine_new(std::ptr::null()).is_null());
+            assert_eq!(last_error(), "rio_engine_new: config is NULL");
+            let sink = Mutex::new(Vec::new());
+            let (engine, surface) = new_surface(&sink);
+            assert_eq!(rio_last_error(std::ptr::null_mut(), 0), 0);
+            assert!(rio_surface_new(engine, std::ptr::null()).is_null());
+            assert!(!last_error().is_empty());
+            rio_surface_free(surface);
+            rio_engine_free(engine);
+        }
     }
 }

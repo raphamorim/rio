@@ -15,7 +15,7 @@ crate-type = ["rlib", "staticlib"]
 
 [dependencies]
 rio-vt = { path = "../rio-vt", version = "0.6.0", default-features = false }
-rio-fonts = { workspace = true, features = ["symbols-nerd-font"] }
+rio-fonts = { workspace = true }
 rio-graphics = { workspace = true }
 rustc-hash = { workspace = true }
 bitflags = { workspace = true }
@@ -27,16 +27,21 @@ corcovado = { workspace = true, optional = true }
 
 [features]
 # PTY on by default: surfaces spawn a shell and pump it on an IO thread.
-# Without it (the wasm/web build) the host is the transport: bytes the
-# terminal wants sent to the child go to `SurfaceDelegate::output`, and
-# child output comes back in through `Surface::feed`.
-default = ["pty", "graphics"]
+# Without it (the wasm/web build, or a C host that carries the bytes
+# itself) the host is the transport: bytes the terminal wants sent to
+# the child go to `SurfaceDelegate::output` (`output_cb` over the C
+# ABI), and child output comes back in through `Surface::inject_output`.
+default = ["pty", "graphics", "nerd-font"]
 pty = ["rio-vt/pty", "dep:teletypewriter", "dep:corcovado"]
 # Image decode (png/jpeg/webp/...) and glyph-protocol font parsing for
 # kitty graphics. Off in the wasm/web build: the codecs and font
 # machinery are most of the binary, and the protocol paths still parse
 # without them; only pixel decode is stubbed out.
 graphics = ["rio-vt/graphics"]
+# The symbols-only Nerd Font (~1.9 MB) behind `rio_symbols_nerd_font`.
+# Without it that call hands out no font; `rio_nerd_constrain` keeps
+# working, since the constraint table is small.
+nerd-font = ["rio-fonts/symbols-nerd-font"]
 
 [target.'cfg(unix)'.dev-dependencies]
 libc = { workspace = true }
