@@ -3416,7 +3416,13 @@ impl<U: EventListener> Handler for Crosswords<U> {
             }
             NamedPrivateMode::AlternateScroll => self.mode.insert(Mode::ALTERNATE_SCROLL),
             NamedPrivateMode::LineWrap => self.mode.insert(Mode::LINE_WRAP),
-            NamedPrivateMode::Origin => self.mode.insert(Mode::ORIGIN),
+            // Setting or resetting DECOM moves the cursor to the new home
+            // position (VT100, xterm); `goto` measures from the region top
+            // while the mode is on.
+            NamedPrivateMode::Origin => {
+                self.mode.insert(Mode::ORIGIN);
+                self.goto(Line(0), Column(0));
+            }
             NamedPrivateMode::ColumnMode => self.deccolm(),
             NamedPrivateMode::BlinkingCursor if !self.ignore_blink_mode => {
                 if !self.blinking_cursor {
@@ -3497,7 +3503,10 @@ impl<U: EventListener> Handler for Crosswords<U> {
             NamedPrivateMode::Utf8Mouse => self.mode.remove(Mode::UTF8_MOUSE),
             NamedPrivateMode::AlternateScroll => self.mode.remove(Mode::ALTERNATE_SCROLL),
             NamedPrivateMode::LineWrap => self.mode.remove(Mode::LINE_WRAP),
-            NamedPrivateMode::Origin => self.mode.remove(Mode::ORIGIN),
+            NamedPrivateMode::Origin => {
+                self.mode.remove(Mode::ORIGIN);
+                self.goto(Line(0), Column(0));
+            }
             NamedPrivateMode::ColumnMode => self.deccolm(),
             NamedPrivateMode::BlinkingCursor if !self.ignore_blink_mode => {
                 if self.blinking_cursor {
@@ -14254,5 +14263,63 @@ mod tests {
             assert_eq!(cw.grid[Line(0)][Column(3)].c(), 'c');
             assert_eq!(cw.grid[Line(0)][Column(4)].c(), 'd');
         }
+    }
+}
+
+#[cfg(test)]
+mod origin_mode_tests {
+    use super::*;
+    use crate::event::VoidListener;
+    use crate::performer::handler::Processor;
+
+    fn term(cols: usize, rows: usize) -> Crosswords<VoidListener> {
+        let size = CrosswordsSize::new(cols, rows);
+        Crosswords::new(
+            size,
+            CursorShape::Block,
+            VoidListener {},
+            crate::event::WindowId::from(0),
+            0,
+            1_000,
+        )
+    }
+
+    // DECOM moves the cursor to the new home position whenever it is set
+    // or reset (VT100, xterm): the top of the scrolling region when set.
+    #[test]
+    fn setting_origin_mode_homes_the_cursor_to_the_region_top() {
+        let mut cw = term(20, 10);
+        let mut parser = Processor::default();
+        parser.advance(&mut cw, b"\x1b[3;6r\x1b[8;5H\x1b[?6h");
+        assert_eq!(cw.grid.cursor.pos, Pos::new(Line(2), Column(0)));
+    }
+
+    #[test]
+    fn setting_origin_mode_without_a_region_homes_the_cursor() {
+        let mut cw = term(20, 5);
+        let mut parser = Processor::default();
+        parser.advance(&mut cw, b"abc\x1b[?6hX");
+        assert_eq!(cw.grid[Line(0)][Column(0)].c(), 'X');
+        assert_eq!(cw.grid.cursor.pos, Pos::new(Line(0), Column(1)));
+    }
+
+    // ...and the top of the screen when reset.
+    #[test]
+    fn resetting_origin_mode_homes_the_cursor_to_the_screen_top() {
+        let mut cw = term(20, 10);
+        let mut parser = Processor::default();
+        parser.advance(&mut cw, b"\x1b[3;6r\x1b[?6h\x1b[2;4H\x1b[?6l");
+        assert_eq!(cw.grid.cursor.pos, Pos::new(Line(0), Column(0)));
+    }
+
+    // Setting the mode also clears a pending wrap: the next character
+    // prints at the home position, not on the next line.
+    #[test]
+    fn setting_origin_mode_clears_a_pending_wrap() {
+        let mut cw = term(5, 3);
+        let mut parser = Processor::default();
+        parser.advance(&mut cw, b"abcde\x1b[?6hX");
+        assert_eq!(cw.grid[Line(0)][Column(0)].c(), 'X');
+        assert_eq!(cw.grid[Line(1)][Column(0)].c(), '\0');
     }
 }
