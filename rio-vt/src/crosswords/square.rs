@@ -539,6 +539,15 @@ impl GridSquare for Square {
 
     #[inline]
     fn reset(&mut self, template: &Self) {
+        // A background-color-erase template (`Grid::blank_with_bg`) keeps
+        // its inline background; its color bits are not a style id.
+        if template.is_bg_only() {
+            let mut cell = *template;
+            cell.set_cell_flags(CellFlags::empty());
+            cell.set_wide(Wide::Narrow);
+            *self = cell;
+            return;
+        }
         let style_id = template.style_id();
         *self = Square(0).with_style_id(style_id);
     }

@@ -7328,8 +7328,12 @@ mod tests {
         assert!(matches!(damage, TerminalDamage::Full));
         snap(&mut cw, &damage, &mut rows, &mut row_styles, &mut extras);
         cw.reset_damage();
-        // The alt screen was cleared with the carried blue bg template.
-        assert_eq!(row_styles[0][0].bg, blue);
+        // The alt screen was cleared with the carried blue background,
+        // as a bg-only cell (background color erase): the color travels
+        // inline in the cell rather than in the resolved row style.
+        let cell = rows[0].inner[0];
+        assert!(cell.is_bg_only());
+        assert_eq!(cell.bg_rgb(), (0, 0, 250));
     }
 
     // The copy resolves the styles of the rows it copies into values,
@@ -14254,5 +14258,143 @@ mod tests {
             assert_eq!(cw.grid[Line(0)][Column(3)].c(), 'c');
             assert_eq!(cw.grid[Line(0)][Column(4)].c(), 'd');
         }
+    }
+}
+
+#[cfg(test)]
+mod erase_template_tests {
+    use super::*;
+    use crate::config::colors::{AnsiColor, ColorRgb, NamedColor};
+    use crate::crosswords::style::StyleFlags;
+    use crate::event::VoidListener;
+    use crate::performer::handler::Processor;
+
+    fn term(cols: usize, rows: usize) -> Crosswords<VoidListener> {
+        let size = CrosswordsSize::new(cols, rows);
+        Crosswords::new(
+            size,
+            CursorShape::Block,
+            VoidListener {},
+            crate::event::WindowId::from(0),
+            0,
+            1_000,
+        )
+    }
+
+    fn feed(cw: &mut Crosswords<VoidListener>, bytes: &[u8]) {
+        Processor::default().advance(cw, bytes);
+    }
+
+    /// Every cell of `line` is blank, carries no attributes and no
+    /// hyperlink, and has background `bg`: what xterm's background color
+    /// erase gives new and cleared lines.
+    #[track_caller]
+    fn assert_blank_with_bg(cw: &Crosswords<VoidListener>, line: i32, bg: AnsiColor) {
+        for col in 0..cw.grid.columns() {
+            let sq = cw.grid[Line(line)][Column(col)];
+            let style = cw.grid.style_of(&sq);
+            assert!(
+                sq.c() == '\0' || sq.c() == ' ',
+                "line {line} col {col}: {:?}",
+                sq.c()
+            );
+            assert_eq!(style.flags, StyleFlags::empty(), "line {line} col {col}");
+            assert_eq!(style.bg, bg, "line {line} col {col}");
+            assert!(
+                !sq.contains_cell_flag(crate::crosswords::square::CellFlags::HYPERLINK),
+                "line {line} col {col} has a hyperlink"
+            );
+        }
+    }
+
+    const BG: AnsiColor = AnsiColor::Indexed(17);
+
+    #[test]
+    fn line_feed_at_the_bottom_fills_the_new_line_with_the_background_only() {
+        let mut cw = term(10, 3);
+        feed(&mut cw, b"\x1b[7;4;9;48;5;17m\x1b[3;1H\n");
+        assert_blank_with_bg(&cw, 2, BG);
+    }
+
+    #[test]
+    fn delete_lines_fills_with_the_background_only() {
+        let mut cw = term(10, 3);
+        feed(&mut cw, b"\x1b[7;48;5;17m\x1b[M");
+        assert_blank_with_bg(&cw, 2, BG);
+    }
+
+    #[test]
+    fn insert_lines_fills_with_the_background_only() {
+        let mut cw = term(10, 3);
+        feed(&mut cw, b"\x1b[2;1H\x1b[4;48;5;17m\x1b[L");
+        assert_blank_with_bg(&cw, 1, BG);
+    }
+
+    #[test]
+    fn scroll_down_fills_with_the_background_only() {
+        let mut cw = term(10, 3);
+        feed(&mut cw, b"\x1b[9;48;2;1;2;3m\x1b[T");
+        let rgb = AnsiColor::Spec(ColorRgb { r: 1, g: 2, b: 3 });
+        assert_blank_with_bg(&cw, 0, rgb);
+    }
+
+    #[test]
+    fn scrolling_a_region_fills_with_the_background_only() {
+        let mut cw = term(10, 4);
+        feed(&mut cw, b"\x1b[2;3r\x1b[3;1H\x1b[7;48;5;17m\n");
+        assert_blank_with_bg(&cw, 2, BG);
+        // Lines outside the region are untouched.
+        assert_blank_with_bg(&cw, 0, AnsiColor::Named(NamedColor::Background));
+        assert_blank_with_bg(&cw, 3, AnsiColor::Named(NamedColor::Background));
+    }
+
+    #[test]
+    fn erase_display_fills_whole_lines_with_the_background_only() {
+        let mut cw = term(10, 3);
+        feed(&mut cw, b"\x1b[3;5Hx\x1b[7;48;5;17m\x1b[2J");
+        for line in 0..3 {
+            assert_blank_with_bg(&cw, line, BG);
+        }
+
+        let mut cw = term(10, 3);
+        feed(&mut cw, b"\x1b[1;1H\x1b[4;48;5;17m\x1b[J");
+        for line in 0..3 {
+            assert_blank_with_bg(&cw, line, BG);
+        }
+    }
+
+    #[test]
+    fn new_lines_do_not_carry_the_active_hyperlink() {
+        let mut cw = term(10, 3);
+        feed(&mut cw, b"\x1b]8;;https://example.com\x1b\\\x1b[3;1H\n");
+        assert_blank_with_bg(&cw, 2, AnsiColor::Named(NamedColor::Background));
+    }
+
+    #[test]
+    fn text_printed_after_a_scroll_keeps_the_full_style() {
+        let mut cw = term(10, 3);
+        feed(&mut cw, b"\x1b[7;48;5;17m\x1b[3;1H\na");
+        let sq = cw.grid[Line(2)][Column(0)];
+        let style = cw.grid.style_of(&sq);
+        assert_eq!(sq.c(), 'a');
+        assert!(style.flags.contains(StyleFlags::INVERSE));
+        assert_eq!(style.bg, BG);
+    }
+
+    #[test]
+    fn a_reset_style_fills_with_the_default_cell() {
+        let mut cw = term(10, 3);
+        feed(&mut cw, b"\x1b[7;48;5;17m\x1b[0m\x1b[3;1H\n");
+        assert_blank_with_bg(&cw, 2, AnsiColor::Named(NamedColor::Background));
+    }
+
+    #[test]
+    fn restoring_the_cursor_restores_the_erase_background() {
+        let mut cw = term(10, 3);
+        feed(
+            &mut cw,
+            b"\x1b[48;5;17m\x1b7\x1b[7;48;5;18m\x1b8\x1b[3;1H\n",
+        );
+        assert_blank_with_bg(&cw, 2, BG);
     }
 }

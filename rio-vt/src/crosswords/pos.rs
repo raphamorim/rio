@@ -33,6 +33,12 @@ pub struct Cursor<T> {
     /// Template Square when using this cursor.
     pub template: T,
 
+    /// Blank cell for lines that scrolling, IL/DL and erases create or
+    /// clear: the current background color and nothing else (background
+    /// color erase), as xterm fills them. Refreshed with `template` in
+    /// `Grid::sync_template_style`.
+    pub erase_template: T,
+
     /// Live SGR state as a plain style. `template`'s style id is refreshed
     /// from this lazily (`Grid::sync_template_style`), so a burst of SGR
     /// attributes costs plain field writes instead of an intern round-trip
