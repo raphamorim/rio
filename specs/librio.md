@@ -155,3 +155,70 @@ reader and must only
 flag/schedule. All `render_state_*` calls and input calls are host-thread safe
 (input posts to the IO channel; render-state update takes the terminal lock,
 which the reader yields to between chunks).
+
+Use one render state per surface. `rio_render_state_update` consumes the
+surface's dirty rows, so a second render state on the same surface can miss
+row updates.
+
+### Host transport (no PTY)
+
+Built without the `pty` feature (`--no-default-features`, optionally with
+`graphics`), librio spawns nothing and the host carries the bytes: to a
+WebSocket, an SSH channel, a pipe, a test harness. `rio_surface_new` ignores
+`shell`, `args` and `working_dir`; `rio_surface_child_pid` is 0,
+`rio_surface_hangup_child` false and `rio_surface_foreground_process_name`
+NULL. `rio_features()` tells a host which build it linked (`RIO_FEATURE_PTY`,
+`RIO_FEATURE_GRAPHICS`, `RIO_FEATURE_NERD_FONT`), and `rio_abi_version()` which
+ABI.
+
+- Program output goes in through `rio_surface_inject_output`. The parser keeps
+  its state between calls, so a chunk may end in the middle of a sequence.
+- Everything the terminal sends to the program (key encodings, pasted and typed
+  text, mouse reports, replies to queries such as DSR) comes out through
+  `output_cb`, synchronously inside the call that produced it and in order,
+  possibly with the terminal locked: copy the bytes and return.
+- Nothing pumps the terminal on its own. When a synchronized update
+  (mode 2026) holds the frame, `rio_surface_sync_remaining_ms` says when it
+  expires; run one `rio_render_state_update` then, so a program that never
+  ends the update still gets its frame shown.
+
+```c
+static void on_output(void *ud, rio_surface_id_t id, const uint8_t *bytes,
+                      size_t len) {
+  queue_for_program(ud, bytes, len);         /* copy and return */
+}
+
+rio_runtime_config_s config = {0};
+config.wakeup_cb = on_wakeup;                /* schedule a render */
+config.output_cb = on_output;
+rio_engine_t *engine = rio_engine_new(&config);
+rio_surface_t *surface = rio_surface_new(engine, &surface_config);
+rio_render_state_t *state = rio_render_state_new(surface);
+
+/* Bytes from the program: */
+rio_surface_inject_output(surface, chunk, chunk_len);
+
+/* On each render: */
+rio_render_state_update(state);
+rio_row_cell_s row[256];
+for (uint16_t line = 0; line < rio_render_state_lines(state); line++) {
+  if (!rio_render_state_row_dirty(state, line)) continue;
+  size_t n = rio_render_state_row_cells(state, line, row, 256);
+  draw_row(line, row, n < 256 ? n : 256); /* skip RIO_CELL_WIDTH_SPACER */
+}
+rio_render_state_reset_dirty(state);
+int64_t ms = rio_surface_sync_remaining_ms(surface);
+if (ms >= 0) schedule_render_in(ms);
+```
+
+`rio_render_state_row_cells` copies a whole row in one call, with each cell's
+width (`RIO_CELL_WIDTH_*`: narrow, wide, its spacer, and the leading spacer a
+wide char leaves at the end of a row it wrapped from) and flags (soft wrap,
+cluster, underline color, OSC 8 link). `rio_surface_search` (regex over
+scrollback + screen), `rio_surface_serialize` (a VT stream that rebuilds the
+buffer), `rio_surface_history_size` and `rio_render_state_link_at` cover what a
+host needs for find, save/restore and links. When a call fails,
+`rio_last_error` gives the reason on the calling thread.
+
+The embedded symbols-only Nerd Font is the `nerd-font` feature, on by default;
+without it `rio_symbols_nerd_font` gives NULL and a zero length.
