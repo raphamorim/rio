@@ -14,6 +14,7 @@ impl Grid<Square> {
     pub fn resize(&mut self, reflow: bool, lines: usize, columns: usize) {
         // Use empty template cell for resetting cells due to resize.
         let template = mem::take(&mut self.cursor.template);
+        let erase_template = mem::take(&mut self.cursor.erase_template);
 
         // Only the column passes below produce a row remap; a stale
         // one from an earlier resize must not leak through.
@@ -33,6 +34,7 @@ impl Grid<Square> {
 
         // Restore template cell.
         self.cursor.template = template;
+        self.cursor.erase_template = erase_template;
     }
 
     /// Add lines to the visible area.
