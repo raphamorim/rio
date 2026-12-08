@@ -2094,6 +2094,8 @@ pub fn build_row_fg<P: GridPalette>(
 
     let size_bucket = (size_px * 4.0).round().clamp(0.0, u16::MAX as f32) as u16;
     let size_u16 = size_px.round().clamp(1.0, u16::MAX as f32) as u16;
+    let primary_ascent =
+        primary_ascent_px(rasterizer, font_library, size_u16, size_bucket);
 
     let cell_w_u32 = cell_w.round().clamp(1.0, u32::MAX as f32) as u32;
     let cell_h_u32 = cell_h.round().clamp(1.0, u32::MAX as f32) as u32;
@@ -2540,9 +2542,7 @@ pub fn build_row_fg<P: GridPalette>(
             continue;
         };
 
-        let baseline_ascent_px =
-            primary_ascent_px(rasterizer, font_library, size_u16, size_bucket)
-                .unwrap_or(ascent_px);
+        let baseline_ascent_px = primary_ascent.unwrap_or(ascent_px);
 
         let (synthetic_bold, synthetic_italic) =
             rasterizer.get_synthesis(font_id, font_library);
