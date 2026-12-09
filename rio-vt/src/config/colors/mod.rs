@@ -2,10 +2,8 @@ pub mod defaults;
 pub mod term;
 
 use defaults::*;
-use regex::Regex;
 use serde::Serialize;
 use serde::{de, Deserialize};
-use std::num::ParseIntError;
 use std::ops::Mul;
 
 // `ColorWGPU` is the legacy name; `rio_graphics::Color` is the actual
@@ -514,46 +512,49 @@ impl ColorBuilder {
         }
     }
 
-    pub fn from_hex(mut hex: String, conversion_type: Format) -> Result<Self, String> {
-        let mut alpha: f64 = 1.0;
-        let non_hex_chars = Regex::new(r"(?i)[^#a-f\d]").unwrap();
-
-        // match valid 6 or 8 hex characters
-        let valid_hex_size = Regex::new(r"(?i)^#?[a-f\d]{6}([a-f\d]{2})?$").unwrap();
-
-        if non_hex_chars.is_match(&hex) {
+    pub fn from_hex(hex: String, conversion_type: Format) -> Result<Self, String> {
+        let bytes = hex.as_bytes();
+        if bytes.iter().any(|b| *b != b'#' && !b.is_ascii_hexdigit()) {
             return Err(String::from("Error: Character is not valid"));
         }
 
-        if !valid_hex_size.is_match(&hex) {
+        let digits = bytes.strip_prefix(b"#").unwrap_or(bytes);
+        let parsed = match *digits {
+            [r1, r2, g1, g2, b1, b2] => (
+                parse_hex_byte(r1, r2),
+                parse_hex_byte(g1, g2),
+                parse_hex_byte(b1, b2),
+                Some(None),
+            ),
+            [r1, r2, g1, g2, b1, b2, a1, a2] => (
+                parse_hex_byte(r1, r2),
+                parse_hex_byte(g1, g2),
+                parse_hex_byte(b1, b2),
+                parse_hex_byte(a1, a2).map(Some),
+            ),
+            _ => return Err(String::from("Error: Hex String size is not valid")),
+        };
+
+        let (Some(r), Some(g), Some(b), Some(alpha_byte)) = parsed else {
             return Err(String::from("Error: Hex String size is not valid"));
-        }
+        };
 
-        hex = hex.replace('#', "");
-
-        if hex.len() == 8 {
-            let (rgb_part, alpha_part) = hex.split_at(6);
-            let alpha_from_hex = i32::from_str_radix(alpha_part, 16).unwrap();
-            hex = rgb_part.to_string();
-            alpha = (alpha_from_hex as f64) / 255.0;
-        }
-
-        let rgb = decode_hex(&hex).unwrap_or_default();
-        if rgb.is_empty() || (rgb.len() != 3 && rgb.len() != 4) {
-            return Err(String::from("Error: Invalid string, not able to convert"));
-        }
+        let alpha = match alpha_byte {
+            Some(a) => f64::from(a) / 255.0,
+            None => 1.0,
+        };
 
         match conversion_type {
             Format::SRGB0_1 => Ok(Self {
-                red: (rgb[0] as f64) / 255.0,
-                green: (rgb[1] as f64) / 255.0,
-                blue: (rgb[2] as f64) / 255.0,
+                red: f64::from(r) / 255.0,
+                green: f64::from(g) / 255.0,
+                blue: f64::from(b) / 255.0,
                 alpha,
             }),
             Format::SRGB0_255 => Ok(Self {
-                red: (rgb[0] as f64),
-                green: (rgb[1] as f64),
-                blue: (rgb[2] as f64),
+                red: f64::from(r),
+                green: f64::from(g),
+                blue: f64::from(b),
                 alpha,
             }),
         }
@@ -610,11 +611,19 @@ impl ColorBuilder {
     }
 }
 
-fn decode_hex(s: &str) -> Result<Vec<u8>, ParseIntError> {
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16))
-        .collect()
+#[inline]
+fn parse_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[inline]
+fn parse_hex_byte(hi: u8, lo: u8) -> Option<u8> {
+    Some((parse_hex_nibble(hi)? << 4) | parse_hex_nibble(lo)?)
 }
 
 impl Default for ColorBuilder {
@@ -836,5 +845,256 @@ mod tests {
                 alpha: 153.0 / 255.0
             }
         );
+    }
+
+    #[test]
+    fn test_from_hex_valid_table() {
+        let cases: &[(&str, u8, u8, u8, Option<u8>)] = &[
+            ("#151515", 0x15, 0x15, 0x15, None),
+            ("151515", 0x15, 0x15, 0x15, None),
+            ("#FFFFFF", 0xFF, 0xFF, 0xFF, None),
+            ("ffffff", 0xFF, 0xFF, 0xFF, None),
+            ("#aAbBcC", 0xAA, 0xBB, 0xCC, None),
+            ("012345", 0x01, 0x23, 0x45, None),
+            ("#6789aB", 0x67, 0x89, 0xAB, None),
+            ("#15151580", 0x15, 0x15, 0x15, Some(0x80)),
+            ("#06a49b99", 0x06, 0xA4, 0x9B, Some(0x99)),
+            ("06a49b99", 0x06, 0xA4, 0x9B, Some(0x99)),
+            ("#00ff0080", 0x00, 0xFF, 0x00, Some(0x80)),
+            ("AaBbCcDd", 0xAA, 0xBB, 0xCC, Some(0xDD)),
+            ("#00000000", 0x00, 0x00, 0x00, Some(0x00)),
+            ("FFFFFFFF", 0xFF, 0xFF, 0xFF, Some(0xFF)),
+        ];
+
+        for &(input, r, g, b, a) in cases {
+            let expected_alpha = a.map_or(1.0, |v| f64::from(v) / 255.0);
+            assert_eq!(
+                ColorBuilder::from_hex(String::from(input), Format::SRGB0_1),
+                Ok(ColorBuilder {
+                    red: f64::from(r) / 255.0,
+                    green: f64::from(g) / 255.0,
+                    blue: f64::from(b) / 255.0,
+                    alpha: expected_alpha,
+                }),
+                "SRGB0_1 mismatch for {input:?}"
+            );
+            assert_eq!(
+                ColorBuilder::from_hex(String::from(input), Format::SRGB0_255),
+                Ok(ColorBuilder {
+                    red: f64::from(r),
+                    green: f64::from(g),
+                    blue: f64::from(b),
+                    alpha: expected_alpha,
+                }),
+                "SRGB0_255 mismatch for {input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_from_hex_defaults_all_valid() {
+        let colors = Colors::default();
+        assert_eq!(
+            colors.background.0,
+            [
+                15.0 / 255.0_f32,
+                13.0 / 255.0_f32,
+                14.0 / 255.0_f32,
+                1.0_f32
+            ]
+        );
+        assert_eq!(
+            colors.hint_background,
+            [
+                0xF4 as f32 / 255.0,
+                0xBF as f32 / 255.0,
+                0x75 as f32 / 255.0,
+                1.0_f32
+            ]
+        );
+    }
+
+    #[test]
+    fn test_from_hex_invalid_size_table() {
+        let cases = [
+            "",
+            "#",
+            "abc",
+            "#abc",
+            "abcd",
+            "#abcd",
+            "12345",
+            "#12345",
+            "1234567",
+            "#1234567",
+            "123456789",
+            "#123456789",
+            "##112233",
+            "12#345",
+            "#12#345",
+            "12#3456",
+            "#112233#",
+            "#112233#8",
+        ];
+
+        for input in cases {
+            for fmt in [Format::SRGB0_1, Format::SRGB0_255] {
+                assert_eq!(
+                    ColorBuilder::from_hex(String::from(input), fmt),
+                    Err(String::from("Error: Hex String size is not valid")),
+                    "expected invalid size error for {input:?} ({fmt:?})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_from_hex_invalid_character_table() {
+        let cases = [
+            "#invalid-color",
+            "xyz",
+            "z",
+            "#12g",
+            "#11223g",
+            "#11223G",
+            "# 112233",
+            " #112233",
+            "#112233 ",
+            "#112 233",
+            "#112233\n",
+            "#112233\t",
+            "12g",
+            "g",
+        ];
+
+        for input in cases {
+            for fmt in [Format::SRGB0_1, Format::SRGB0_255] {
+                assert_eq!(
+                    ColorBuilder::from_hex(String::from(input), fmt),
+                    Err(String::from("Error: Character is not valid")),
+                    "expected invalid character error for {input:?} ({fmt:?})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_from_hex_non_ascii_digits_rejected() {
+        // Non-ASCII Unicode \p{Nd} digits (Arabic-Indic and Devanagari) must be
+        // rejected as invalid characters rather than passing a Unicode \d check
+        // and panicking or failing during hex conversion.
+        let cases = [
+            "#\u{0660}\u{0660}\u{0661}\u{0661}\u{0662}\u{0662}",
+            "#1122\u{0660}\u{0660}",
+            "#11223\u{0966}",
+            "#112233\u{0660}\u{0660}",
+            "\u{0660}\u{0660}\u{0661}\u{0661}\u{0662}\u{0662}",
+            "\u{0966}\u{0966}\u{0967}\u{0967}\u{0968}\u{0968}",
+        ];
+
+        for input in cases {
+            for fmt in [Format::SRGB0_1, Format::SRGB0_255] {
+                assert_eq!(
+                    ColorBuilder::from_hex(String::from(input), fmt),
+                    Err(String::from("Error: Character is not valid")),
+                    "expected invalid character error for non-ASCII digit input {input:?} ({fmt:?})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_from_hex_equivalence_exhaustive_and_fuzz() {
+        // Reference predicate mirroring the two original regex definitions on ASCII:
+        // 1. `(?i)[^#a-f\d]` -> any char outside `#`, `0..=9`, `a..=f`, `A..=F`
+        //    returns `Err("Error: Character is not valid")` (checked first).
+        // 2. `(?i)^#?[a-f\d]{6}([a-f\d]{2})?$` -> optional single leading `#`
+        //    followed by 6 or 8 ASCII hex digits and end-of-string; otherwise
+        //    returns `Err("Error: Hex String size is not valid")`.
+        fn reference_from_hex(input: &str) -> Result<ColorBuilder, String> {
+            let has_non_hex_char =
+                input.chars().any(|c| c != '#' && !c.is_ascii_hexdigit());
+            if has_non_hex_char {
+                return Err(String::from("Error: Character is not valid"));
+            }
+
+            let body = input.strip_prefix('#').unwrap_or(input);
+            let is_valid_hex_size = (body.len() == 6 || body.len() == 8)
+                && body.chars().all(|c| c.is_ascii_hexdigit());
+            if !is_valid_hex_size {
+                return Err(String::from("Error: Hex String size is not valid"));
+            }
+
+            let r = u8::from_str_radix(&body[0..2], 16).unwrap();
+            let g = u8::from_str_radix(&body[2..4], 16).unwrap();
+            let b = u8::from_str_radix(&body[4..6], 16).unwrap();
+            let alpha = if body.len() == 8 {
+                f64::from(u8::from_str_radix(&body[6..8], 16).unwrap()) / 255.0
+            } else {
+                1.0
+            };
+
+            Ok(ColorBuilder {
+                red: f64::from(r) / 255.0,
+                green: f64::from(g) / 255.0,
+                blue: f64::from(b) / 255.0,
+                alpha,
+            })
+        }
+
+        // Exhaustive enumeration of all strings of length 0..=3 over a small alphabet.
+        let small_alphabet = ['#', '0', 'a', 'F', 'g', ' '];
+        assert_eq!(
+            ColorBuilder::from_hex(String::new(), Format::SRGB0_1),
+            reference_from_hex("")
+        );
+        for &c0 in &small_alphabet {
+            let s1: String = [c0].into_iter().collect();
+            assert_eq!(
+                ColorBuilder::from_hex(s1.clone(), Format::SRGB0_1),
+                reference_from_hex(&s1),
+                "mismatch for {s1:?}"
+            );
+            for &c1 in &small_alphabet {
+                let s2: String = [c0, c1].into_iter().collect();
+                assert_eq!(
+                    ColorBuilder::from_hex(s2.clone(), Format::SRGB0_1),
+                    reference_from_hex(&s2),
+                    "mismatch for {s2:?}"
+                );
+                for &c2 in &small_alphabet {
+                    let s3: String = [c0, c1, c2].into_iter().collect();
+                    assert_eq!(
+                        ColorBuilder::from_hex(s3.clone(), Format::SRGB0_1),
+                        reference_from_hex(&s3),
+                        "mismatch for {s3:?}"
+                    );
+                }
+            }
+        }
+
+        // Deterministic fixed-seed LCG fuzzing of 5,000 strings of length 0..=10.
+        let fuzz_alphabet = ['#', '0', '9', 'a', 'f', 'A', 'F', 'g', 'G', ' ', 'z'];
+        let mut state: u64 = 0x5EED_1010_C010_0001;
+        let mut next_u64 = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            state
+        };
+
+        for _ in 0..5_000 {
+            let len = ((next_u64() >> 32) as usize) % 11;
+            let mut s = String::with_capacity(len);
+            for _ in 0..len {
+                let idx = ((next_u64() >> 32) as usize) % fuzz_alphabet.len();
+                s.push(fuzz_alphabet[idx]);
+            }
+            assert_eq!(
+                ColorBuilder::from_hex(s.clone(), Format::SRGB0_1),
+                reference_from_hex(&s),
+                "fuzz mismatch for {s:?}"
+            );
+        }
     }
 }
