@@ -31,9 +31,10 @@
 //! would move the client's cursor. Half of a wide character whose other
 //! half is gone (inserting or deleting characters can split one) is a
 //! blank in its style. A cursor waiting to wrap at the end of a row that
-//! wraps on (a line feed or a restored saved cursor can leave one) keeps
-//! the row's wrap where a row next to it doesn't wrap, or the saved cursor
-//! is that same one. The blank a wide
+//! wraps on (restoring a saved cursor, or rows scrolled under it, can
+//! leave one) comes back waiting to wrap, and the row keeps its wrap only
+//! where the saved cursor is that same one, saved in the origin mode now
+//! set. The blank a wide
 //! character leaves at the end of
 //! the row it didn't fit on takes the character's style and link. A
 //! cursor waiting to wrap over a character the client joins to the one
@@ -1452,48 +1453,17 @@ impl<U: EventListener> Crosswords<U> {
         if origin && !together {
             out.s.push_str("\x1b[?6h");
         }
-        // A pending wrap on a row that wraps: rewriting the cell under the
-        // cursor would clear the row's wrap. Where a row next to it doesn't
-        // wrap, the cursor waits to wrap there instead and moves over with
-        // LF or RI, which keep a pending wrap and touch no cell. Clients
-        // whose LF and RI drop a pending wrap (xterm, xterm.js) end up on
-        // the last column without one: where an LF left the source (the
-        // usual way here), that is where they'd be had they read that LF
-        // themselves. Getting there without LF takes DECSC and DECRC, and
-        // the saved cursor is the client's to keep.
+        // A pending wrap on a row that wraps, where the saved cursor is
+        // another one: rewriting the cell under the cursor clears the
+        // row's wrap, and wrapping it again moves the cursor, which only
+        // DECRC brings back (the saved cursor is the client's to keep).
+        // The pending wrap decides where the next character goes; the
+        // row's wrap only how it reflows: the cursor wins.
         let offset = if origin { region.start.0 } else { 0 };
-        let row = cursor.pos.row.0;
-        let wraps = |r: i32| grid[Line(r)][Column(cols - 1)].wrapline();
-        let reaches = |r: i32| !origin || region.contains(&Line(r));
-        let via = if pending && !together && wraps(row) {
-            let above = row - 1;
-            let below = row + 1;
-            if above >= 0 && !wraps(above) && reaches(above) && row != region.end.0 {
-                Some((above, "\n"))
-            } else if below < rows as i32
-                && !wraps(below)
-                && reaches(below)
-                && row + 1 != region.start.0
-            {
-                Some((below, "\x1bM"))
-            } else {
-                None
-            }
+        if !together {
+            let at = (cursor.pos.row.0, cursor.pos.col.0);
+            self.place_cursor(out, grid, at, offset, pending);
         } else {
-            None
-        };
-        match via {
-            _ if together => {}
-            Some((next_to, mv)) => {
-                let at = (next_to, cursor.pos.col.0);
-                self.place_cursor(out, grid, at, offset, true);
-                out.s.push_str(mv);
-            }
-            None => {
-                self.place_cursor(out, grid, (row, cursor.pos.col.0), offset, pending)
-            }
-        }
-        if together {
             out.s.push_str("\x1b8");
             // Restoring brought back the saved pen and charsets: the
             // cursor's own are set below, from ASCII.
@@ -3028,25 +2998,64 @@ mod snapshot_tests {
     }
 
     #[test]
-    fn pending_wrap_after_a_line_feed_keeps_the_row_wrapped() {
-        // LF (and IND) keep a pending wrap: here on a row that wraps,
-        // whose next-door row above doesn't.
-        for lf in [&b"\n"[..], b"\x1bD"] {
+    fn a_line_feed_onto_a_row_that_wraps_leaves_no_pending_wrap() {
+        // LF, IND and RI drop a pending wrap: the cursor lands on the last
+        // column of a row that wraps, and the next character goes there.
+        for (input, row) in [
+            (&b"ab\r\n1234567890\x1b[H123456\n"[..], 1),
+            (b"ab\r\n1234567890\x1b[H123456\x1bD", 1),
+            (b"abcdefghijklmnop\x1b[3;1Hxxxxxx\x1bM", 1),
+        ] {
             let mut a = T::new(6, 5);
-            a.feed(b"ab\r\n1234567890\x1b[H123456").feed(lf);
-            assert!(a.term.grid.cursor.should_wrap);
+            a.feed(input);
+            assert!(!a.term.grid.cursor.should_wrap);
+            assert_eq!(a.term.grid.cursor.pos, Pos::new(Line(row), Column(5)));
             let mut b = a.copy();
             assert_same(&a, &b);
-            same(&mut a, &mut b, b"\x1b[3;1HZ");
+            same(&mut a, &mut b, b"Z");
         }
-        // The row above wraps too: the one below doesn't, and RI comes up.
+    }
+
+    #[test]
+    fn a_pending_wrap_on_a_row_scrolled_under_it_comes_back() {
+        // SD keeps the pending wrap and brings a row that wraps under the
+        // cursor: the snapshot keeps the wrap pending, and that row's own
+        // wrap goes (the saved cursor is another one).
         let mut a = T::new(6, 5);
-        a.feed(b"abcdefghijklmnop\x1b[3;1Hxxxxxx\x1bM");
+        a.feed(b"abcdefghijkl\x1b[3;1H123456\x1b[2T");
+        let g = &a.term.grid;
+        assert!(g.cursor.should_wrap);
+        assert!(g[Line(2)][Column(5)].wrapline());
+        let mut b = a.copy();
+        assert_eq!(b.term.grid.cursor.pos, a.term.grid.cursor.pos);
+        assert!(b.term.grid.cursor.should_wrap);
+        assert!(!b.term.grid[Line(2)][Column(5)].wrapline());
+        same(&mut a, &mut b, b"Z");
+        // The saved cursor that same one: the row keeps its wrap too.
+        let mut a = T::new(6, 5);
+        a.feed(b"abcdefghijkl\x1b[3;1H123456\x1b7\x1b[2T");
         assert!(a.term.grid.cursor.should_wrap);
-        assert_eq!(a.term.grid.cursor.pos.row, Line(1));
+        assert!(a.term.grid[Line(2)][Column(5)].wrapline());
         let mut b = a.copy();
         assert_same(&a, &b);
-        same(&mut a, &mut b, b"\x1b[5;1HZ");
+        same(&mut a, &mut b, b"Z");
+        // The same one, but saved in origin mode, which is off now:
+        // restoring it would turn origin mode back on, so it's another
+        // one. The cursor comes back waiting to wrap, the row's wrap
+        // doesn't, and the random tests leave this state out.
+        let mut a = T::new(6, 5);
+        a.feed(b"abcdefghijkl\x1b[?6h\x1b[3;1H123456\x1b7\x1b[?6l\x1b[3;1H123456\x1b[2T");
+        let g = &a.term.grid;
+        assert!(g.cursor.should_wrap && g.saved_cursor.should_wrap);
+        assert_eq!(g.saved_cursor.pos, g.cursor.pos);
+        assert!(g.saved_origin && !a.term.mode().contains(Mode::ORIGIN));
+        assert!(g[Line(2)][Column(5)].wrapline());
+        assert!(beyond_a_snapshot(&a));
+        let mut b = a.copy();
+        assert_eq!(b.term.grid.cursor.pos, a.term.grid.cursor.pos);
+        assert!(b.term.grid.cursor.should_wrap);
+        assert!(!b.term.grid[Line(2)][Column(5)].wrapline());
+        same(&mut a, &mut b, b"Z");
     }
 
     #[test]
@@ -3486,7 +3495,8 @@ mod snapshot_tests {
                     let rows = grid.screen_lines() as i32;
                     let kept_lead = square.is_leading_spacer()
                         && line + 1 < rows
-                        && grid[Line(line + 1)][Column(0)].is_wide();
+                        && grid[Line(line + 1)][Column(0)].is_wide()
+                        && !broken_half(&grid[Line(line + 1)][..], 0);
                     if kept_lead {
                         style = Style::default();
                     }
@@ -3538,6 +3548,15 @@ mod snapshot_tests {
             "\r\n",
             "\n",
             "\r",
+            "\x0b",
+            "\x0c",
+            "\x1bD",
+            "\x1bM",
+            "\x1bE",
+            "\x1b[L",
+            "\x1b[2M",
+            "\x1b[20h",
+            "\x1b[20l",
             "界",
             "e\u{301}",
             "x",
@@ -3608,9 +3627,10 @@ mod snapshot_tests {
                 input.push_str(token);
                 a.feed(token.as_bytes());
             }
-            // A cursor with a pending wrap on a row that wraps on, which
-            // only restoring a saved cursor makes, comes along only while
-            // the saved cursor is that one too (see `write_state`).
+            // A cursor with a pending wrap on a row that wraps on (which
+            // restoring a saved cursor, or rows scrolled under it, makes)
+            // keeps the row's wrap only while the saved cursor is that one
+            // too, saved in the origin mode now set (see `write_state`).
             let g = &a.term.grid;
             let c = &g.cursor;
             let row = c.pos.row.0;
@@ -3618,7 +3638,10 @@ mod snapshot_tests {
                 && row + 1 < g.screen_lines() as i32
                 && g[Line(row)][Column(g.columns() - 1)].wrapline();
             let saved = &g.saved_cursor;
-            if on_wrapped && !(saved.should_wrap && saved.pos == c.pos) {
+            let together = saved.should_wrap
+                && saved.pos == c.pos
+                && g.saved_origin == a.term.mode().contains(Mode::ORIGIN);
+            if on_wrapped && !together {
                 continue;
             }
             // A cursor waiting to wrap on the blank a wide character left
@@ -4396,6 +4419,8 @@ mod snapshot_tests {
             "\x1bD",
             "\x1bM",
             "\x1bE",
+            "\x0b",
+            "\x0c",
             "界",
             "e\u{301}",
             "\u{301}",
@@ -4605,7 +4630,9 @@ mod snapshot_tests {
             row + 1 < g.screen_lines() as i32
                 && g[Line(row)][Column(g.columns() - 1)].wrapline()
         };
-        let together = saved.should_wrap && saved.pos == c.pos;
+        let together = saved.should_wrap
+            && saved.pos == c.pos
+            && g.saved_origin == term.mode().contains(Mode::ORIGIN);
         if c.should_wrap && wraps(g, c.pos.row.0) && !together {
             return true;
         }
