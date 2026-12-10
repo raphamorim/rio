@@ -262,6 +262,97 @@ mod tests {
         cw.command_output_text(&cw.last_command_output()?)
     }
 
+    /// Rows carrying a prompt mark, oldest first.
+    fn marks(cw: &Crosswords<VoidListener>) -> Vec<(i32, SemanticPrompt)> {
+        (cw.grid.topmost_line().0..=cw.grid.bottommost_line().0)
+            .map(|line| (line, cw.grid[Line(line)].semantic_prompt))
+            .filter(|(_, mark)| *mark != SemanticPrompt::None)
+            .collect()
+    }
+
+    const TWO_LINES: &str = "<A>~/some/long/path/x\r\n<Ps>$ <B>";
+
+    #[test]
+    fn narrowing_keeps_a_two_line_prompt_one_prompt() {
+        // The first line wraps at 10 columns: its tail continues the
+        // prompt, so the second line isn't taken for a prompt of its own.
+        let mut cw = term(30, 12, 100);
+        feed(
+            &mut cw,
+            &format!("{TWO_LINES}ls\r\n<C>out\r\n<D>{TWO_LINES}"),
+        );
+        cw.resize(CrosswordsSize::new(10, 12));
+        use SemanticPrompt::{Prompt, PromptContinuation as Cont};
+        assert_eq!(
+            marks(&cw),
+            [
+                (0, Prompt),
+                (1, Cont),
+                (2, Cont),
+                (4, Prompt),
+                (5, Cont),
+                (6, Cont)
+            ]
+        );
+        let out = cw.last_command_output().unwrap();
+        assert_eq!(out.prompt, Some(Line(0)));
+        assert_eq!(cw.command_output_text(&out).as_deref(), Some("out"));
+
+        // Widening again joins each prompt's rows back as they were.
+        cw.resize(CrosswordsSize::new(30, 12));
+        assert_eq!(marks(&cw), [(0, Prompt), (1, Cont), (3, Prompt), (4, Cont)]);
+        assert_eq!(last_text(&cw).as_deref(), Some("out"));
+    }
+
+    #[test]
+    fn narrowing_keeps_a_running_command_running() {
+        let mut cw = term(30, 12, 100);
+        feed(&mut cw, &format!("{TWO_LINES}sleep\r\n<C>tick\r\n"));
+        cw.resize(CrosswordsSize::new(10, 12));
+        let out = cw.last_command_output().unwrap();
+        assert!(out.running);
+        assert_eq!(out.prompt, Some(Line(0)));
+        assert_eq!(cw.command_output_text(&out).as_deref(), Some("tick"));
+    }
+
+    #[test]
+    fn narrowing_keeps_a_command_that_printed_nothing() {
+        // Narrowed while `true` is typed: it then runs and prints
+        // nothing, and its prompt (not its second line) is the one that
+        // ran a command.
+        let mut cw = term(30, 12, 100);
+        feed(
+            &mut cw,
+            &format!("{TWO_LINES}ls\r\n<C>out\r\n<D>{TWO_LINES}true"),
+        );
+        cw.resize(CrosswordsSize::new(10, 12));
+        feed(&mut cw, &format!("\r\n<C><D>{TWO_LINES}"));
+        let out = cw.last_command_output().unwrap();
+        assert_eq!(out.output, None);
+        assert_eq!(out.prompt, Some(Line(4)));
+    }
+
+    #[test]
+    fn narrowing_leaves_one_stop_per_prompt_for_prompt_jumps() {
+        let mut cw = term(30, 4, 100);
+        for i in 0..3 {
+            feed(&mut cw, &format!("{TWO_LINES}cmd{i}\r\n<C>out\r\n<D>"));
+        }
+        feed(&mut cw, TWO_LINES);
+        cw.resize(CrosswordsSize::new(10, 4));
+        // Up from the bottom: each jump lands on a prompt's first row.
+        let mut stops = Vec::new();
+        for _ in 0..4 {
+            cw.scroll_to_prompt(false);
+            let top = -(cw.grid.display_offset() as i32);
+            stops.push(cw.grid[Line(top)].semantic_prompt);
+        }
+        assert!(
+            stops.iter().all(|&m| m == SemanticPrompt::Prompt),
+            "{stops:?}"
+        );
+    }
+
     #[test]
     fn abandoned_prompts_do_not_hide_the_last_command() {
         let mut cw = term(30, 8, 100);
