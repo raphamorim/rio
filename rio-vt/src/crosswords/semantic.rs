@@ -93,8 +93,12 @@ impl<U: EventListener> Crosswords<U> {
     }
 
     fn command_running(&self, prompt: Option<(Line, bool)>) -> bool {
+        // `C` flags the prompt's first row. Once that row has left the
+        // history, the open command is taken to be this prompt's, as it
+        // is when the whole prompt has.
         self.command_started_at.is_some()
-            && prompt.is_none_or(|(line, _)| self.grid[line].command_start)
+            && prompt
+                .is_none_or(|(line, complete)| !complete || self.grid[line].command_start)
     }
 
     pub fn command_output_text(&self, output: &CommandOutput) -> Option<String> {
@@ -297,6 +301,8 @@ mod tests {
         let out = cw.last_command_output().unwrap();
         assert_eq!(out.prompt, Some(Line(0)));
         assert_eq!(cw.command_output_text(&out).as_deref(), Some("out"));
+        let at = cw.command_output_at(Line(0)).unwrap();
+        assert_eq!(cw.command_output_text(&at).as_deref(), Some("out"));
 
         // Widening again joins each prompt's rows back as they were.
         cw.resize(CrosswordsSize::new(30, 12));
@@ -351,6 +357,24 @@ mod tests {
             stops.iter().all(|&m| m == SemanticPrompt::Prompt),
             "{stops:?}"
         );
+    }
+
+    #[test]
+    fn a_running_command_stays_running_as_its_prompt_scrolls_away() {
+        // The prompt's first row (which `C` flags) goes first, then its
+        // second: the command runs on throughout.
+        let mut cw = term(20, 4, 3);
+        feed(&mut cw, "<A>user@host\r\n<Ps>$ <B>seq\r\n<C>");
+        for i in 0..8 {
+            let out = cw.last_command_output().unwrap();
+            assert!(out.running, "after {i} lines: {out:?}");
+            feed(&mut cw, &format!("{i}\r\n"));
+        }
+        let out = cw.last_command_output().unwrap();
+        assert!(out.running && out.truncated && out.prompt.is_none());
+        // Once it ends, it isn't.
+        feed(&mut cw, "<D>");
+        assert!(!cw.last_command_output().unwrap().running);
     }
 
     #[test]
