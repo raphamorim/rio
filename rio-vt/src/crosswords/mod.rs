@@ -5660,9 +5660,10 @@ impl<U: EventListener> Handler for Crosswords<U> {
         let scrolling = !self.mode.contains(Mode::SIXEL_DISPLAY);
 
         // For "don't move the cursor" placements, the fill loop below
-        // still linefeeds through the image rows; the position is
-        // restored afterwards.
+        // still linefeeds through the image rows (which drops a pending
+        // wrap); the position and pending wrap are restored afterwards.
         let saved_cursor = self.grid.cursor.pos;
+        let saved_wrap = self.grid.cursor.should_wrap;
 
         let leftmost = if scrolling {
             self.grid.cursor.pos.col.0
@@ -5732,8 +5733,10 @@ impl<U: EventListener> Handler for Crosswords<U> {
                 // Don't move the cursor at all (kitty C=1, and the
                 // OSC 1337 doNotMoveCursor=1 extension). The fill
                 // loop advanced through the image rows; put the
-                // cursor back where the image was requested.
+                // cursor back where the image was requested, waiting
+                // to wrap if it was.
                 self.grid.cursor.pos = saved_cursor;
+                self.grid.cursor.should_wrap = saved_wrap;
             }
             Some(2) => {
                 // OSC 1337 inline image: iTerm2 leaves the cursor on
@@ -11802,6 +11805,46 @@ mod tests {
         assert!(cw.grid[Line(0)][Column(0)].extras_id().is_none());
         // The placement holds the image key alive.
         assert_eq!(cw.graphics.atlas_key_refs.len(), 1);
+    }
+
+    /// An image that doesn't move the cursor (kitty `C=1`, OSC 1337
+    /// `doNotMoveCursor=1`) leaves it waiting to wrap if it was, though
+    /// placing it steps through the image's rows with line feeds.
+    #[test]
+    fn an_image_that_keeps_the_cursor_keeps_its_pending_wrap() {
+        let size = CrosswordsSize::new(20, 10);
+        let window_id = crate::event::WindowId::from(0);
+        let mut cw = Crosswords::new(
+            size,
+            CursorShape::Block,
+            VoidListener {},
+            window_id,
+            0,
+            10_000,
+        );
+        cw.graphics.cell_width = 10.0;
+        cw.graphics.cell_height = 10.0;
+        let mut parser = crate::performer::handler::Processor::default();
+        parser.advance(&mut cw, b"\x1b[3;1H01234567890123456789");
+        assert!(cw.grid.cursor.should_wrap);
+        let graphic = GraphicData {
+            id: rio_graphics::GraphicId::new(0),
+            width: 10,
+            height: 30,
+            pixels: vec![0u8; 10 * 30 * 4],
+            color_type: rio_graphics::ColorType::Rgba,
+            is_opaque: true,
+            display_width: None,
+            display_height: None,
+            resize: None,
+            transmit_time: crate::time::Instant::now(),
+        };
+        cw.insert_graphic(graphic, None, Some(1));
+        assert_eq!(cw.grid.cursor.pos, Pos::new(Line(2), Column(19)));
+        assert!(cw.grid.cursor.should_wrap);
+        parser.advance(&mut cw, b"X");
+        assert_eq!(cw.grid[Line(2)][Column(19)].c(), '9');
+        assert_eq!(cw.grid[Line(3)][Column(0)].c(), 'X');
     }
 
     /// Verify that `cell_graphic()` reads the first GraphicCell back.
