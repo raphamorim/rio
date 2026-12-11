@@ -133,16 +133,21 @@ bitflags! {
     pub struct CellFlags: u8 {
  /// Soft-wrap continuation marker on the last cell of a wrapped line.
         const WRAPLINE         = 1 << 0;
- /// Cell carries graphics data (sixel / iTerm2 inline image piece).
- /// Look up the actual graphic in `Grid::extras_table` via `extras_id`.
-        // Bit 1 is reserved (was the per-cell graphics flag before
-        // sixel/iTerm2 moved to placements).
-        const RESERVED_GRAPHICS = 1 << 1;
+        const SEMANTIC_INPUT   = 1 << 1;
  /// Cell carries hyperlink metadata. Lookup via extras_id.
         const HYPERLINK        = 1 << 2;
  /// Cell carries multi-codepoint grapheme cluster. Lookup via extras_id.
         const GRAPHEME         = 1 << 3;
+        const SEMANTIC_PROMPT  = 1 << 4;
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+pub enum SemanticContent {
+    #[default]
+    Output,
+    Input,
+    Prompt,
 }
 
 /// Counter for hyperlinks without explicit ID.
@@ -199,6 +204,16 @@ pub type ExtrasId = u16;
 
 /// Storage for the rare per-cell data that used to live inside `CellExtra`.
 /// Allocated only for cells that need it; pooled in a `Vec` on the grid.
+///
+/// TODO: move extras out of the cell into a map keyed by cell position
+/// and drop the 16-bit `extras_id`. Only 2 `CellFlags` bits (5 and 6) are
+/// left; this would free 16 bits of the cell for new fields. Hyperlinks
+/// keep `HYPERLINK` as the lookup flag, graphemes can use `content_tag`
+/// value 3 (freeing `GRAPHEME`; `ContentTag::from_bits` must stop reading 3
+/// as `BgRgb`), and glyph bindings need no flag since only registration
+/// block codepoints can have one (the version itself stays in the map). The map
+/// must follow every cell move (scroll, eviction, insert/delete chars,
+/// erase, reflow, alt screen), and `Row` has to stay 5 words.
 #[derive(Default, Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Extras {
     pub zerowidth: Vec<char>,
@@ -323,6 +338,30 @@ impl Square {
         let mut cur = self.cell_flags();
         cur.remove(f);
         self.set_cell_flags(cur);
+    }
+
+    #[inline]
+    pub fn semantic_content(self) -> SemanticContent {
+        let flags = self.cell_flags();
+        if flags.contains(CellFlags::SEMANTIC_PROMPT) {
+            SemanticContent::Prompt
+        } else if flags.contains(CellFlags::SEMANTIC_INPUT) {
+            SemanticContent::Input
+        } else {
+            SemanticContent::Output
+        }
+    }
+
+    #[inline]
+    pub fn set_semantic_content(&mut self, content: SemanticContent) {
+        let mut flags = self.cell_flags();
+        flags.remove(CellFlags::SEMANTIC_INPUT | CellFlags::SEMANTIC_PROMPT);
+        match content {
+            SemanticContent::Output => {}
+            SemanticContent::Input => flags.insert(CellFlags::SEMANTIC_INPUT),
+            SemanticContent::Prompt => flags.insert(CellFlags::SEMANTIC_PROMPT),
+        }
+        self.set_cell_flags(flags);
     }
 
     #[inline]
