@@ -1337,6 +1337,8 @@ struct RunCacheEntry {
 }
 
 pub struct GridGlyphRasterizer {
+    /// Coverage of the regular face, cached per ASCII character.
+    regular_ascii_coverage: [Option<bool>; 128],
     /// Cache of `(char, style_flags) → (font_id, is_emoji)`
     /// resolutions. The same in every pane: Glyph Protocol glyphs don't
     /// resolve through fonts, a cell printed with a registration says so
@@ -1427,6 +1429,7 @@ impl Default for GridGlyphRasterizer {
 impl GridGlyphRasterizer {
     pub fn new() -> Self {
         Self {
+            regular_ascii_coverage: [None; 128],
             font_resolve: FxHashMap::default(),
             ascent_cache: FxHashMap::default(),
             custom_glyph_ids: CustomGlyphIds::default(),
@@ -1457,6 +1460,7 @@ impl GridGlyphRasterizer {
     /// Drop every cache keyed by `font_id`; a swapped font library
     /// reuses the same ids.
     pub fn clear_font_caches(&mut self) {
+        self.regular_ascii_coverage.fill(None);
         self.font_resolve.clear();
         self.ascent_cache.clear();
         self.custom_glyph_ids = CustomGlyphIds::default();
@@ -1497,24 +1501,24 @@ impl GridGlyphRasterizer {
         style_flags: u8,
         font_library: &FontLibrary,
     ) -> (u32, bool) {
+        let regular_font = rio_backend::sugarloaf::font::FONT_ID_REGULAR as u32;
         // Kitty Unicode placeholder cells (U+10EEEE) are rendered as
         // image-overlay slices, not text. Resolve them to the primary
         // font as if they were a space, so the run shapes them as an
         // invisible space glyph instead of falling back to a notdef
         // tofu box.
         if ch == rio_backend::ansi::kitty_virtual::PLACEHOLDER {
-            return (rio_backend::sugarloaf::font::FONT_ID_REGULAR as u32, false);
+            return (regular_font, false);
         }
 
-        // ASCII printable + regular style → always primary font, never
-        // emoji. Skips the FxHashMap lookup that dominates this fn's
-        // cost on terminal-typical content.
-        //
-        // Bold / italic ASCII still goes through the cache because
-        // the bold and italic font IDs are dynamic (depend on which
-        // faces the user loaded), and non-ASCII can hit fallback.
-        if style_flags == 0 && (' '..='~').contains(&ch) {
-            return (rio_backend::sugarloaf::font::FONT_ID_REGULAR as u32, false);
+        // Skipping lookup is safe only when the regular face covers the glyph.
+        // A glyph that CoreText finds in another face has an ID in that face.
+        if style_flags == 0
+            && (' '..='~').contains(&ch)
+            && *self.regular_ascii_coverage[ch as usize]
+                .get_or_insert_with(|| font_covers(font_library, regular_font, ch))
+        {
+            return (regular_font, false);
         }
 
         *self
@@ -4009,6 +4013,41 @@ mod preedit_suppression_tests {
 #[cfg(test)]
 mod cluster_text_tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn regular_ascii_uses_fallback_when_the_primary_font_lacks_the_glyph() {
+        use rio_backend::sugarloaf::font::fonts::SugarloafFonts;
+
+        let mut rasterizer = GridGlyphRasterizer::new();
+        let default_fonts = FontLibrary::default();
+        let grave = '`';
+        assert_eq!(
+            rasterizer.resolve_font(grave, 0, &default_fonts),
+            (0, false)
+        );
+
+        // A stock macOS face with no grave accent, so the test needs no fixture font.
+        let mut spec = SugarloafFonts::default();
+        spec.regular.family = "Apple Color Emoji".into();
+        let (emoji_primary, _) = FontLibrary::new(spec);
+        assert!(!font_covers(&emoji_primary, 0, grave));
+        let (fallback, is_emoji) =
+            emoji_primary.resolve_font_for_char(grave, &span_style_for_flags(0));
+        assert_ne!(fallback, 0);
+        assert!(!is_emoji);
+
+        rasterizer.clear_font_caches();
+        assert_eq!(
+            rasterizer.resolve_font(grave, 0, &emoji_primary),
+            (fallback as u32, false)
+        );
+        rasterizer.clear_font_caches();
+        assert_eq!(
+            rasterizer.resolve_font(grave, 0, &default_fonts),
+            (0, false)
+        );
+    }
 
     /// The shaping buffer must receive attached combining marks (so
     /// the shaper can compose them) but never variation selectors,
