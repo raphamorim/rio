@@ -44,10 +44,8 @@ pub const GLYPH_PROTOCOL_PREFIX: &[u8] = b"25a1";
 
 /// Whether an APC body (without `ESC _` and the terminator) is a
 /// Glyph Protocol message: the identifier followed by `;` (§3.1).
-/// A dispatcher that reads control strings the way DEC structures
-/// them sees `APC 2` with a command string starting `5a1;`; anything
-/// else after `25a1` is some other `APC 2` and not ours, so it falls
-/// through to the other APC handlers instead of being rejected here.
+/// The prefix is the whole rule; Rio's leading-byte dispatch on `2`
+/// is only a fast path in front of it.
 pub fn is_glyph_protocol(body: &[u8]) -> bool {
     body.strip_prefix(GLYPH_PROTOCOL_PREFIX)
         .is_some_and(|rest| rest.first() == Some(&b';'))
@@ -977,6 +975,13 @@ pub(crate) fn format_support_response(fmts: &[GlyphFormat], caps: &[&str]) -> St
 /// status; it formats the reply itself and writes it back to the PTY.
 pub fn format_query_response(cp: u32, status: QueryStatus) -> String {
     format!("\x1b_25a1;q;cp={:x};status={}\x1b\\", cp, status.as_str())
+}
+
+/// The reply to `q;cp=<hex>` from a terminal that won't look it up
+/// now (§5.4 `reason=unknown`), for one limiting how many queries it
+/// answers. The client can ask again later.
+pub fn format_query_unknown(cp: u32) -> String {
+    format!("\x1b_25a1;q;cp={:x};reason=unknown\x1b\\", cp)
 }
 
 /// The `grapheme=` value as echoed in replies: lowercase hex joined
