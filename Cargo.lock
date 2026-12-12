@@ -3910,7 +3910,6 @@ dependencies = [
  "base64",
  "dirs",
  "onig",
- "regex",
  "rio-graphics",
  "rio-vt",
  "rio-window",
@@ -3918,7 +3917,6 @@ dependencies = [
  "sugarloaf",
  "toml 0.9.12+spec-1.1.0",
  "tracing",
- "url",
  "wgpu",
 ]
 
@@ -3982,7 +3980,6 @@ dependencies = [
  "memchr",
  "parking_lot",
  "raw-window-handle",
- "regex",
  "regex-automata",
  "rio-grapheme-width",
  "rio-graphics",
