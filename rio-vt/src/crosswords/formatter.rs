@@ -21,7 +21,12 @@
 //! program), and the state programs set: modes, scroll region, tab stops,
 //! charsets, kitty keyboard flags, the cursor's position (pending wrap
 //! included), pen, style and saved position, the title and the working
-//! directory, OSC 133 prompt marks and a command still running.
+//! directory, and shell integration (OSC 133): what each cell holds
+//! (prompt, input or output), the prompt marks, which prompts ran a
+//! command, what the shell writes next and a command still running. The
+//! client gets these the way a shell would send them, so finished
+//! commands' `C` and `D` reach its host too (as commands that took no
+//! time).
 //!
 //! Not carried: palette changes (OSC 4/10/11/12; the client keeps its
 //! theme) unless [`FormatOptions::palette`] asks for them,
@@ -45,18 +50,29 @@
 //! the mode it is written in drops. A soft wrap
 //! flagged on the bottom row (a scroll
 //! down can leave one, wrapping into nothing) is not carried: only writing
-//! past the bottom sets it.
+//! past the bottom sets it. A cursor waiting to wrap over a cell never
+//! written comes back over a blank (ECH, which would empty it again,
+//! drops the wait in other terminals).
+//!
+//! Shell integration that only an unusual order of marks makes isn't
+//! carried either, since the client's marks come from `P` and `C`: prompt
+//! content on a row with no prompt mark (the cells, or the cursor's next
+//! ones), a mark with no prompt seen (input carried over a line feed), a
+//! prompt that ran a command flagged where its `C` can't reach (not its
+//! first row, or one with nothing of the prompt left on it), and a command
+//! running with the cursor under a prompt that didn't run it (a shell that
+//! sends no `D`).
 
 use super::Crosswords;
 use crate::ansi::CursorShape;
 use crate::config::colors::AnsiColor;
 use crate::crosswords::grid::compress::{outside_transient_reads, transient_reads};
 use crate::crosswords::grid::row::SemanticPrompt;
-use crate::crosswords::grid::{Dimensions, Grid};
+use crate::crosswords::grid::{Dimensions, Grid, GridSquare};
 use crate::crosswords::pos::{
     CharsetIndex, Charsets, Column, Line, Pos, StandardCharset,
 };
-use crate::crosswords::square::{ContentTag, Hyperlink, Square, Wide};
+use crate::crosswords::square::{ContentTag, Hyperlink, SemanticContent, Square, Wide};
 use crate::crosswords::style::{Style, StyleFlags, StyleId};
 use crate::crosswords::Mode;
 use crate::event::EventListener;
@@ -259,6 +275,20 @@ struct Out<'w> {
     /// written; a cell made in the other mode is written in that one
     /// ([`cell_mode`]).
     clustering: bool,
+    /// OSC 133 is written ([`FormatOptions::state`]): what each cell holds
+    /// (prompt, input, output), the rows' prompt marks, and where commands
+    /// started.
+    semantic: bool,
+    /// What the client's next cells hold, and whether a line feed ends its
+    /// input (`I`, not `B`).
+    content: SemanticContent,
+    clear_eol: bool,
+    /// The client's command clock runs: a `C` with no `D` after it yet.
+    clock: bool,
+    /// The `P` that turns the client to prompt content where its cursor
+    /// is: that row's mark, which `P` sets. `None` on a row with no mark,
+    /// where a `P` would give it one.
+    p_kind: SemanticPrompt,
 }
 
 impl<'w> Out<'w> {
@@ -276,6 +306,78 @@ impl<'w> Out<'w> {
             saved_used: false,
             mixed_modes: true,
             clustering: true,
+            semantic: false,
+            content: SemanticContent::Output,
+            clear_eol: false,
+            clock: false,
+            p_kind: SemanticPrompt::None,
+        }
+    }
+
+    /// Turn the client to `content` for the cells written next. Input goes
+    /// as `I`, whose line feed turns back to output and marks nothing (`B`
+    /// would mark the next row a continuation of the prompt); output as
+    /// `D`, which reports a command the client's clock runs for as
+    /// finished (a `C` here would start one, and flag the prompt above as
+    /// having run it). Prompt content stays out of a row with no mark.
+    #[inline]
+    fn content(&mut self, content: SemanticContent) {
+        if !self.semantic || content == self.content {
+            return;
+        }
+        match content {
+            SemanticContent::Output => self.end_command(),
+            SemanticContent::Input => {
+                self.s.push_str("\x1b]133;I\x1b\\");
+                self.content = SemanticContent::Input;
+                self.clear_eol = true;
+            }
+            SemanticContent::Prompt => self.mark(self.p_kind),
+        }
+    }
+
+    /// `P`: the client's row gets mark `kind`, and prompt content follows.
+    /// (`A` would tell the client's host a prompt began.)
+    fn mark(&mut self, kind: SemanticPrompt) {
+        self.s.push_str(match kind {
+            SemanticPrompt::None => return,
+            SemanticPrompt::Prompt => "\x1b]133;P\x1b\\",
+            SemanticPrompt::PromptContinuation => "\x1b]133;P;k=s\x1b\\",
+        });
+        self.content = SemanticContent::Prompt;
+        self.clear_eol = false;
+    }
+
+    /// `C`: output follows, the prompt the client's cursor is in ran a
+    /// command, and the client's clock starts.
+    fn command_start(&mut self) {
+        self.s.push_str("\x1b]133;C\x1b\\");
+        self.content = SemanticContent::Output;
+        self.clear_eol = false;
+        self.clock = true;
+    }
+
+    /// `D`: output follows, and the client's clock, if it runs, stops.
+    fn end_command(&mut self) {
+        self.s.push_str("\x1b]133;D\x1b\\");
+        self.content = SemanticContent::Output;
+        self.clear_eol = false;
+        self.clock = false;
+    }
+
+    /// Before a line feed onto a row marked `next`: one under prompt
+    /// content marks that row a continuation of the prompt, so where it
+    /// has no mark, input (as `I`) first, which the line feed ends.
+    fn line_feed(&mut self, next: SemanticPrompt) {
+        if !self.semantic {
+            return;
+        }
+        if self.content == SemanticContent::Prompt && next == SemanticPrompt::None {
+            self.content(SemanticContent::Input);
+        }
+        if self.content == SemanticContent::Input && self.clear_eol {
+            self.content = SemanticContent::Output;
+            self.clear_eol = false;
         }
     }
 
@@ -330,6 +432,7 @@ impl<'w> Out<'w> {
         hyperlinks: bool,
         mode: Option<bool>,
     ) {
+        self.content(square.semantic_content());
         if hyperlinks && self.hyperlinks {
             if square.has_hyperlink() {
                 let id = square.extras_id();
@@ -619,8 +722,31 @@ impl<U: EventListener> Crosswords<U> {
         out.clustering = !opts.state || self.mode.contains(Mode::GRAPHEME_CLUSTER);
         out.mixed_modes = self.clustering_changed
             || out.clustering != self.mode.contains(Mode::GRAPHEME_CLUSTER);
-        // Reset, clear, home so the snapshot renders on a fresh client.
-        out.s.push_str("\x1b[0m\x1b[2J\x1b[H");
+        out.semantic = opts.state;
+        // Reset, home, clear so the snapshot renders on a fresh client.
+        // (ED 0 from the top, not ED 2: on the primary screen that scrolls
+        // the screen into the history, one blank row even when there's
+        // nothing on it, which clearing the history then counts as lost.)
+        out.s.push_str("\x1b[0m");
+        let primary = if self.mode.contains(Mode::ALT_SCREEN) {
+            &self.inactive_grid
+        } else {
+            &self.grid
+        };
+        if primary.screen_lines() > 1 && opts.state && primary.semantic.seen {
+            out.s.push_str("\x1b[2H");
+            seen(out, primary);
+        }
+        // Where the source has lost rows off its history's top, so has the
+        // copy: rio's ED 2 scrolls a blank row into the history, and
+        // clearing the history (below) counts it lost. (A prompt whose
+        // first row went with them reads as cut short.)
+        let lost = opts.state && opts.scrollback && primary.lines_evicted() > 0;
+        out.s.push_str(if lost {
+            "\x1b[H\x1b[2J"
+        } else {
+            "\x1b[H\x1b[J"
+        });
         if opts.scrollback {
             out.s.push_str("\x1b[3J");
         }
@@ -702,6 +828,10 @@ impl<U: EventListener> Crosswords<U> {
             out.plain();
             out.s.push_str("\x1b8");
         }
+        // Its semantic state, and a command's clock, before the alt
+        // screen (whose own starts afresh) is entered.
+        let running = self.command_started_at.is_some();
+        finish_semantic(out, primary, running);
         // Its pen too (what leaving the alt screen goes back to writing
         // with). Entering the alt screen clears it with that pen, so clear
         // it again with none.
@@ -723,6 +853,9 @@ impl<U: EventListener> Crosswords<U> {
             let _ = write!(out.s, "\x1b{intro}B");
         }
         out.plain();
+        out.content = SemanticContent::Output;
+        out.clear_eol = false;
+        seen(out, &self.grid);
         out.s.push_str("\x1b[H\x1b[2J");
         self.write_rows(out, &self.grid, opts.with_scrollback(false));
         out.plain();
@@ -749,6 +882,9 @@ impl<U: EventListener> Crosswords<U> {
         if !keyboard && !cursor {
             return;
         }
+        // (What a visit leaves in the alt screen's semantic state goes
+        // with its contents on the next.)
+        let semantic = std::mem::replace(&mut out.semantic, false);
         out.s.push_str("\x1b[?1049h");
         write_keyboard_stack(
             &mut out.s,
@@ -767,6 +903,7 @@ impl<U: EventListener> Crosswords<U> {
             }
         }
         out.s.push_str("\x1b[?1049l");
+        out.semantic = semantic;
     }
 
     /// The rows of `grid` (its history too with `opts.scrollback`), from
@@ -787,7 +924,8 @@ impl<U: EventListener> Crosswords<U> {
             Some(rows - 1)
         } else {
             (0..rows).rev().find(|&line| {
-                row_last_col(grid, line, cols, true, opts.hyperlinks).is_some()
+                row_last_col(grid, line, cols, true, opts.hyperlinks, opts.state)
+                    .is_some()
                     // A blank row's prompt mark and soft wrap are worth
                     // keeping too.
                     || (opts.state && grid[Line(line)].semantic_prompt != SemanticPrompt::None)
@@ -831,12 +969,26 @@ impl<U: EventListener> Crosswords<U> {
             let end = if wraps {
                 Some(cols - 1)
             } else {
-                row_last_col(grid, line, cols, opts.trim, opts.hyperlinks)
+                row_last_col(grid, line, cols, opts.trim, opts.hyperlinks, opts.state)
             };
+            let mark = row.semantic_prompt;
+            // A `P` before the client's cursor gets onto this row (it waits
+            // to wrap at the end of the last) would mark that one.
+            out.p_kind = match mark {
+                SemanticPrompt::None => SemanticPrompt::None,
+                _ if wrapped => grid[Line(line - 1)].semantic_prompt,
+                _ => mark,
+            };
+            let first_kind = out.p_kind;
             if wrapped && end.is_none() {
-                // Wrapped onto a blank row: one blank makes the client wrap.
+                // Wrapped onto a blank row: one blank makes the client
+                // wrap, erased again where the cell was never written.
                 out.plain();
+                out.content(SemanticContent::Output);
                 out.s.push(' ');
+                if row[Column(0)].is_empty() {
+                    out.s.push_str("\x08\x1b[X");
+                }
             }
             let continues = wrapped;
             wrapped = wraps;
@@ -869,6 +1021,9 @@ impl<U: EventListener> Crosswords<U> {
                     }
                 };
                 while col < cells.len() {
+                    if col > 0 {
+                        out.p_kind = mark;
+                    }
                     // Most cells are ASCII in the style already written,
                     // with no link to close: copy the run of them as bytes.
                     // With a link open, ones in that link (by its id).
@@ -877,7 +1032,9 @@ impl<U: EventListener> Crosswords<U> {
                         (Some(_), Some(id)) => Some(Some(id)),
                         (Some(_), None) => None,
                     };
-                    if let (Some(id), Some(link)) = (out.style_id, link) {
+                    // (Such a run holds output only.)
+                    let output = out.content == SemanticContent::Output;
+                    if let (Some(id), Some(link), true) = (out.style_id, link, output) {
                         let run = ascii_run(&mut out.s, &cells[col..], id, link);
                         if run > 0 {
                             col += run;
@@ -886,6 +1043,9 @@ impl<U: EventListener> Crosswords<U> {
                         }
                         if col == cells.len() {
                             break;
+                        }
+                        if col > 0 {
+                            out.p_kind = mark;
                         }
                     }
                     let mut at = col;
@@ -923,6 +1083,7 @@ impl<U: EventListener> Crosswords<U> {
                         // longer.)
                         if at == 0 {
                             wrap_pending = wraps_in;
+                            out.p_kind = first_kind;
                         }
                         col = at + 1;
                         pos = Pos::new(Line(line), Column(at));
@@ -939,8 +1100,12 @@ impl<U: EventListener> Crosswords<U> {
                     // wrap: a wrap at the bottom fills the row it scrolls
                     // in with it, which the EL below goes by.)
                     let wrap_blank = |out: &mut Out| {
+                        // (And its content: the wrap marks the row by it.)
+                        out.content(square.semantic_content());
                         out.style(grid.style_of(&square));
                         out.s.push_str(" \x1b[D\x1b[X");
+                        // (The client's cursor is on this row now.)
+                        out.p_kind = mark;
                     };
                     if wrap_pending && at == 0 && square.wide() != Wide::LeadingSpacer {
                         let above = &grid[Line(line - 1)][..];
@@ -1048,11 +1213,33 @@ impl<U: EventListener> Crosswords<U> {
                             true
                         }
                     };
+                    // Prompt content first on a row the client wraps onto
+                    // from one with no mark: a `P` before the wrap would
+                    // mark that one, so once the cell has wrapped it, the
+                    // `P` and the cell again. (Not a wide character, whose
+                    // rewrite takes the blank it left above.)
+                    let again = continues
+                        && at == 0
+                        && !square.is_wide()
+                        && out.semantic
+                        && out.p_kind == SemanticPrompt::None
+                        && mark != SemanticPrompt::None
+                        && square.semantic_content() == SemanticContent::Prompt;
                     if blank {
+                        out.content(square.semantic_content());
                         out.link(cell_link(grid, &square));
                         out.style(grid.style_of(&square));
                         out.s.push(' ');
                         wrap_pending = false;
+                        if again {
+                            out.p_kind = mark;
+                            out.mark(mark);
+                            out.s.push('\r');
+                            col = 0;
+                            wrap_pending = false;
+                            ascii_tail = None;
+                            looked = None;
+                        }
                         continue;
                     }
                     // Neighbours the client would join to the cell before
@@ -1167,6 +1354,15 @@ impl<U: EventListener> Crosswords<U> {
                         continue;
                     }
                     out.cell_in(grid, square, pos, opts.hyperlinks, Some(mode));
+                    if again {
+                        out.p_kind = mark;
+                        out.mark(mark);
+                        out.s.push('\r');
+                        col = 0;
+                        wrap_pending = false;
+                        ascii_tail = None;
+                        looked = None;
+                    }
                 }
                 // The client wrapped onto this row at its first character,
                 // and a wrap at the bottom scrolls in a row filled with the
@@ -1193,15 +1389,16 @@ impl<U: EventListener> Crosswords<U> {
                 }
             }
             // Its prompt mark (OSC 133), now that the client's cursor is on
-            // it: `P`, which sets the mark and starts nothing (`A` would
-            // tell the client's host a prompt began).
+            // it, whatever a line feed or wrap under prompt content made
+            // it; and where its prompt ran a command, the `C` that flags
+            // it (which takes the mark of a row the client has no prompt
+            // cells on yet, so it's set again).
             if opts.state {
-                match row.semantic_prompt {
-                    SemanticPrompt::None => {}
-                    SemanticPrompt::Prompt => out.s.push_str("\x1b]133;P\x1b\\"),
-                    SemanticPrompt::PromptContinuation => {
-                        out.s.push_str("\x1b]133;P;k=s\x1b\\")
-                    }
+                out.p_kind = mark;
+                out.mark(mark);
+                if row.command_start {
+                    out.command_start();
+                    out.mark(mark);
                 }
             }
             if line < last && !wraps {
@@ -1213,6 +1410,7 @@ impl<U: EventListener> Crosswords<U> {
                     out.style = Style::default();
                     out.style_id = None;
                 }
+                out.line_feed(grid[Line(line + 1)].semantic_prompt);
                 out.s.push_str("\r\n");
             }
         }
@@ -1241,6 +1439,8 @@ impl<U: EventListener> Crosswords<U> {
             let at = if pair { col - 1 } else { col };
             let square = &line[at];
             let _ = write!(out.s, "\x1b[{to};{}H", at + 1);
+            out.p_kind = grid[Line(row)].semantic_prompt;
+            out.content(square.semantic_content());
             out.link(cell_link(grid, square));
             out.style(grid.style_of(square));
             // Written as the rows wrote it: half of a split pair, or a
@@ -1487,6 +1687,9 @@ impl<U: EventListener> Crosswords<U> {
             Some((next_to, mv)) => {
                 let at = (next_to, cursor.pos.col.0);
                 self.place_cursor(out, grid, at, offset, true);
+                if mv == "\n" {
+                    out.line_feed(grid[Line(row)].semantic_prompt);
+                }
                 out.s.push_str(mv);
             }
             None => {
@@ -1505,6 +1708,11 @@ impl<U: EventListener> Crosswords<U> {
                 let _ = write!(out.s, "\x1b{intro}B");
             }
         }
+
+        // What the cells written next hold, and a command still running
+        // (OSC 133 `C`, whose `D` the client then reports as finished; its
+        // clock starts now).
+        finish_semantic(out, grid, self.command_started_at.is_some());
 
         // Modes (after the cursor: insert mode would shift the rewrite
         // above, and autowrap must still be on for it).
@@ -1577,12 +1785,6 @@ impl<U: EventListener> Crosswords<U> {
             "\x1b[?25l"
         });
 
-        // A command still running (OSC 133 `C`), whose `D` the client
-        // then reports as finished. Its clock starts now.
-        if self.command_started_at.is_some() {
-            out.s.push_str("\x1b]133;C\x1b\\");
-        }
-
         // The title and working directory.
         let title: String = self.title.chars().filter(|c| !c.is_control()).collect();
         if !title.is_empty() {
@@ -1620,6 +1822,61 @@ impl<U: EventListener> Crosswords<U> {
         } else {
             out.push_str("\x1b[?25l");
         }
+    }
+}
+
+/// A shell's prompt seen on `grid` at some point (which says commands'
+/// output can be told apart), even with no mark left to say so: a `P`
+/// that the screen clear after it takes back off its row (one below the
+/// top on the primary screen, which ED 0 from the top resets).
+fn seen(out: &mut Out, grid: &Grid<Square>) {
+    if out.semantic && grid.semantic.seen {
+        out.mark(SemanticPrompt::Prompt);
+        if out.clock {
+            out.command_start();
+        } else {
+            out.end_command();
+        }
+    }
+}
+
+/// Leave the client's semantic state as `grid`'s: what the cells written
+/// next hold, with the client's cursor in place; and with `running`, a
+/// command's clock running.
+fn finish_semantic(out: &mut Out, grid: &Grid<Square>, running: bool) {
+    if !out.semantic {
+        return;
+    }
+    let want = grid.semantic;
+    out.p_kind = grid[grid.cursor.pos.row].semantic_prompt;
+    if want.content == SemanticContent::Output {
+        if running {
+            if !out.clock || out.content != SemanticContent::Output {
+                out.command_start();
+            }
+        } else if out.clock || out.content != SemanticContent::Output {
+            out.end_command();
+        }
+        return;
+    }
+    if running && !out.clock {
+        out.command_start();
+    } else if !running && out.clock {
+        out.end_command();
+    }
+    match want.content {
+        SemanticContent::Input => {
+            if out.content != SemanticContent::Input || out.clear_eol != want.clear_eol {
+                out.s.push_str(if want.clear_eol {
+                    "\x1b]133;I\x1b\\"
+                } else {
+                    "\x1b]133;B\x1b\\"
+                });
+                out.content = SemanticContent::Input;
+                out.clear_eol = want.clear_eol;
+            }
+        }
+        _ => out.content(SemanticContent::Prompt),
     }
 }
 
@@ -1750,6 +2007,7 @@ fn row_last_col(
     cols: usize,
     trim: bool,
     links: bool,
+    semantic: bool,
 ) -> Option<usize> {
     if !trim {
         return Some(cols.saturating_sub(1));
@@ -1764,6 +2022,7 @@ fn row_last_col(
         let c = square.c();
         (c != ' ' && c != '\0')
             || (links && square.has_hyperlink())
+            || (semantic && square.semantic_content() != SemanticContent::Output)
             || grid.style_of(square).renders_on_blank()
             || has_marks(grid, square)
     })
@@ -1905,11 +2164,41 @@ fn write_wrapping(out: &mut Out, grid: &Grid<Square>, row: i32) -> bool {
         cols - 1
     };
     let at = Pos::new(Line(row + 1), Column(0));
-    let mode = out.mode_of(grid, &grid[at], at);
+    let square = grid[at];
+    let mark = grid[at.row].semantic_prompt;
+    // (A `P` before the wrap would mark the row above.)
+    out.p_kind = match mark {
+        SemanticPrompt::None => SemanticPrompt::None,
+        _ => grid[Line(row)].semantic_prompt,
+    };
+    let mode = out.mode_of(grid, &square, at);
     if would_join(grid, Pos::new(Line(row), Column(before)), at, mode) {
+        out.content(square.semantic_content());
         out.s.push_str(" \x1b[D\x1b[X");
+        out.p_kind = mark;
     }
-    out.cell(grid, grid[at], at, true);
+    out.cell(grid, square, at, true);
+    // Erased again where it was never written.
+    if square.is_empty() {
+        out.s.push_str("\x08\x1b[X");
+    }
+    // Its row's mark set again where the wrap, under prompt content, made
+    // it a continuation; and prompt content under a row with no mark: the
+    // `P` once the cell has wrapped, and the cell again (as the rows have
+    // it).
+    let again = out.semantic
+        && out.p_kind == SemanticPrompt::None
+        && mark != SemanticPrompt::None
+        && !square.is_wide()
+        && square.semantic_content() == SemanticContent::Prompt;
+    out.p_kind = mark;
+    if out.content == SemanticContent::Prompt || again {
+        out.mark(mark);
+    }
+    if again {
+        out.s.push('\r');
+        out.cell(grid, square, at, true);
+    }
     let next = &grid[Line(row + 1)][..];
     let width = if cols >= 2 && next[0].is_wide() && next[1].is_spacer() {
         2
@@ -2402,6 +2691,48 @@ mod snapshot_tests {
             (top..grid.screen_lines() as i32)
                 .map(|line| grid[Line(line)].semantic_prompt)
                 .collect()
+        }
+
+        /// What shell integration (OSC 133) left: each row's cells as
+        /// prompt, input or output (`P`, `I`, `.`), its mark and whether
+        /// its prompt ran a command; what follows, a command's clock, and
+        /// the last command's output as the terminal finds it.
+        #[allow(clippy::type_complexity)]
+        fn shell(
+            &self,
+        ) -> (
+            Vec<(String, SemanticPrompt, bool)>,
+            crate::crosswords::semantic::SemanticState,
+            bool,
+            Option<crate::crosswords::semantic::CommandOutput>,
+        ) {
+            let grid = &self.term.grid;
+            let mut grids = vec![grid];
+            // (The primary screen under the alt one too.)
+            if self.term.mode().contains(Mode::ALT_SCREEN) {
+                grids.push(&self.term.inactive_grid);
+            }
+            let mut rows = Vec::new();
+            for g in grids {
+                let top = -(g.history_size() as i32);
+                rows.extend((top..g.screen_lines() as i32).map(|line| {
+                    let row = &g[Line(line)];
+                    let cells = (0..g.columns())
+                        .map(|col| match row[Column(col)].semantic_content() {
+                            SemanticContent::Output => '.',
+                            SemanticContent::Input => 'I',
+                            SemanticContent::Prompt => 'P',
+                        })
+                        .collect();
+                    (cells, row.semantic_prompt, row.command_start)
+                }));
+            }
+            (
+                rows,
+                grid.semantic,
+                self.term.command_started_at.is_some(),
+                self.term.last_command_output(),
+            )
         }
 
         /// Every linked cell: (line, column, uri).
@@ -2975,6 +3306,193 @@ mod snapshot_tests {
             .contains("133"));
     }
 
+    /// A shell's session: a command that printed two lines, and the next
+    /// prompt.
+    const SHELL: &[u8] = b"\x1b]133;A\x07$ \x1b]133;B\x07ls\r\n\x1b]133;C\x07out1\r\nout2\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ ";
+
+    #[test]
+    fn a_shells_prompts_input_and_output_come_along() {
+        let mut a = T::new(10, 6);
+        a.feed(SHELL);
+        let mut b = a.copy();
+        assert_eq!(a.shell(), b.shell());
+        // The next command line goes on as it would have.
+        same(
+            &mut a,
+            &mut b,
+            b"\x1b]133;B\x07pwd\r\n\x1b]133;C\x07/tmp\r\n",
+        );
+        assert_eq!(a.shell(), b.shell());
+    }
+
+    #[test]
+    fn output_after_a_finished_command_stays_output() {
+        let mut a = T::new(10, 6);
+        a.feed(
+            b"\x1b]133;A\x07$ \x1b]133;B\x07ls\r\n\x1b]133;C\x07out\r\n\x1b]133;D;0\x07",
+        );
+        let mut b = a.copy();
+        assert_eq!(a.shell(), b.shell());
+        same(&mut a, &mut b, b"x\r\ny");
+        assert_eq!(a.shell(), b.shell());
+    }
+
+    #[test]
+    fn a_running_commands_output_is_its_own() {
+        let mut a = T::new(10, 6);
+        a.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07ls\r\n\x1b]133;C\x07out1\r\nout2");
+        let mut b = a.copy();
+        assert_eq!(a.shell(), b.shell());
+        assert!(b.term.last_command_output().unwrap().running);
+        same(&mut a, &mut b, b"\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ ");
+        assert_eq!(a.shell(), b.shell());
+    }
+
+    #[test]
+    fn a_command_that_printed_nothing_still_ran() {
+        let mut a = T::new(10, 6);
+        a.feed(
+            b"\x1b]133;A\x07$ \x1b]133;B\x07ls\r\n\x1b]133;C\x07out\r\n\x1b]133;D;0\x07",
+        );
+        a.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07cd\r\n\x1b]133;C\x07\x1b]133;D;0\x07");
+        a.feed(b"\x1b]133;A\x07$ ");
+        let b = a.copy();
+        assert_eq!(a.shell(), b.shell());
+        // Its output is none, not the command's before it.
+        assert_eq!(b.term.last_command_output().unwrap().output, None);
+    }
+
+    #[test]
+    fn input_ending_at_the_line_feed_comes_along() {
+        // `I`: the input ends at the line's end, and output follows.
+        let mut a = T::new(10, 6);
+        a.feed(b"\x1b]133;A\x07$ \x1b]133;I\x07ab");
+        let mut b = a.copy();
+        assert_eq!(a.shell(), b.shell());
+        same(&mut a, &mut b, b"\r\nout\r\n");
+        assert_eq!(a.shell(), b.shell());
+    }
+
+    #[test]
+    fn a_prompt_gone_from_the_history_is_still_seen() {
+        let mut a = T::new(10, 4);
+        a.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07ls\r\n\x1b]133;C\x07");
+        for i in 0..1100 {
+            a.feed(format!("o{i}\r\n").as_bytes());
+        }
+        assert!(a.marks().iter().all(|&m| m == SemanticPrompt::None));
+        let b = a.copy();
+        assert!(b.term.semantic_prompt_seen());
+        assert_eq!(a.shell(), b.shell());
+    }
+
+    #[test]
+    fn a_command_running_under_the_alt_screen() {
+        let mut a = T::new(10, 6);
+        a.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07vim\r\n\x1b]133;C\x07\x1b[?1049hTUI");
+        let mut b = a.copy();
+        same(&mut a, &mut b, b"\x1b[?1049lx\r\ny");
+        assert_eq!(a.shell(), b.shell());
+    }
+
+    #[test]
+    fn a_prompt_at_the_top_of_the_history_is_whole() {
+        // A prompt's continuation row at the top: whole while no row went
+        // before it, which the copy must not count as lost.
+        let mut a = T::new(10, 2);
+        a.feed(b"\x1b]133;P;k=s\x07> \x1b]133;B\x07ls\r\n\x1b]133;C\x07a\r\nb\r\nc");
+        assert_eq!(a.term.grid.lines_evicted(), 0);
+        let b = a.copy();
+        assert_eq!(b.term.grid.lines_evicted(), 0);
+        assert!(!b.term.last_command_output().unwrap().truncated);
+        assert_eq!(a.shell(), b.shell());
+        // A fresh terminal's snapshot clears without counting a row lost.
+        assert_eq!(T::new(10, 2).copy().term.grid.lines_evicted(), 0);
+    }
+
+    #[test]
+    fn prompt_cells_on_a_row_wrapped_onto_from_an_unmarked_one() {
+        // After output on the row: the prompt's mark comes with its first
+        // cell, after the copied run of output.
+        let mut a = T::new(12, 4);
+        a.feed(b"abcdefghijklXY\x1b]133;P;k=s\x07> ");
+        let b = a.copy();
+        assert_eq!(a.shell(), b.shell());
+        // First on the row: written again once its wrap set the mark.
+        let mut a = T::new(12, 4);
+        a.feed(b"abcdefghijklX\x08\x1b]133;P;k=s\x07> ");
+        let b = a.copy();
+        assert_eq!(a.shell(), b.shell());
+        assert_same(&a, &b);
+        // So is the one a saved cursor waiting to wrap above it rewrites.
+        let mut a = T::new(12, 4);
+        a.feed(b"abcdefghijkl\x1b7X\x08\x1b]133;P;k=s\x07> \x1b[4;1H");
+        let b = a.copy();
+        assert_eq!(a.shell(), b.shell());
+        assert_same(&a, &b);
+    }
+
+    #[test]
+    fn a_wrap_with_a_blank_takes_the_next_cells_content() {
+        // A skin tone made apart from its emoji (clustering off), wrapped
+        // onto the next row, which the client would now join to it: the
+        // client wraps with a blank first, which must not carry the prompt
+        // mark set on the row above onto that one.
+        let mut a = T::new(4, 4);
+        a.feed("\x1b]133;A\x07$ \x1b]133;I\x07👍\x1b[?2027l🏽\x1b[?2027h".as_bytes());
+        let snap = String::from_utf8(a.term.snapshot_formatted()).unwrap();
+        assert!(snap.contains(" \x1b[D\x1b[X"), "{snap:?}");
+        let b = a.copy();
+        assert_eq!(a.shell(), b.shell());
+        // So must the one that rewraps the row under a saved cursor.
+        let mut a = T::new(4, 4);
+        a.feed(
+            "\x1b]133;A\x07$ 👍\x1b7\x1b]133;I\x07\x1b[?2027l🏽\x1b[?2027h\x1b[4;1H"
+                .as_bytes(),
+        );
+        let b = a.copy();
+        assert_eq!(a.shell(), b.shell());
+    }
+
+    #[test]
+    fn a_row_wrapped_onto_a_blank_one_keeps_it_empty() {
+        // The row's next one is blank: written with a space, which makes
+        // the client wrap, and erased again.
+        let mut a = T::new(10, 4);
+        a.feed(b"abcdefghijX\x08\x1b[X");
+        let b = a.copy();
+        assert_same(&a, &b);
+        assert!(b.term.grid[Line(0)][Column(9)].wrapline());
+        assert!(b.term.grid[Line(1)][Column(0)].is_empty());
+        // Rewrapped under a saved cursor waiting to wrap.
+        let mut a = T::new(10, 4);
+        a.feed(b"abcdefghijX\x08\x1b[X\x1b[1;10H\x1b[Kj\x1b7\x1b[4;1H");
+        let b = a.copy();
+        assert_same(&a, &b);
+        assert!(b.term.grid[Line(1)][Column(0)].is_empty());
+    }
+
+    #[test]
+    fn shell_integration_in_compressed_history_stays() {
+        // Commands that printed nothing: only the flag on their prompt's
+        // row says they ran, which compressing must keep.
+        let mut a = T::new(20, 4);
+        for i in 0..40 {
+            a.feed(
+                format!("\x1b]133;A\x07$ \x1b]133;B\x07cd {i}\r\n\x1b]133;C\x07\x1b]133;D;0\x07")
+                    .as_bytes(),
+            );
+        }
+        a.feed(b"\x1b]133;A\x07$ ");
+        let before = a.shell();
+        assert!(before.0.iter().filter(|row| row.2).count() >= 40);
+        a.term.compress_history(None);
+        assert!(a.term.history_memory().compressed_rows > 0);
+        assert_eq!(a.shell(), before);
+        let b = a.copy();
+        assert_eq!(a.shell(), b.shell());
+    }
+
     #[test]
     fn prompt_marks_in_compressed_history_come_along() {
         let mut a = T::new(20, 4);
@@ -3528,6 +4046,127 @@ mod snapshot_tests {
         }
     }
 
+    /// The first row of the prompt at or above `line` on `g`, as
+    /// `prompt_start_at_or_above` finds it.
+    fn prompt_start(g: &Grid<Square>, line: i32) -> Option<i32> {
+        let top = -(g.history_size() as i32);
+        let mark = |line: i32| g[Line(line)].semantic_prompt;
+        let mut line = line;
+        while line >= top && mark(line) == SemanticPrompt::None {
+            line -= 1;
+        }
+        if line < top {
+            return None;
+        }
+        if mark(line) == SemanticPrompt::PromptContinuation {
+            while line > top && mark(line - 1) == SemanticPrompt::PromptContinuation {
+                line -= 1;
+            }
+            if line > top && mark(line - 1) == SemanticPrompt::Prompt {
+                line -= 1;
+            }
+        }
+        Some(line)
+    }
+
+    /// Shell integration state a snapshot can't give a client (see the
+    /// module docs), on either screen:
+    /// - prompt content on a row with no mark, in its cells or where the
+    ///   cursor is: only a mark (`P`) turns the client to prompt content;
+    /// - a mark with no prompt seen: input (`B`) carried over a line feed
+    ///   marks the next row, where a copy's mark takes a `P`;
+    /// - a wide character of prompt first on a row wrapped onto from one
+    ///   with no mark (its `P` comes after the cell, which a rewrite would
+    ///   split from the blank it left above);
+    /// - a row flagged as having run a command that its `C` can't reach:
+    ///   not the first row of its prompt, or one with no prompt or input
+    ///   left on it (a `C` there takes the row's mark, then flags the
+    ///   prompt above);
+    /// - a command running whose `C`, written where the cursor is, would
+    ///   flag a prompt that didn't run it or take the cursor row's mark.
+    /// - a wide character's second half holding other content than it (a
+    ///   cluster widened by what joined it later), which a copy writes as
+    ///   one;
+    /// - any of it on a screen one column wide, where the client's cursor
+    ///   is always on the first column, where a `C` takes the row's mark.
+    fn beyond_shell_integration(t: &T) -> bool {
+        let mut grids = vec![&t.term.grid];
+        if t.term.mode().contains(Mode::ALT_SCREEN) {
+            grids.push(&t.term.inactive_grid);
+        }
+        let running = t.term.command_started_at.is_some();
+        if t.term.columns() == 1 {
+            return true;
+        }
+        grids.into_iter().any(|g| {
+            let top = -(g.history_size() as i32);
+            let unmarked =
+                |line: i32| g[Line(line)].semantic_prompt == SemanticPrompt::None;
+            let has = |line: i32, content: SemanticContent| {
+                g[Line(line)][..]
+                    .iter()
+                    .any(|c| c.semantic_content() == content)
+            };
+            let output_only = |line: i32| {
+                !has(line, SemanticContent::Prompt) && !has(line, SemanticContent::Input)
+            };
+            let cursor = g.cursor.pos;
+            if g.semantic.content == SemanticContent::Prompt && unmarked(cursor.row.0) {
+                return true;
+            }
+            // (Each screen's state is finished with that `C`.)
+            if running {
+                let flagged = prompt_start(g, cursor.row.0)
+                    .is_none_or(|start| g[Line(start)].command_start);
+                let takes_mark = !unmarked(cursor.row.0)
+                    && (cursor.col.0 == 0 || output_only(cursor.row.0));
+                if !flagged || takes_mark {
+                    return true;
+                }
+            }
+            (top..g.screen_lines() as i32).any(|line| {
+                let first = g[Line(line)][Column(0)];
+                (unmarked(line) && has(line, SemanticContent::Prompt))
+                    || (!g.semantic.seen && !unmarked(line))
+                    || (line > top
+                        && unmarked(line - 1)
+                        && first.is_wide()
+                        && first.semantic_content() == SemanticContent::Prompt)
+                    || (g[Line(line)].command_start
+                        && (output_only(line) || prompt_start(g, line) != Some(line)))
+                    || {
+                        let row = &g[Line(line)][..];
+                        (1..row.len()).any(|col| {
+                            row[col].is_spacer()
+                                && row[col - 1].is_wide()
+                                && row[col].semantic_content()
+                                    != row[col - 1].semantic_content()
+                        })
+                    }
+            })
+        })
+    }
+
+    fn shell_difference(a: &T, b: &T, seed: usize, when: &str, input: &str) {
+        let (sa, sb) = (a.shell(), b.shell());
+        if sa == sb {
+            return;
+        }
+        let row = sa.0.iter().zip(&sb.0).position(|(x, y)| x != y);
+        let top = -(a.term.grid.history_size() as i32);
+        panic!(
+            "seed {seed}{when} ({}x{}): shell integration differs at row {:?}: {:?} vs {:?}\nstate {:?} vs {:?}, clock {} vs {}\noutput {:?} vs {:?}\nrows a: {:?}\nrows b: {:?}\ncursor {:?}\ninput: {input:?}\nsnapshot: {:?}",
+            a.term.columns(),
+            a.term.screen_lines(),
+            row.map(|r| r as i32 + top),
+            row.map(|r| &sa.0[r]),
+            row.map(|r| &sb.0[r]),
+            sa.1, sb.1, sa.2, sb.2, sa.3, sb.3,
+            sa.0, sb.0, a.cursor(),
+            String::from_utf8_lossy(&a.term.snapshot_formatted())
+        );
+    }
+
     #[test]
     fn random_terminals_round_trip() {
         let tokens: &[&str] = &[
@@ -3588,6 +4227,13 @@ mod snapshot_tests {
             "\x1b[<u",
             "\x1b[?25l",
             "\x1b[6 q",
+            "\x1b]133;A\x07$ ",
+            "\x1b]133;B\x07",
+            "\x1b]133;I\x07",
+            "\x1b]133;C\x07",
+            "\x1b]133;D;0\x07",
+            "\x1b]133;P;k=s\x07> ",
+            "\x1b]133;N\x07",
         ];
         // Same input after the copy too: a short tail of plain tokens.
         let tail: &[&str] = &["Z", "\r\n", "ab", "\x1b[?1049l", "\x1b8", "q", "\t"];
@@ -3703,6 +4349,11 @@ mod snapshot_tests {
             {
                 continue;
             }
+            // (After split characters: a copy's blank holds no output.)
+            let shell_carried = !beyond_shell_integration(&a);
+            if shell_carried {
+                shell_difference(&a, &b, seed, "", &input);
+            }
             // Insert mode (compared above) off for the tail: shifting cells
             // moves soft-wrap flags rio leaves on cells that are no longer
             // last in their row, invisible state a copy doesn't get.
@@ -3723,6 +4374,9 @@ mod snapshot_tests {
                 &input,
             );
             assert_eq!(a.cursor(), b.cursor(), "seed {seed}: cursor after the tail");
+            if shell_carried {
+                shell_difference(&a, &b, seed, " after the tail", &input);
+            }
         }
     }
 
@@ -3730,7 +4384,7 @@ mod snapshot_tests {
     fn a_fresh_terminal_is_almost_nothing() {
         let a = T::new(20, 4);
         let snap = String::from_utf8(a.term.snapshot_formatted()).unwrap();
-        assert_eq!(snap, "\x1b[0m\x1b[2J\x1b[H\x1b[3J\x1b[1;1H\x1b[?25h");
+        assert_eq!(snap, "\x1b[0m\x1b[H\x1b[J\x1b[3J\x1b[1;1H\x1b[?25h");
     }
 
     #[test]
@@ -4384,6 +5038,12 @@ mod snapshot_tests {
     #[test]
     fn random_checkpoints_resume_exactly() {
         let tokens: &[&str] = &[
+            "\x1b]133;A\x07$ ",
+            "\x1b]133;B\x07",
+            "\x1b]133;I\x07",
+            "\x1b]133;C\x07",
+            "\x1b]133;D;0\x07",
+            "\x1b]133;P;k=s\x07> ",
             "hello",
             "x",
             "1234567890123",
@@ -4538,6 +5198,10 @@ mod snapshot_tests {
                 "seed {seed} ({cols}x{rows}) at the checkpoint\ninput {input:?}\n{}",
                 diff(&sa, &sb)
             );
+            let shell_carried = !beyond_shell_integration(&a);
+            if shell_carried {
+                shell_difference(&a, &b, seed, " at the checkpoint", &input);
+            }
             input.push_str("\u{0}Q\u{0}");
             // (What joins a blank: a mark, a skin tone.)
             let mark = a.parser.preceding_char().is_some_and(|c| {
@@ -4557,6 +5221,9 @@ mod snapshot_tests {
                 "seed {seed} ({cols}x{rows}) after Q\ninput {input:?}\n{}",
                 diff(&sa, &sb)
             );
+            if shell_carried {
+                shell_difference(&a, &b, seed, " after Q", &input);
+            }
             compared += 1;
         }
         assert!(compared > 500, "{compared}");
