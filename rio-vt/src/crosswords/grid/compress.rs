@@ -49,6 +49,7 @@ struct RowMeta {
     has_extras: bool,
     has_styles: bool,
     semantic_prompt: SemanticPrompt,
+    command_start: bool,
 }
 
 /// One byte plane of a block's cells.
@@ -245,6 +246,7 @@ fn encode_with(rows: &[&Row<Square>], scratch: &mut Scratch) -> Block<Square> {
             has_extras: r.has_extras,
             has_styles: r.has_styles,
             semantic_prompt: r.semantic_prompt,
+            command_start: r.command_start,
         })
         .collect();
     Block {
@@ -442,6 +444,7 @@ fn decode_with(
                 has_extras: m.has_extras,
                 has_styles: m.has_styles,
                 semantic_prompt: m.semantic_prompt,
+                command_start: m.command_start,
                 // Read through a block, a row is always worth copying.
                 dirty: true,
                 packed: None,
