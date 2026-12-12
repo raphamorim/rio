@@ -1371,7 +1371,7 @@ impl<T: rio_backend::event::EventListener> ContextGrid<T> {
             &item.val
         } else {
             // This should never happen, but if it does, return the first context
-            tracing::error!("Current key {:?} not found in grid", self.current);
+            log::error!("Current key {:?} not found in grid", self.current);
             if let Some(root) = self.root {
                 if let Some(item) = self.inner.get(&root) {
                     return &item.val;
@@ -1388,7 +1388,7 @@ impl<T: rio_backend::event::EventListener> ContextGrid<T> {
 
         // Check if current key exists, if not try to fix it
         if !self.inner.contains_key(&current_key) {
-            tracing::error!("Current key {:?} not found in grid", current_key);
+            log::error!("Current key {:?} not found in grid", current_key);
             if let Some(root) = self.root {
                 self.current = root;
             } else if let Some(first_key) = self.inner.keys().next() {
@@ -1437,7 +1437,7 @@ impl<T: rio_backend::event::EventListener> ContextGrid<T> {
             };
             (&current_item.val, margin)
         } else {
-            tracing::error!("Current key {:?} not found in grid", self.current);
+            log::error!("Current key {:?} not found in grid", self.current);
             if let Some(root) = self.root {
                 if let Some(item) = self.inner.get(&root) {
                     return (&item.val, self.scaled_margin);
@@ -1497,7 +1497,7 @@ impl<T: rio_backend::event::EventListener> ContextGrid<T> {
                 unscaled_margin,
             )
         } else {
-            tracing::error!("Current key {:?} not found in grid", self.current);
+            log::error!("Current key {:?} not found in grid", self.current);
             ContextDimension::default()
         }
     }
@@ -1640,20 +1640,20 @@ impl<T: rio_backend::event::EventListener> ContextGrid<T> {
     #[must_use = "release the panel's images with RemovedPanel::release"]
     pub fn remove_current(&mut self) -> Option<RemovedPanel> {
         if self.inner.is_empty() {
-            tracing::error!("Attempted to remove from empty grid");
+            log::error!("Attempted to remove from empty grid");
             return None;
         }
 
         // Can't remove the last panel
         if self.inner.len() == 1 {
-            tracing::warn!("Cannot remove the last remaining context");
+            log::warn!("Cannot remove the last remaining context");
             return None;
         }
 
         let to_remove = self.current;
 
         let Some(item) = self.inner.get(&to_remove) else {
-            tracing::error!("Current key {:?} not found in grid", to_remove);
+            log::error!("Current key {:?} not found in grid", to_remove);
             return None;
         };
         let removed = RemovedPanel {

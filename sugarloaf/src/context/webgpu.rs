@@ -40,8 +40,8 @@ impl<'a> WgpuContext<'a> {
         instance_desc.backends = backend;
         let instance = wgpu::Instance::new(instance_desc);
 
-        tracing::info!("selected instance: {instance:?}");
-        tracing::info!("initializing the surface");
+        log::info!("selected instance: {instance:?}");
+        log::info!("initializing the surface");
 
         let surface: wgpu::Surface<'a> =
             instance.create_surface(sugarloaf_window).unwrap();
@@ -63,7 +63,7 @@ impl<'a> WgpuContext<'a> {
                 futures::executor::block_on(instance.enumerate_adapters(backend))
             {
                 let info = candidate.get_info();
-                tracing::info!("available adapter: {info:?}");
+                log::info!("available adapter: {info:?}");
                 let device_rank = match info.device_type {
                     wgpu::DeviceType::DiscreteGpu => 3,
                     wgpu::DeviceType::IntegratedGpu => 2,
@@ -152,7 +152,7 @@ impl<'a> WgpuContext<'a> {
             Some(preferred) => match request_device(&preferred) {
                 Ok((device, queue)) => (preferred, device, queue),
                 Err(err) => {
-                    tracing::warn!(
+                    log::warn!(
                         "alpha-capable adapter {:?} refused a device ({err}); \
                          falling back to the default adapter",
                         preferred.get_info()
@@ -171,7 +171,7 @@ impl<'a> WgpuContext<'a> {
         };
 
         let adapter_info = adapter.get_info();
-        tracing::info!("Selected adapter: {:?}", adapter_info);
+        log::info!("Selected adapter: {:?}", adapter_info);
 
         let surface_caps = surface.get_capabilities(&adapter);
 
@@ -231,8 +231,8 @@ impl<'a> WgpuContext<'a> {
 
         let max_texture_dimension_2d = device.limits().max_texture_dimension_2d;
 
-        tracing::info!("Configured colorspace: {:?}", renderer_config.colorspace);
-        tracing::info!("Surface format: {:?}", format);
+        log::info!("Configured colorspace: {:?}", renderer_config.colorspace);
+        log::info!("Surface format: {:?}", format);
 
         WgpuContext {
             device,
@@ -372,7 +372,7 @@ fn find_best_texture_format(
     // Prefer it explicitly if available
     if formats.contains(&wgpu::TextureFormat::Bgra8Unorm) {
         format = wgpu::TextureFormat::Bgra8Unorm;
-        tracing::info!(
+        log::info!(
             "Sugarloaf selected format: {format:?} from {:?} for colorspace {:?}",
             formats,
             colorspace
@@ -405,7 +405,7 @@ fn find_best_texture_format(
         final_formats.first().unwrap().clone_into(&mut format);
     }
 
-    tracing::info!(
+    log::info!(
         "Sugarloaf selected format: {format:?} from {:?} for colorspace {:?}",
         formats,
         colorspace

@@ -24,8 +24,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
+use log::{trace, warn};
 use smol_str::SmolStr;
-use tracing::{trace, warn};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::event::{ElementState, KeyEvent};

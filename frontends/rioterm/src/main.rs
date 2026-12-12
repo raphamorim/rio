@@ -13,6 +13,7 @@ mod global_hotkey;
 mod hints;
 mod ime;
 mod layout;
+mod logger;
 mod messenger;
 mod mouse;
 #[cfg(windows)]
@@ -26,15 +27,12 @@ mod shell_integration;
 mod watcher;
 
 use clap::Parser;
+use log::LevelFilter;
 use rio_backend::config::config_dir_path;
 use rio_backend::event::EventPayload;
 use rio_backend::{ansi, crosswords, event, performer, selection};
 use std::path::PathBuf;
 use std::str::FromStr;
-use tracing::level_filters::LevelFilter;
-use tracing_subscriber::{
-    self, layer::SubscriberExt, util::SubscriberInitExt, EnvFilter, Layer,
-};
 
 #[cfg(windows)]
 use windows_sys::Win32::System::Console::{
@@ -58,9 +56,7 @@ pub fn setup_environment_variables(config: &rio_backend::config::Config) {
             (false, false) => "xterm-256color",
         };
 
-        let span = tracing::span!(tracing::Level::INFO, "setup_environment_variables");
-        let _guard = span.enter();
-        tracing::info!("terminfo: {terminfo}");
+        log::info!("terminfo: {terminfo}");
         std::env::set_var("TERM", terminfo);
     }
 
@@ -91,7 +87,7 @@ fn setup_logs_by_filter_level(
     log_level: &str,
     log_file: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut filter_level = LevelFilter::from_str(log_level).unwrap_or(LevelFilter::OFF);
+    let mut filter_level = LevelFilter::from_str(log_level).unwrap_or(LevelFilter::Off);
 
     if let Ok(data) = std::env::var(LOG_LEVEL_ENV) {
         if !data.is_empty() {
@@ -99,36 +95,19 @@ fn setup_logs_by_filter_level(
         }
     }
 
-    let env_filter = EnvFilter::builder().with_default_directive(filter_level.into());
-    let stdout_subscriber = tracing_subscriber::fmt::layer()
-        .with_writer(std::io::stdout)
-        .with_ansi(true)
-        .with_filter(env_filter.parse("")?);
-    let subscriber = tracing_subscriber::registry().with(stdout_subscriber);
-
     let mut log_file_path = PathBuf::new();
+    let mut file = None;
     if log_file {
         let log_dir_path = config_dir_path().join("log");
         log_file_path = log_dir_path.join("rio.log");
         std::fs::create_dir_all(&log_dir_path)?;
-        let log_file = std::fs::File::create(&log_file_path)?;
-        let file_subscriber = tracing_subscriber::fmt::layer()
-            .with_file(true)
-            .with_line_number(true)
-            .with_writer(log_file)
-            .with_target(false)
-            .with_ansi(false)
-            .with_filter(env_filter.parse("")?);
-        subscriber.with(file_subscriber).init();
-    } else {
-        subscriber.init();
+        file = Some(std::fs::File::create(&log_file_path)?);
     }
+    logger::init(filter_level, file)?;
 
-    let span = tracing::span!(tracing::Level::INFO, "logger");
-    let _guard = span.enter();
-    tracing::info!("logging level: {log_level}");
+    log::info!("logging level: {log_level}");
     if log_file {
-        tracing::info!("logging to a file: {}", log_file_path.display());
+        log::info!("logging to a file: {}", log_file_path.display());
     }
     Ok(())
 }

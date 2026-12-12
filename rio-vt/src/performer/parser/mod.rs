@@ -863,7 +863,7 @@ impl Parser {
 
     fn osc_end<P: Perform>(&mut self, performer: &mut P, byte: u8) {
         if self.osc_raw.overflowed {
-            tracing::warn!("discarding OSC sequence over {MAX_OSC_BYTES} bytes");
+            log::warn!("discarding OSC sequence over {MAX_OSC_BYTES} bytes");
         } else {
             self.push_osc_param();
             self.osc_dispatch(performer, byte);

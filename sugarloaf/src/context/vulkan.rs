@@ -262,11 +262,11 @@ impl VulkanContext {
         // false, matching the conservative default.
         let supports_f16 = false;
 
-        tracing::info!(
+        log::info!(
             "Vulkan device created: {}",
             physical_device_name(&instance, physical_device)
         );
-        tracing::info!(
+        log::info!(
             "Swapchain: {:?} {}x{} ({} images)",
             swapchain_format,
             swapchain_extent.width,
@@ -852,7 +852,7 @@ fn log_memory_heap_choice(instance: &Instance, physical_device: vk::PhysicalDevi
     if let Some(idx) = host_visible {
         let flags = props.memory_types[idx as usize].property_flags;
         let bar = flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL);
-        tracing::info!(
+        log::info!(
             "Vulkan host-visible memory: type {} flags={:?} ({})",
             idx,
             flags,
@@ -864,7 +864,7 @@ fn log_memory_heap_choice(instance: &Instance, physical_device: vk::PhysicalDevi
         );
     }
     if let Some(idx) = device_local {
-        tracing::info!(
+        log::info!(
             "Vulkan device-local memory: type {} flags={:?}",
             idx,
             props.memory_types[idx as usize].property_flags
@@ -1067,7 +1067,7 @@ fn create_pipeline_cache(device: &Device) -> vk::PipelineCache {
         .and_then(|p| std::fs::read(&p).ok())
         .unwrap_or_default();
     if !initial_data.is_empty() {
-        tracing::info!("loaded Vulkan pipeline cache: {} bytes", initial_data.len());
+        log::info!("loaded Vulkan pipeline cache: {} bytes", initial_data.len());
     }
     let info = vk::PipelineCacheCreateInfo::default().initial_data(&initial_data);
     unsafe {
@@ -1084,7 +1084,7 @@ fn save_pipeline_cache(device: &Device, cache: vk::PipelineCache) {
     let data = match unsafe { device.get_pipeline_cache_data(cache) } {
         Ok(d) => d,
         Err(e) => {
-            tracing::warn!("get_pipeline_cache_data failed: {:?}", e);
+            log::warn!("get_pipeline_cache_data failed: {:?}", e);
             return;
         }
     };
@@ -1093,14 +1093,14 @@ fn save_pipeline_cache(device: &Device, cache: vk::PipelineCache) {
     }
     if let Some(parent) = path.parent() {
         if let Err(e) = std::fs::create_dir_all(parent) {
-            tracing::warn!("pipeline cache mkdir {:?} failed: {}", parent, e);
+            log::warn!("pipeline cache mkdir {:?} failed: {}", parent, e);
             return;
         }
     }
     if let Err(e) = std::fs::write(&path, &data) {
-        tracing::warn!("pipeline cache write {:?} failed: {}", path, e);
+        log::warn!("pipeline cache write {:?} failed: {}", path, e);
     } else {
-        tracing::info!(
+        log::info!(
             "saved Vulkan pipeline cache: {} bytes → {:?}",
             data.len(),
             path
@@ -1149,7 +1149,7 @@ fn create_instance(
             extensions.push(ash::ext::debug_utils::NAME.as_ptr());
             vec![validation_layer_name.as_ptr()]
         } else {
-            tracing::warn!(
+            log::warn!(
                 "RIO_VULKAN_VALIDATION set but VK_LAYER_KHRONOS_validation \
                  not available — install `vulkan-validationlayers` (Debian) \
                  / `vulkan-validation-layers` (Arch) to enable it"
@@ -1206,7 +1206,7 @@ fn create_debug_messenger(entry: &Entry, instance: &Instance) -> Option<DebugMes
 
     let handle = unsafe { loader.create_debug_utils_messenger(&info, None) }
         .expect("create_debug_utils_messenger");
-    tracing::info!("Vulkan validation layers active");
+    log::info!("Vulkan validation layers active");
     Some(DebugMessenger { loader, handle })
 }
 
@@ -1230,13 +1230,13 @@ unsafe extern "system" fn debug_callback(
         "general"
     };
     if severity.contains(vk::DebugUtilsMessageSeverityFlagsEXT::ERROR) {
-        tracing::error!("vk[{}] {}", kind, message);
+        log::error!("vk[{}] {}", kind, message);
     } else if severity.contains(vk::DebugUtilsMessageSeverityFlagsEXT::WARNING) {
-        tracing::warn!("vk[{}] {}", kind, message);
+        log::warn!("vk[{}] {}", kind, message);
     } else if severity.contains(vk::DebugUtilsMessageSeverityFlagsEXT::INFO) {
-        tracing::info!("vk[{}] {}", kind, message);
+        log::info!("vk[{}] {}", kind, message);
     } else {
-        tracing::debug!("vk[{}] {}", kind, message);
+        log::debug!("vk[{}] {}", kind, message);
     }
     vk::FALSE
 }

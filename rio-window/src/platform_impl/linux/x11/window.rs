@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::{cmp, env};
 
-use tracing::{debug, info, warn};
+use log::{debug, info, warn};
 use x11rb::connection::Connection;
 use x11rb::properties::{WmHints, WmSizeHints, WmSizeHintsSpecification};
 use x11rb::protocol::shape::SK;
@@ -1622,7 +1622,7 @@ impl UnownedWindow {
                 {
                     if let Err(err) = self.xconn.set_cursor_icon(self.xwindow, Some(icon))
                     {
-                        tracing::error!("failed to set cursor icon: {err}");
+                        log::error!("failed to set cursor icon: {err}");
                     }
                 }
             }
@@ -1633,7 +1633,7 @@ impl UnownedWindow {
                 if *self.cursor_visible.lock().unwrap() {
                     if let Err(err) = self.xconn.set_custom_cursor(self.xwindow, &cursor)
                     {
-                        tracing::error!("failed to set window icon: {err}");
+                        log::error!("failed to set window icon: {err}");
                     }
                 }
 
@@ -1643,7 +1643,7 @@ impl UnownedWindow {
             Cursor::Custom(RootCustomCursor {
                 inner: PlatformCustomCursor::Wayland(_),
             }) => {
-                tracing::error!("passed a Wayland cursor to X11 backend")
+                log::error!("passed a Wayland cursor to X11 backend")
             }
         }
     }
@@ -1751,7 +1751,7 @@ impl UnownedWindow {
         };
 
         if let Err(err) = result {
-            tracing::error!("failed to set cursor icon: {err}");
+            log::error!("failed to set cursor icon: {err}");
         }
     }
 
@@ -1946,7 +1946,7 @@ impl UnownedWindow {
                 )
                 .expect_then_ignore_error("Failed to send client message");
             if let Err(e) = self.xconn.flush_requests() {
-                tracing::error!(
+                log::error!(
                     "`flush` returned an error when focusing the window. Error was: {}",
                     e
                 );

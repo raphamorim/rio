@@ -105,17 +105,17 @@ impl MetalContext {
                 let _: () = msg_send![layer_obj, setColorspace: cs_ptr];
                 let applied: *mut Object = msg_send![layer_obj, colorspace];
                 if applied.is_null() {
-                    tracing::warn!(
+                    log::warn!(
                         "CAMetalLayer.colorspace setter returned null — \
                          rendering will stay in the default sRGB colorspace"
                     );
                 } else {
-                    tracing::info!("CAMetalLayer colorspace set to Display P3");
+                    log::info!("CAMetalLayer colorspace set to Display P3");
                 }
                 std::mem::forget(cs);
             }
         } else {
-            tracing::warn!("Failed to create Display P3 CGColorSpace");
+            log::warn!("Failed to create Display P3 CGColorSpace");
         }
         // Default to opaque so the macOS compositor can take its
         // fast path on windows without configured transparency. The
@@ -167,7 +167,7 @@ impl MetalContext {
         // Check for f16 support (Metal generally supports it on modern hardware)
         let supports_f16 = device.supports_family(MTLGPUFamily::Apple1);
 
-        tracing::info!("Metal device created: {:?}", device.name());
+        log::info!("Metal device created: {:?}", device.name());
 
         MetalContext {
             device,

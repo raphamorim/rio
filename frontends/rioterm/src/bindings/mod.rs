@@ -1019,11 +1019,11 @@ pub fn config_key_bindings(
                 // This ensures user bindings always take precedence and prevents conflicts
                 bindings.retain(|b| !b.triggers_match(&key_binding));
 
-                tracing::info!("added a new key_binding: {:?}", key_binding);
+                log::info!("added a new key_binding: {:?}", key_binding);
                 bindings.push(key_binding)
             }
             Err(err_message) => {
-                tracing::error!("error loading a key binding: {:?}", err_message);
+                log::error!("error loading a key binding: {:?}", err_message);
             }
         }
     }
@@ -1075,10 +1075,7 @@ pub fn create_hint_bindings(
                 "f11" => (Key::Named(F11), KeyLocation::Standard),
                 "f12" => (Key::Named(F12), KeyLocation::Standard),
                 _ => {
-                    tracing::warn!(
-                        "Unknown key '{}' in hint binding",
-                        binding_config.key
-                    );
+                    log::warn!("Unknown key '{}' in hint binding", binding_config.key);
                     continue;
                 }
             };
@@ -1092,7 +1089,7 @@ pub fn create_hint_bindings(
                     "alt" | "option" => mods |= ModifiersState::ALT,
                     "super" | "cmd" | "command" => mods |= ModifiersState::SUPER,
                     _ => {
-                        tracing::warn!("Unknown modifier '{}' in hint binding", mod_str);
+                        log::warn!("Unknown modifier '{}' in hint binding", mod_str);
                     }
                 }
             }

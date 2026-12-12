@@ -30,7 +30,7 @@ impl Mul<f32> for ColorRgb {
             b: (f32::from(self.b) * rhs).clamp(0.0, 255.0) as u8,
         };
 
-        tracing::trace!(
+        log::trace!(
             "Scaling ColorRgb by {} from {:?} to {:?}",
             rhs,
             self,

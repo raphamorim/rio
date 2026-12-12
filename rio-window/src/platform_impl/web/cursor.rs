@@ -308,7 +308,7 @@ impl CursorHandler {
                         };
                     }
                     ImageState::Failed(error) => {
-                        tracing::error!(
+                        log::error!(
                             "trying to load custom cursor that has failed to load: {error}"
                         )
                     }
@@ -424,7 +424,7 @@ impl Inner {
                 self.set_style();
             }
             ImageState::Failed(error) => {
-                tracing::error!("custom cursor failed to load: {error}");
+                log::error!("custom cursor failed to load: {error}");
                 self.cursor = previous.into()
             }
             ImageState::Loading { .. } => unreachable!("notified without being ready"),

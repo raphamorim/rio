@@ -189,7 +189,7 @@ declare_class!(
 
             // Stop the display link before closing
             if let Err(e) = self.stop_display_link() {
-                tracing::warn!("Failed to stop display link: {}", e);
+                log::warn!("Failed to stop display link: {}", e);
             }
 
             // `setDelegate:` retains the previous value and then autoreleases it
@@ -390,12 +390,12 @@ declare_class!(
             // Manage display link based on window visibility for power efficiency
             if visible {
                 if let Err(e) = self.start_display_link() {
-                    tracing::warn!("Failed to start display link when window became visible: {}", e);
+                    log::warn!("Failed to start display link when window became visible: {}", e);
                 }
                 // Reapply traffic light positioning when window becomes visible
                 self.move_traffic_light();
             } else if let Err(e) = self.stop_display_link() {
-                tracing::warn!("Failed to stop display link when window became occluded: {}", e);
+                log::warn!("Failed to stop display link when window became occluded: {}", e);
             }
 
             self.queue_event(WindowEvent::Occluded(!visible));
@@ -413,18 +413,18 @@ declare_class!(
 
             // Reinitialize display link for the new screen to ensure proper VSync timing
             // This is crucial for multi-display setups with different refresh rates
-            tracing::info!("Window moved to different screen, reinitializing display link");
+            log::info!("Window moved to different screen, reinitializing display link");
             if let Err(e) = self.stop_display_link() {
-                tracing::warn!("Failed to stop display link before screen change: {}", e);
+                log::warn!("Failed to stop display link before screen change: {}", e);
             }
 
             // Reinitialize with new display
             if let Err(e) = self.setup_display_link() {
-                tracing::warn!("Failed to setup display link for new screen: {}", e);
+                log::warn!("Failed to setup display link for new screen: {}", e);
             } else if let Err(e) = self.start_display_link() {
-                tracing::warn!("Failed to start display link for new screen: {}", e);
+                log::warn!("Failed to start display link for new screen: {}", e);
             } else {
-                tracing::info!("Display link reinitialized for new screen");
+                log::info!("Display link reinitialized for new screen");
             }
 
             // The new screen may carry a different backing scale, and
@@ -1031,10 +1031,10 @@ impl WindowDelegate {
                     self.set_cgs_blur_radius(0);
                     self.install_or_update_glass(blur);
                 } else {
-                    tracing::warn!(
-                        requested = ?blur,
+                    log::warn!(
                         "macOS liquid-glass requires NSGlassEffectView (macOS 26+). \
-                         Falling back to the standard system backdrop blur."
+                         Falling back to the standard system backdrop blur. \
+                         requested: {blur:?}"
                     );
                     self.uninstall_glass();
                     self.set_cgs_blur_radius(80);
@@ -1092,7 +1092,7 @@ impl WindowDelegate {
             // — `setContentView` runs at window creation before
             // `set_blur`.
             let Some(view) = window.contentView() else {
-                tracing::warn!("set_blur(glass) with no contentView; skipping install");
+                log::warn!("set_blur(glass) with no contentView; skipping install");
                 return;
             };
             // Order matters for retain counts: the Retained<NSView>
@@ -1212,7 +1212,7 @@ impl WindowDelegate {
         // The display link will handle the actual redraw on next VSync
         self.ivars().needs_redraw.set(true);
         self.ensure_display_link_running();
-        tracing::trace!("Window {:?} marked as needing redraw", self.id());
+        log::trace!("Window {:?} marked as needing redraw", self.id());
     }
 
     fn ensure_display_link_running(&self) {
@@ -1234,17 +1234,17 @@ impl WindowDelegate {
         }
         self.ivars().idle_vsync_ticks.set(0);
         if let Err(e) = self.start_display_link() {
-            tracing::warn!("Failed to restart idle display link: {}", e);
+            log::warn!("Failed to restart idle display link: {}", e);
         }
     }
 
     pub fn initialize_display_link(&self) {
         if let Err(e) = self.setup_display_link() {
-            tracing::warn!("Failed to setup display link: {}", e);
+            log::warn!("Failed to setup display link: {}", e);
         } else if let Err(e) = self.start_display_link() {
-            tracing::warn!("Failed to start display link: {}", e);
+            log::warn!("Failed to start display link: {}", e);
         } else {
-            tracing::info!(
+            log::info!(
                 "Display link initialized successfully for window {:?}",
                 self.id()
             );
@@ -2139,9 +2139,9 @@ fn restore_and_release_display(monitor: &MonitorHandle) {
             );
         };
     } else {
-        tracing::warn!(
-            monitor = monitor.name(),
-            "Tried to restore exclusive fullscreen on a monitor that is no longer available"
+        log::warn!(
+            "Tried to restore exclusive fullscreen on a monitor that is no longer available: {:?}",
+            monitor.name()
         );
     }
 }
@@ -2433,10 +2433,7 @@ pub fn appearance_to_theme(appearance: &NSAppearance) -> Theme {
             Theme::Light
         }
     } else {
-        tracing::warn!(
-            ?appearance,
-            "failed to determine the theme of the appearance"
-        );
+        log::warn!("failed to determine the theme of the appearance: {appearance:?}");
         // Default to light in this case
         Theme::Light
     }
@@ -2454,26 +2451,26 @@ fn configure_window_colorspace(
         // The colorspace will be applied at the Metal rendering level in sugarloaf
         // Here we ensure the window is properly configured for wide color support
 
-        tracing::info!(
+        log::info!(
             "Configured window {:?} for colorspace: {:?} (layer-backed view enabled)",
             unsafe { window.windowNumber() },
             colorspace
         );
     } else {
-        tracing::warn!("Window has no content view for colorspace configuration");
+        log::warn!("Window has no content view for colorspace configuration");
     }
 }
 
 impl DisplayLinkSupport for WindowDelegate {
     fn setup_display_link(&self) -> Result<(), &'static str> {
-        tracing::info!("Setting up display link for window {:?}", self.id());
+        log::info!("Setting up display link for window {:?}", self.id());
 
         // Get the display ID for the current monitor
         let display_id = match self.current_monitor_inner() {
             Some(monitor) => {
                 // Get the actual display ID from the monitor
                 let display_id = monitor.native_identifier();
-                tracing::info!(
+                log::info!(
                     "Using display ID {} from current monitor for window {:?}",
                     display_id,
                     self.id()
@@ -2481,7 +2478,7 @@ impl DisplayLinkSupport for WindowDelegate {
                 display_id
             }
             None => {
-                tracing::warn!("Could not get current monitor, using main display");
+                log::warn!("Could not get current monitor, using main display");
                 use core_graphics::display::CGDisplay;
                 CGDisplay::main().id
             }
@@ -2517,10 +2514,7 @@ impl DisplayLinkSupport for WindowDelegate {
                             .app_delegate
                             .handle_redraw(user_data.window_id);
 
-                        tracing::trace!(
-                            "VSync redraw triggered {:?}",
-                            user_data.window_id,
-                        );
+                        log::trace!("VSync redraw triggered {:?}", user_data.window_id,);
                     } else if window_delegate.should_present_after_input() {
                         window_delegate.ivars().idle_vsync_ticks.set(0);
                     } else {
@@ -2529,9 +2523,9 @@ impl DisplayLinkSupport for WindowDelegate {
                         if ticks >= IDLE_VSYNC_STOP_TICKS {
                             window_delegate.ivars().idle_vsync_ticks.set(0);
                             if let Err(e) = window_delegate.stop_display_link() {
-                                tracing::warn!("Failed to idle-stop display link: {}", e);
+                                log::warn!("Failed to idle-stop display link: {}", e);
                             } else {
-                                tracing::trace!(
+                                log::trace!(
                                     "Display link idle-stopped for window {:?}",
                                     user_data.window_id
                                 );
@@ -2539,7 +2533,7 @@ impl DisplayLinkSupport for WindowDelegate {
                         }
                     }
                 } else {
-                    tracing::warn!(
+                    log::warn!(
                         "VSync callback could not get window delegate from view for window {:?}",
                         user_data.window_id
                     );

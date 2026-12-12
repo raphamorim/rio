@@ -178,13 +178,13 @@ impl Application<'_> {
             {
                 std::thread::spawn(|| {
                     if let Err(e) = play_bell_sound() {
-                        tracing::warn!("Failed to play bell sound: {}", e);
+                        log::warn!("Failed to play bell sound: {}", e);
                     }
                 });
             }
             #[cfg(not(feature = "audio"))]
             {
-                tracing::debug!("Audio bell requested but audio feature is not enabled");
+                log::debug!("Audio bell requested but audio feature is not enabled");
             }
         }
     }
@@ -486,7 +486,7 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
             self.setup_quake_hotkey();
         }
 
-        tracing::info!("Initialisation complete");
+        log::info!("Initialisation complete");
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: EventPayload) {
@@ -2671,7 +2671,7 @@ where
                 }
             }
         },
-        |err| tracing::error!("Audio stream error: {}", err),
+        |err| log::error!("Audio stream error: {}", err),
         None,
     )?;
 

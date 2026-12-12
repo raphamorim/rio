@@ -1680,7 +1680,7 @@ impl Renderer {
         self.image_textures.clear();
         self.image_texture_bytes = 0;
         self.image_draws.clear();
-        tracing::info!("Renderer atlas cleared");
+        log::info!("Renderer atlas cleared");
     }
 
     #[inline]
@@ -1945,7 +1945,7 @@ impl Renderer {
                 // (one per placeholder cell with its own source rect).
                 const MAX_IMAGE_INSTANCES: usize = 1024;
                 if image_draws.len() > MAX_IMAGE_INSTANCES {
-                    tracing::warn!(
+                    log::warn!(
                         "image_draws ({}) exceeds vertex buffer capacity ({}); \
                          extra placements will not render this frame",
                         image_draws.len(),
@@ -2187,7 +2187,7 @@ impl Renderer {
                 // yet. The frame's damage was already consumed upstream, so
                 // record the drop for the embedder to schedule a retry —
                 // otherwise the content is lost until unrelated damage.
-                tracing::error!("Metal surface error: {}", e);
+                log::error!("Metal surface error: {}", e);
                 self.frame_dropped = true;
                 return;
             }
@@ -2377,7 +2377,7 @@ impl Renderer {
                 let mut pool = brush.instance_buffer_pool.lock();
                 let prev = pool.buffer_size();
                 if !pool.grow() {
-                    tracing::error!(
+                    log::error!(
                         "instance buffer would exceed cap (current {} bytes); \
                          dropping frame",
                         prev
@@ -2394,7 +2394,7 @@ impl Renderer {
                     crate::grid::metal::release_frame_permit(&self.metal_frame_permits);
                     return;
                 }
-                tracing::info!(
+                log::info!(
                     "instance buffer grew {} → {} bytes",
                     prev,
                     pool.buffer_size()
