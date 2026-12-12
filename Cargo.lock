@@ -3910,7 +3910,6 @@ dependencies = [
  "base64",
  "dirs",
  "onig",
- "regex",
  "rio-graphics",
  "rio-vt",
  "rio-window",
