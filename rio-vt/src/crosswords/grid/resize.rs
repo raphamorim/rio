@@ -2,6 +2,7 @@
 // https://github.com/alacritty/alacritty/blob/e35e5ad14fce8456afdd89f2b392b9924bb27471/alacritty_terminal/src/grid/resize.rs
 // which is licensed under Apache 2.0 license.
 
+use crate::crosswords::grid::row::SemanticPrompt;
 use crate::crosswords::grid::{Dimensions, Grid, ReflowRemap};
 use crate::crosswords::pos::{Boundary, Column, Line};
 use crate::crosswords::square::{Square, Wide};
@@ -175,6 +176,16 @@ impl Grid<Square> {
             if i < self.lines && last_is_history {
                 history_rows -= 1;
             }
+
+            if row.semantic_prompt != SemanticPrompt::None {
+                if row.semantic_prompt == SemanticPrompt::Prompt
+                    || last_row.semantic_prompt == SemanticPrompt::None
+                {
+                    last_row.semantic_prompt = row.semantic_prompt;
+                }
+                row.semantic_prompt = SemanticPrompt::PromptContinuation;
+            }
+            last_row.command_start |= mem::take(&mut row.command_start);
 
             // Remove wrap flag before appending additional cells.
             if let Some(cell) = last_row.last_mut() {
@@ -464,6 +475,9 @@ impl Grid<Square> {
         // iterations because a displaced wide char can travel in the
         // buffered tail into the next iteration's first push.
         let mut trackers: Vec<(usize, i64)> = Vec::new();
+        // Whether the row the buffered cells were cut from carries a
+        // prompt mark: the row they land on continues that prompt.
+        let mut buffered_marked = false;
 
         for (i, mut row) in rows.drain(..).enumerate().rev() {
             if remap.is_some() {
@@ -482,6 +496,9 @@ impl Grid<Square> {
                 cursor_in_buffered = false;
 
                 row.append_front(buffered);
+                if buffered_marked && row.semantic_prompt == SemanticPrompt::None {
+                    row.semantic_prompt = SemanticPrompt::PromptContinuation;
+                }
             }
 
             loop {
@@ -556,6 +573,9 @@ impl Grid<Square> {
                     }
                 }
 
+                // A row cut from a prompt's row continues that prompt,
+                // as it would have printed at this width (see `wrapline`).
+                let marked = row.semantic_prompt != SemanticPrompt::None;
                 new_raw.push(row);
                 if let Some(r) = remap.as_mut() {
                     // This push consumed `columns` cells of the
@@ -606,6 +626,7 @@ impl Grid<Square> {
 
                     // Add removed cells to start of next row.
                     buffered = Some(wrapped);
+                    buffered_marked = marked;
                     break;
                 } else {
                     // This push adds a row. With room below the cursor it
@@ -641,6 +662,9 @@ impl Grid<Square> {
                         wrapped.resize_with(columns, Square::default);
                     }
                     row = Row::from_vec(wrapped, occ);
+                    if marked {
+                        row.semantic_prompt = SemanticPrompt::PromptContinuation;
+                    }
 
                     if i < self.display_offset {
                         // Since we added a new line, rotate up the viewport.
