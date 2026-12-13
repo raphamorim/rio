@@ -12,7 +12,7 @@ authors = { workspace = true }
 libc = { workspace = true }
 dirs = "6.0.0"
 corcovado = { workspace = true }
-tracing = { workspace = true }
+log = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 signal-hook = "0.4.4"

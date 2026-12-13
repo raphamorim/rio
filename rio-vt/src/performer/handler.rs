@@ -7,8 +7,8 @@ use crate::config::colors::{AnsiColor, ColorRgb, NamedColor};
 use crate::crosswords::pos::{CharsetIndex, Column, Line, StandardCharset};
 use crate::crosswords::square::Hyperlink;
 use cursor_icon::CursorIcon;
+use log::{debug, warn};
 use rio_graphics::GraphicData;
-use tracing::{debug, warn};
 
 use crate::crosswords::attr::Attr;
 
@@ -1004,7 +1004,7 @@ impl<U: Handler> Perform for Performer<'_, U> {
     fn put(&mut self, byte: u8) {
         if self.handler.is_sixel_graphic_active() {
             if let Err(err) = self.handler.sixel_graphic_put(byte) {
-                tracing::warn!("Failed to parse Sixel data: {}", err);
+                log::warn!("Failed to parse Sixel data: {}", err);
                 self.handler.sixel_graphic_reset();
             }
         } else if self.state.xtgettcap_state.active {
@@ -1064,7 +1064,7 @@ impl<U: Handler> Perform for Performer<'_, U> {
                 }
                 buf.push_str("],");
             }
-            warn!("[unhandled osc_dispatch]: [{}] at line {}", &buf, line!());
+            warn!("[unhandled osc_dispatch]: [{}] at line {}", buf, line!());
         }
 
         if params.is_empty() || params[0].is_empty() {

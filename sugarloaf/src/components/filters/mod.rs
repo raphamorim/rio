@@ -33,7 +33,7 @@ impl FiltersBrush {
         if !usage_caps.contains(wgpu::TextureUsages::COPY_DST)
             || !usage_caps.contains(wgpu::TextureUsages::COPY_SRC)
         {
-            tracing::warn!("The selected backend does not support the filter chains!");
+            log::warn!("The selected backend does not support the filter chains!");
 
             return;
         }
@@ -42,7 +42,7 @@ impl FiltersBrush {
             let configured_filter = filter.to_lowercase();
             match configured_filter.as_str() {
                 "newpixiecrt" | "fubax_vr" => {
-                    tracing::debug!("Loading builtin filter {}", configured_filter);
+                    log::debug!("Loading builtin filter {}", configured_filter);
 
                     let builtin_filter = match configured_filter.as_str() {
                         "newpixiecrt" => builtin::newpixiecrt,
@@ -61,16 +61,16 @@ impl FiltersBrush {
                                 None,
                             ) {
                                 Ok(f) => self.filter_chains.push(f),
-                                Err(e) => tracing::error!("Failed to load builtin filter {}: {}", configured_filter, e),
+                                Err(e) => log::error!("Failed to load builtin filter {}: {}", configured_filter, e),
                             }
                         },
                         Err(e) => {
-                            tracing::error!("Failed to build shader preset from builtin filter {}: {}", configured_filter, e)
+                            log::error!("Failed to build shader preset from builtin filter {}: {}", configured_filter, e)
                         },
                     }
                 }
                 _ => {
-                    tracing::debug!("Loading filter {}", filter);
+                    log::debug!("Loading filter {}", filter);
 
                     match crate::components::filters::runtime::FilterChain::load_from_path(
                         filter,
@@ -81,7 +81,7 @@ impl FiltersBrush {
                     ) {
                         Ok(f) => self.filter_chains.push(f),
                         Err(e) => {
-                            tracing::error!("Failed to load filter {}: {}", filter, e)
+                            log::error!("Failed to load filter {}: {}", filter, e)
                         }
                     }
                 }
@@ -217,7 +217,7 @@ impl FiltersBrush {
                 None,
                 ctx,
             ) {
-                tracing::error!("Filter rendering failed: {err}");
+                log::error!("Filter rendering failed: {err}");
             }
         }
     }

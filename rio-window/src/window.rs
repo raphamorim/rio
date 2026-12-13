@@ -7,7 +7,7 @@ use std::fmt;
 /// preserved for backward compatibility. The macOS variants request
 /// the `NSGlassEffectView`-backed liquid-glass effect introduced in
 /// macOS 26 (Tahoe). Platforms that don't support a requested style
-/// degrade to `System` and emit a `tracing::warn` rather than failing.
+/// degrade to `System` and emit a `log::warn` rather than failing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BlurStyle {
     #[default]
@@ -510,8 +510,6 @@ impl Window {
     /// Returns an identifier unique to the window.
     #[inline]
     pub fn id(&self) -> WindowId {
-        let _span = tracing::debug_span!("rio_window::Window::id",).entered();
-
         self.window.maybe_wait_on_main(|w| WindowId(w.id()))
     }
 
@@ -578,8 +576,6 @@ impl Window {
     /// [`contentScaleFactor`]: https://developer.apple.com/documentation/uikit/uiview/1622657-contentscalefactor?language=objc
     #[inline]
     pub fn scale_factor(&self) -> f64 {
-        let _span = tracing::debug_span!("rio_window::Window::scale_factor",).entered();
-
         self.window.maybe_wait_on_main(|w| w.scale_factor())
     }
 
@@ -612,8 +608,6 @@ impl Window {
     /// [`WindowEvent::RedrawRequested`]: crate::event::WindowEvent::RedrawRequested
     #[inline]
     pub fn request_redraw(&self) {
-        let _span = tracing::debug_span!("rio_window::Window::request_redraw",).entered();
-
         self.window.maybe_queue_on_main(|w| w.request_redraw())
     }
 
@@ -650,9 +644,6 @@ impl Window {
     /// [`WindowEvent::RedrawRequested`]: crate::event::WindowEvent::RedrawRequested
     #[inline]
     pub fn pre_present_notify(&self) {
-        let _span =
-            tracing::debug_span!("rio_window::Window::pre_present_notify",).entered();
-
         self.window.maybe_queue_on_main(|w| w.pre_present_notify());
     }
 
@@ -669,9 +660,6 @@ impl Window {
     // at least, then this function should be provided through a platform specific
     // extension trait
     pub fn reset_dead_keys(&self) {
-        let _span =
-            tracing::debug_span!("rio_window::Window::reset_dead_keys",).entered();
-
         self.window.maybe_queue_on_main(|w| w.reset_dead_keys())
     }
 }
@@ -694,8 +682,6 @@ impl Window {
     /// [safe area]: https://developer.apple.com/documentation/uikit/uiview/2891103-safeareainsets?language=objc
     #[inline]
     pub fn inner_position(&self) -> Result<PhysicalPosition<i32>, NotSupportedError> {
-        let _span = tracing::debug_span!("rio_window::Window::inner_position",).entered();
-
         self.window.maybe_wait_on_main(|w| w.inner_position())
     }
 
@@ -717,8 +703,6 @@ impl Window {
     /// - **Android / Wayland:** Always returns [`NotSupportedError`].
     #[inline]
     pub fn outer_position(&self) -> Result<PhysicalPosition<i32>, NotSupportedError> {
-        let _span = tracing::debug_span!("rio_window::Window::outer_position",).entered();
-
         self.window.maybe_wait_on_main(|w| w.outer_position())
     }
 
@@ -751,12 +735,6 @@ impl Window {
     #[inline]
     pub fn set_outer_position<P: Into<Position>>(&self, position: P) {
         let position = position.into();
-        let _span = tracing::debug_span!(
-            "rio_window::Window::set_outer_position",
-            position = ?position
-        )
-        .entered();
-
         self.window
             .maybe_queue_on_main(move |w| w.set_outer_position(position))
     }
@@ -775,8 +753,6 @@ impl Window {
     /// [`transform`]: https://developer.mozilla.org/en-US/docs/Web/CSS/transform
     #[inline]
     pub fn inner_size(&self) -> PhysicalSize<u32> {
-        let _span = tracing::debug_span!("rio_window::Window::inner_size",).entered();
-
         self.window.maybe_wait_on_main(|w| w.inner_size())
     }
 
@@ -821,11 +797,6 @@ impl Window {
         size: S,
     ) -> Option<PhysicalSize<u32>> {
         let size = size.into();
-        let _span = tracing::debug_span!(
-            "rio_window::Window::request_inner_size",
-            size = ?size
-        )
-        .entered();
         self.window
             .maybe_wait_on_main(|w| w.request_inner_size(size))
     }
@@ -843,7 +814,6 @@ impl Window {
     ///   [`Window::inner_size`]._
     #[inline]
     pub fn outer_size(&self) -> PhysicalSize<u32> {
-        let _span = tracing::debug_span!("rio_window::Window::outer_size",).entered();
         self.window.maybe_wait_on_main(|w| w.outer_size())
     }
 
@@ -867,11 +837,6 @@ impl Window {
     #[inline]
     pub fn set_min_inner_size<S: Into<Size>>(&self, min_size: Option<S>) {
         let min_size = min_size.map(|s| s.into());
-        let _span = tracing::debug_span!(
-            "rio_window::Window::set_min_inner_size",
-            min_size = ?min_size
-        )
-        .entered();
         self.window
             .maybe_queue_on_main(move |w| w.set_min_inner_size(min_size))
     }
@@ -896,11 +861,6 @@ impl Window {
     #[inline]
     pub fn set_max_inner_size<S: Into<Size>>(&self, max_size: Option<S>) {
         let max_size = max_size.map(|s| s.into());
-        let _span = tracing::debug_span!(
-            "rio_window::Window::max_size",
-            max_size = ?max_size
-        )
-        .entered();
         self.window
             .maybe_queue_on_main(move |w| w.set_max_inner_size(max_size))
     }
@@ -912,8 +872,6 @@ impl Window {
     /// - **iOS / Android / Web / Wayland / Orbital:** Always returns [`None`].
     #[inline]
     pub fn resize_increments(&self) -> Option<PhysicalSize<u32>> {
-        let _span =
-            tracing::debug_span!("rio_window::Window::resize_increments",).entered();
         self.window.maybe_wait_on_main(|w| w.resize_increments())
     }
 
@@ -931,11 +889,6 @@ impl Window {
     #[inline]
     pub fn set_resize_increments<S: Into<Size>>(&self, increments: Option<S>) {
         let increments = increments.map(Into::into);
-        let _span = tracing::debug_span!(
-            "rio_window::Window::set_resize_increments",
-            increments = ?increments
-        )
-        .entered();
         self.window
             .maybe_queue_on_main(move |w| w.set_resize_increments(increments))
     }
@@ -950,16 +903,12 @@ impl Window {
     /// - **iOS / Android:** Unsupported.
     #[inline]
     pub fn set_title(&self, title: &str) {
-        let _span =
-            tracing::debug_span!("rio_window::Window::set_title", title).entered();
         self.window.maybe_wait_on_main(|w| w.set_title(title))
     }
 
     #[inline]
     #[cfg(target_os = "macos")]
     pub fn set_subtitle(&self, title: &str) {
-        let _span =
-            tracing::debug_span!("rio_window::Window::set_title", title).entered();
         self.window.maybe_wait_on_main(|w| w.set_subtitle(title))
     }
 
@@ -981,9 +930,6 @@ impl Window {
     ///   [`WindowAttributes::with_transparent`].
     #[inline]
     pub fn set_transparent(&self, transparent: bool) {
-        let _span =
-            tracing::debug_span!("rio_window::Window::set_transparent", transparent)
-                .entered();
         self.window
             .maybe_queue_on_main(move |w| w.set_transparent(transparent))
     }
@@ -1004,7 +950,6 @@ impl Window {
     ///   to `System` with a warning on earlier versions.
     #[inline]
     pub fn set_blur(&self, blur: BlurStyle) {
-        let _span = tracing::debug_span!("rio_window::Window::set_blur", ?blur).entered();
         self.window.maybe_queue_on_main(move |w| w.set_blur(blur))
     }
 
@@ -1018,8 +963,6 @@ impl Window {
     /// - **iOS:** Can only be called on the main thread.
     #[inline]
     pub fn set_visible(&self, visible: bool) {
-        let _span =
-            tracing::debug_span!("rio_window::Window::set_visible", visible).entered();
         self.window
             .maybe_queue_on_main(move |w| w.set_visible(visible))
     }
@@ -1035,7 +978,6 @@ impl Window {
     /// - **Wayland / iOS / Android / Web:** Unsupported.
     #[inline]
     pub fn is_visible(&self) -> Option<bool> {
-        let _span = tracing::debug_span!("rio_window::Window::is_visible",).entered();
         self.window.maybe_wait_on_main(|w| w.is_visible())
     }
 
@@ -1056,8 +998,6 @@ impl Window {
     /// [`WindowEvent::Resized`]: crate::event::WindowEvent::Resized
     #[inline]
     pub fn set_resizable(&self, resizable: bool) {
-        let _span = tracing::debug_span!("rio_window::Window::set_resizable", resizable)
-            .entered();
         self.window
             .maybe_queue_on_main(move |w| w.set_resizable(resizable))
     }
@@ -1070,7 +1010,6 @@ impl Window {
     /// - **iOS / Android / Web:** Unsupported.
     #[inline]
     pub fn is_resizable(&self) -> bool {
-        let _span = tracing::debug_span!("rio_window::Window::is_resizable",).entered();
         self.window.maybe_wait_on_main(|w| w.is_resizable())
     }
 
@@ -1081,11 +1020,6 @@ impl Window {
     /// - **Wayland / X11 / Orbital:** Not implemented.
     /// - **Web / iOS / Android:** Unsupported.
     pub fn set_enabled_buttons(&self, buttons: WindowButtons) {
-        let _span = tracing::debug_span!(
-            "rio_window::Window::set_enabled_buttons",
-            buttons = ?buttons
-        )
-        .entered();
         self.window
             .maybe_queue_on_main(move |w| w.set_enabled_buttons(buttons))
     }
@@ -1097,8 +1031,6 @@ impl Window {
     /// - **Wayland / X11 / Orbital:** Not implemented. Always returns [`WindowButtons::all`].
     /// - **Web / iOS / Android:** Unsupported. Always returns [`WindowButtons::all`].
     pub fn enabled_buttons(&self) -> WindowButtons {
-        let _span =
-            tracing::debug_span!("rio_window::Window::enabled_buttons",).entered();
         self.window.maybe_wait_on_main(|w| w.enabled_buttons())
     }
 
@@ -1110,8 +1042,6 @@ impl Window {
     /// - **Wayland:** Un-minimize is unsupported.
     #[inline]
     pub fn set_minimized(&self, minimized: bool) {
-        let _span = tracing::debug_span!("rio_window::Window::set_minimized", minimized)
-            .entered();
         self.window
             .maybe_queue_on_main(move |w| w.set_minimized(minimized))
     }
@@ -1130,7 +1060,6 @@ impl Window {
     /// - **iOS / Android / Web / Orbital:** Unsupported.
     #[inline]
     pub fn is_minimized(&self) -> Option<bool> {
-        let _span = tracing::debug_span!("rio_window::Window::is_minimized",).entered();
         self.window.maybe_wait_on_main(|w| w.is_minimized())
     }
 
@@ -1141,8 +1070,6 @@ impl Window {
     /// - **iOS / Android / Web:** Unsupported.
     #[inline]
     pub fn set_maximized(&self, maximized: bool) {
-        let _span = tracing::debug_span!("rio_window::Window::set_maximized", maximized)
-            .entered();
         self.window
             .maybe_queue_on_main(move |w| w.set_maximized(maximized))
     }
@@ -1154,7 +1081,6 @@ impl Window {
     /// - **iOS / Android / Web:** Unsupported.
     #[inline]
     pub fn is_maximized(&self) -> bool {
-        let _span = tracing::debug_span!("rio_window::Window::is_maximized",).entered();
         self.window.maybe_wait_on_main(|w| w.is_maximized())
     }
 
@@ -1182,11 +1108,6 @@ impl Window {
     /// [transient activation]: https://developer.mozilla.org/en-US/docs/Glossary/Transient_activation
     #[inline]
     pub fn set_fullscreen(&self, fullscreen: Option<Fullscreen>) {
-        let _span = tracing::debug_span!(
-            "rio_window::Window::set_fullscreen",
-            fullscreen = ?fullscreen
-        )
-        .entered();
         self.window
             .maybe_queue_on_main(move |w| w.set_fullscreen(fullscreen.map(|f| f.into())))
     }
@@ -1201,7 +1122,6 @@ impl Window {
     /// - **Web:** Can only return `None` or `Borderless(None)`.
     #[inline]
     pub fn fullscreen(&self) -> Option<Fullscreen> {
-        let _span = tracing::debug_span!("rio_window::Window::fullscreen",).entered();
         self.window
             .maybe_wait_on_main(|w| w.fullscreen().map(|f| f.into()))
     }
@@ -1217,9 +1137,6 @@ impl Window {
     /// - **iOS / Android / Web:** No effect.
     #[inline]
     pub fn set_decorations(&self, decorations: bool) {
-        let _span =
-            tracing::debug_span!("rio_window::Window::set_decorations", decorations)
-                .entered();
         self.window
             .maybe_queue_on_main(move |w| w.set_decorations(decorations))
     }
@@ -1234,7 +1151,6 @@ impl Window {
     /// - **iOS / Android / Web:** Always returns `true`.
     #[inline]
     pub fn is_decorated(&self) -> bool {
-        let _span = tracing::debug_span!("rio_window::Window::is_decorated",).entered();
         self.window.maybe_wait_on_main(|w| w.is_decorated())
     }
 
@@ -1244,11 +1160,6 @@ impl Window {
     ///
     /// See [`WindowLevel`] for details.
     pub fn set_window_level(&self, level: WindowLevel) {
-        let _span = tracing::debug_span!(
-            "rio_window::Window::set_window_level",
-            level = ?level
-        )
-        .entered();
         self.window
             .maybe_queue_on_main(move |w| w.set_window_level(level))
     }
@@ -1269,8 +1180,6 @@ impl Window {
     ///   That said, it's usually in the same ballpark as on Windows.
     #[inline]
     pub fn set_window_icon(&self, window_icon: Option<Icon>) {
-        let _span =
-            tracing::debug_span!("rio_window::Window::set_window_icon",).entered();
         self.window
             .maybe_queue_on_main(move |w| w.set_window_icon(window_icon))
     }
@@ -1317,12 +1226,6 @@ impl Window {
     ) {
         let position = position.into();
         let size = size.into();
-        let _span = tracing::debug_span!(
-            "rio_window::Window::set_ime_cursor_area",
-            position = ?position,
-            size = ?size,
-        )
-        .entered();
         self.window
             .maybe_queue_on_main(move |w| w.set_ime_cursor_area(position, size))
     }
@@ -1350,8 +1253,6 @@ impl Window {
     /// [`KeyboardInput`]: crate::event::WindowEvent::KeyboardInput
     #[inline]
     pub fn set_ime_allowed(&self, allowed: bool) {
-        let _span = tracing::debug_span!("rio_window::Window::set_ime_allowed", allowed)
-            .entered();
         self.window
             .maybe_queue_on_main(move |w| w.set_ime_allowed(allowed))
     }
@@ -1363,11 +1264,6 @@ impl Window {
     /// - **iOS / Android / Web / Windows / X11 / macOS / Orbital:** Unsupported.
     #[inline]
     pub fn set_ime_purpose(&self, purpose: ImePurpose) {
-        let _span = tracing::debug_span!(
-            "rio_window::Window::set_ime_purpose",
-            purpose = ?purpose
-        )
-        .entered();
         self.window
             .maybe_queue_on_main(move |w| w.set_ime_purpose(purpose))
     }
@@ -1384,7 +1280,6 @@ impl Window {
     /// - **iOS / Android / Wayland / Orbital:** Unsupported.
     #[inline]
     pub fn focus_window(&self) {
-        let _span = tracing::debug_span!("rio_window::Window::focus_window",).entered();
         self.window.maybe_queue_on_main(|w| w.focus_window())
     }
 
@@ -1395,7 +1290,6 @@ impl Window {
     /// [`WindowEvent::Focused`]: crate::event::WindowEvent::Focused
     #[inline]
     pub fn has_focus(&self) -> bool {
-        let _span = tracing::debug_span!("rio_window::Window::has_focus",).entered();
         self.window.maybe_wait_on_main(|w| w.has_focus())
     }
 
@@ -1414,11 +1308,6 @@ impl Window {
     /// - **Wayland:** Requires `xdg_activation_v1` protocol, `None` has no effect.
     #[inline]
     pub fn request_user_attention(&self, request_type: Option<UserAttentionType>) {
-        let _span = tracing::debug_span!(
-            "rio_window::Window::request_user_attention",
-            request_type = ?request_type
-        )
-        .entered();
         self.window
             .maybe_queue_on_main(move |w| w.request_user_attention(request_type))
     }
@@ -1435,11 +1324,6 @@ impl Window {
     /// - **iOS / Android / Web / Orbital:** Unsupported.
     #[inline]
     pub fn set_theme(&self, theme: Option<Theme>) {
-        let _span = tracing::debug_span!(
-            "rio_window::Window::set_theme",
-            theme = ?theme
-        )
-        .entered();
         self.window.maybe_queue_on_main(move |w| w.set_theme(theme))
     }
 
@@ -1451,7 +1335,6 @@ impl Window {
     /// - **iOS / Android / Wayland / x11 / Orbital:** Unsupported.
     #[inline]
     pub fn theme(&self) -> Option<Theme> {
-        let _span = tracing::debug_span!("rio_window::Window::theme",).entered();
         self.window.maybe_wait_on_main(|w| w.theme())
     }
 
@@ -1465,9 +1348,6 @@ impl Window {
     ///
     /// [`NSWindowSharingNone`]: https://developer.apple.com/documentation/appkit/nswindowsharingtype/nswindowsharingnone
     pub fn set_content_protected(&self, protected: bool) {
-        let _span =
-            tracing::debug_span!("rio_window::Window::set_content_protected", protected)
-                .entered();
         self.window
             .maybe_queue_on_main(move |w| w.set_content_protected(protected))
     }
@@ -1479,7 +1359,6 @@ impl Window {
     /// - **iOS / Android / x11 / Wayland / Web:** Unsupported. Always returns an empty string.
     #[inline]
     pub fn title(&self) -> String {
-        let _span = tracing::debug_span!("rio_window::Window::title",).entered();
         self.window.maybe_wait_on_main(|w| w.title())
     }
 }
@@ -1496,7 +1375,6 @@ impl Window {
     #[inline]
     pub fn set_cursor(&self, cursor: impl Into<Cursor>) {
         let cursor = cursor.into();
-        let _span = tracing::debug_span!("rio_window::Window::set_cursor",).entered();
         self.window
             .maybe_queue_on_main(move |w| w.set_cursor(cursor))
     }
@@ -1532,11 +1410,6 @@ impl Window {
         position: P,
     ) -> Result<(), ExternalError> {
         let position = position.into();
-        let _span = tracing::debug_span!(
-            "rio_window::Window::set_cursor_position",
-            position = ?position
-        )
-        .entered();
         self.window
             .maybe_wait_on_main(|w| w.set_cursor_position(position))
     }
@@ -1558,11 +1431,6 @@ impl Window {
     /// ```
     #[inline]
     pub fn set_cursor_grab(&self, mode: CursorGrabMode) -> Result<(), ExternalError> {
-        let _span = tracing::debug_span!(
-            "rio_window::Window::set_cursor_grab",
-            mode = ?mode
-        )
-        .entered();
         self.window.maybe_wait_on_main(|w| w.set_cursor_grab(mode))
     }
 
@@ -1580,9 +1448,6 @@ impl Window {
     /// - **iOS / Android:** Unsupported.
     #[inline]
     pub fn set_cursor_visible(&self, visible: bool) {
-        let _span =
-            tracing::debug_span!("rio_window::Window::set_cursor_visible", visible)
-                .entered();
         self.window
             .maybe_queue_on_main(move |w| w.set_cursor_visible(visible))
     }
@@ -1600,7 +1465,6 @@ impl Window {
     /// - **iOS / Android / Web:** Always returns an [`ExternalError::NotSupported`].
     #[inline]
     pub fn drag_window(&self) -> Result<(), ExternalError> {
-        let _span = tracing::debug_span!("rio_window::Window::drag_window",).entered();
         self.window.maybe_wait_on_main(|w| w.drag_window())
     }
 
@@ -1618,11 +1482,6 @@ impl Window {
         &self,
         direction: ResizeDirection,
     ) -> Result<(), ExternalError> {
-        let _span = tracing::debug_span!(
-            "rio_window::Window::drag_resize_window",
-            direction = ?direction
-        )
-        .entered();
         self.window
             .maybe_wait_on_main(|w| w.drag_resize_window(direction))
     }
@@ -1638,11 +1497,6 @@ impl Window {
     /// [window menu]: https://en.wikipedia.org/wiki/Common_menus_in_Microsoft_Windows#System_menu
     pub fn show_window_menu(&self, position: impl Into<Position>) {
         let position = position.into();
-        let _span = tracing::debug_span!(
-            "rio_window::Window::show_window_menu",
-            position = ?position
-        )
-        .entered();
         self.window
             .maybe_queue_on_main(move |w| w.show_window_menu(position))
     }
@@ -1658,9 +1512,6 @@ impl Window {
     /// - **iOS / Android / Web / Orbital:** Always returns an [`ExternalError::NotSupported`].
     #[inline]
     pub fn set_cursor_hittest(&self, hittest: bool) -> Result<(), ExternalError> {
-        let _span =
-            tracing::debug_span!("rio_window::Window::set_cursor_hittest", hittest)
-                .entered();
         self.window
             .maybe_wait_on_main(|w| w.set_cursor_hittest(hittest))
     }
@@ -1673,8 +1524,6 @@ impl Window {
     /// Returns `None` if current monitor can't be detected.
     #[inline]
     pub fn current_monitor(&self) -> Option<MonitorHandle> {
-        let _span =
-            tracing::debug_span!("rio_window::Window::current_monitor",).entered();
         self.window.maybe_wait_on_main(|w| {
             w.current_monitor().map(|inner| MonitorHandle { inner })
         })
@@ -1688,8 +1537,6 @@ impl Window {
     /// [`ActiveEventLoop::available_monitors`]: crate::event_loop::ActiveEventLoop::available_monitors
     #[inline]
     pub fn available_monitors(&self) -> impl Iterator<Item = MonitorHandle> {
-        let _span =
-            tracing::debug_span!("rio_window::Window::available_monitors",).entered();
         self.window.maybe_wait_on_main(|w| {
             w.available_monitors()
                 .into_iter()
@@ -1710,8 +1557,6 @@ impl Window {
     /// [`ActiveEventLoop::primary_monitor`]: crate::event_loop::ActiveEventLoop::primary_monitor
     #[inline]
     pub fn primary_monitor(&self) -> Option<MonitorHandle> {
-        let _span =
-            tracing::debug_span!("rio_window::Window::primary_monitor",).entered();
         self.window.maybe_wait_on_main(|w| {
             w.primary_monitor().map(|inner| MonitorHandle { inner })
         })
