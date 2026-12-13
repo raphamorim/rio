@@ -1000,7 +1000,7 @@ impl<U: Handler> Perform for Performer<'_, U> {
                 }
                 buf.push_str("],");
             }
-            warn!("[unhandled osc_dispatch]: [{}] at line {}", &buf, line!());
+            warn!("[unhandled osc_dispatch]: [{}] at line {}", buf, line!());
         }
 
         if params.is_empty() || params[0].is_empty() {

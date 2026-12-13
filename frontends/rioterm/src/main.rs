@@ -83,15 +83,27 @@ pub fn setup_environment_variables(config: &rio_backend::config::Config) {
     }
 }
 
+fn parse_level(value: &str) -> Option<LevelFilter> {
+    match value.trim() {
+        "0" => Some(LevelFilter::Off),
+        "1" => Some(LevelFilter::Error),
+        "2" => Some(LevelFilter::Warn),
+        "3" => Some(LevelFilter::Info),
+        "4" => Some(LevelFilter::Debug),
+        "5" => Some(LevelFilter::Trace),
+        value => LevelFilter::from_str(value).ok(),
+    }
+}
+
 fn setup_logs_by_filter_level(
     log_level: &str,
     log_file: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut filter_level = LevelFilter::from_str(log_level).unwrap_or(LevelFilter::Off);
+    let mut filter_level = parse_level(log_level).unwrap_or(LevelFilter::Off);
 
     if let Ok(data) = std::env::var(LOG_LEVEL_ENV) {
         if !data.is_empty() {
-            filter_level = LevelFilter::from_str(&data).unwrap_or(filter_level);
+            filter_level = parse_level(&data).unwrap_or(filter_level);
         }
     }
 

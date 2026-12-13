@@ -2140,8 +2140,8 @@ fn restore_and_release_display(monitor: &MonitorHandle) {
         };
     } else {
         log::warn!(
-            "Tried to restore exclusive fullscreen on a monitor that is no longer available: {:?}",
-            monitor.name()
+            "Tried to restore exclusive fullscreen on a monitor that is no longer available: {}",
+            monitor.name().as_deref().unwrap_or("unknown")
         );
     }
 }
