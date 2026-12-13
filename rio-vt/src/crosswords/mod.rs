@@ -3152,9 +3152,13 @@ impl<U: EventListener> Crosswords<U> {
                 continue;
             }
 
-            if blank_rows > 0 {
-                text.insert_str(row_start, &"\n".repeat(blank_rows));
-                blank_rows = 0;
+            // From a constant, a slice at a time: no buffer for them.
+            const NEWLINES: &str =
+                "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n";
+            while blank_rows > 0 {
+                let n = blank_rows.min(NEWLINES.len());
+                text.insert_str(row_start, &NEWLINES[..n]);
+                blank_rows -= n;
             }
 
             let cur_wraps = self.grid[line][last_col].wrapline();
@@ -10915,6 +10919,21 @@ mod tests {
 
         select_simple(&mut term, (0, 0), (4, 4));
         assert_eq!(term.selection_to_string(), Some(String::from("a\n\n\nb")));
+    }
+
+    /// More blank rows than go in at once.
+    #[test]
+    fn a_long_run_of_blank_rows_between_content_is_preserved() {
+        for blank in [31, 32, 33, 64, 70] {
+            let mut term = make_term_for_selection(blank + 2, 3);
+            let grid = &mut term.grid;
+            grid[Line(0)][Column(0)].set_c('a');
+            grid[Line(blank as i32 + 1)][Column(1)].set_c('b');
+
+            select_simple(&mut term, (0, 0), (blank as i32 + 1, 2));
+            let want = format!("a{} b", "\n".repeat(blank + 1));
+            assert_eq!(term.selection_to_string(), Some(want), "{blank}");
+        }
     }
 
     /// When a row wraps into the next, the trailing-space buffer must carry

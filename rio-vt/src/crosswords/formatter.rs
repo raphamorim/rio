@@ -1310,9 +1310,12 @@ impl<U: EventListener> Crosswords<U> {
         });
 
         // The title and working directory.
-        let title: String = self.title.chars().filter(|c| !c.is_control()).collect();
-        if !title.is_empty() {
-            let _ = write!(out.s, "\x1b]2;{title}\x1b\\");
+        // Straight into the output, without its control characters.
+        let mut title = self.title.chars().filter(|c| !c.is_control()).peekable();
+        if title.peek().is_some() {
+            out.s.push_str("\x1b]2;");
+            out.s.extend(title);
+            out.s.push_str("\x1b\\");
         }
         if let Some(dir) = self.current_directory.as_ref().and_then(|d| d.to_str()) {
             // The path starts at the (empty) host's slash. Windows keeps a
@@ -2844,6 +2847,19 @@ mod snapshot_tests {
             Some(std::path::Path::new("/tmp/a b"))
         );
         assert!(!b.term.mode().contains(Mode::SHOW_CURSOR));
+    }
+
+    #[test]
+    fn a_titles_control_characters_stay_out() {
+        let mut a = T::new(20, 4);
+        a.term.title = "a\u{7}b\u{1b}\u{9b}c".into();
+        let vt = a.term.format(FormatOptions::snapshot());
+        assert!(vt.contains("\x1b]2;abc\x1b\\"), "{vt:?}");
+        assert_eq!(a.copy().term.title, "abc");
+
+        a.term.title = "\u{7}\u{1b}".into();
+        let vt = a.term.format(FormatOptions::snapshot());
+        assert!(!vt.contains("]2;"), "{vt:?}");
     }
 
     /// Every cell of the history and both screens: text, style, link,
