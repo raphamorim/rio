@@ -5,7 +5,7 @@
 #![allow(dead_code)]
 
 use crate::context::{Context, ContextType};
-use tracing::debug;
+use log::debug;
 
 use super::atlas::*;
 use super::ContentType;
@@ -753,7 +753,7 @@ impl ImageCache {
         }
         self.color_atlases.truncate(1);
 
-        tracing::info!(
+        log::info!(
             "Atlases cleared, {} color atlas(es) remaining",
             self.color_atlases.len()
         );

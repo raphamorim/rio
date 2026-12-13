@@ -801,7 +801,7 @@ pub unsafe extern "C" fn rio_surface_new(
         match engine.create_surface(&desc) {
             Ok(surface) => Box::into_raw(Box::new(surface)),
             Err(err) => {
-                tracing::error!("rio_surface_new failed: {err}");
+                log::error!("rio_surface_new failed: {err}");
                 std::ptr::null_mut()
             }
         }

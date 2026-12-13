@@ -8,7 +8,7 @@ mod input_method;
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 
-use tracing::debug;
+use log::debug;
 
 use super::{ffi, util, XConnection, XError};
 

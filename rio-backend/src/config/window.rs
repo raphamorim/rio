@@ -92,7 +92,7 @@ pub enum WindowsCornerPreference {
 ///
 /// On platforms where the requested style isn't available (e.g. glass
 /// values on macOS < 26 or on Linux/Windows), the windowing layer
-/// degrades to `System` and emits a `tracing::warn` so the user finds
+/// degrades to `System` and emits a `log::warn` so the user finds
 /// out without a hard failure. Glass values imply a translucent
 /// window — they flip the layer/window's opaque flag the same way
 /// `window.opacity < 1` does.

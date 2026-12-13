@@ -386,7 +386,7 @@ pub fn render_cpu(
     let mut buffer = match ctx.surface.buffer_mut() {
         Ok(b) => b,
         Err(e) => {
-            tracing::error!("softbuffer buffer_mut failed: {e}");
+            log::error!("softbuffer buffer_mut failed: {e}");
             return;
         }
     };
@@ -556,7 +556,7 @@ pub fn render_cpu(
     text.render_cpu(&mut buffer, ctx.width_px, ctx.height_px);
 
     if let Err(e) = buffer.present() {
-        tracing::error!("softbuffer present failed: {e}");
+        log::error!("softbuffer present failed: {e}");
     }
 }
 

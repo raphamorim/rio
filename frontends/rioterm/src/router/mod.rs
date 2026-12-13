@@ -911,7 +911,7 @@ impl<'a> RouteWindow<'a> {
 
         #[cfg(not(any(target_os = "macos", windows)))]
         if let Some(token) = event_loop.read_token_from_env() {
-            tracing::debug!("Activating window with token: {token:?}");
+            log::debug!("Activating window with token: {token:?}");
             window_builder = window_builder.with_activation_token(token);
 
             // Remove the token from the env.
