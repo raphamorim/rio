@@ -1,6 +1,6 @@
 //! Touch handling.
 
-use tracing::warn;
+use log::warn;
 
 use sctk::reexports::client::protocol::wl_seat::WlSeat;
 use sctk::reexports::client::protocol::wl_surface::WlSurface;

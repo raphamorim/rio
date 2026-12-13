@@ -281,7 +281,7 @@ impl Sugarloaf<'_> {
 
     #[inline]
     pub fn update_font(&mut self, font_library: &FontLibrary) {
-        tracing::info!("requested a font change");
+        log::info!("requested a font change");
 
         // Clear the global font data cache to ensure fonts are reloaded
         crate::font::clear_font_data_cache();
@@ -513,14 +513,14 @@ impl Sugarloaf<'_> {
             Ok(img) => img.to_rgba8(),
             Err(e) => {
                 let msg = format!("'{}': {}", image.path, e);
-                tracing::warn!("failed to load background image {}", msg);
+                log::warn!("failed to load background image {}", msg);
                 return Err(msg);
             }
         };
         let (img_w, img_h) = decoded.dimensions();
         if img_w == 0 || img_h == 0 {
             let msg = format!("'{}' decoded to a {}x{} image", image.path, img_w, img_h);
-            tracing::warn!("background image {}", msg);
+            log::warn!("background image {}", msg);
             return Err(msg);
         }
 
@@ -1246,7 +1246,7 @@ impl Sugarloaf<'_> {
                 && self.background_color.is_some_and(|c| c.a < 1.0)
             {
                 self.warned_filters_opacity = true;
-                tracing::warn!(
+                log::warn!(
                     "[renderer] filters overwrite the frame's alpha channel; \
                      window.opacity < 1 has no effect while filters are active"
                 );

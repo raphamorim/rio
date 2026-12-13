@@ -19,7 +19,7 @@ rio-fonts = { workspace = true, features = ["symbols-nerd-font"] }
 rio-graphics = { workspace = true }
 rustc-hash = { workspace = true }
 bitflags = { workspace = true }
-tracing = { workspace = true }
+log = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 teletypewriter = { workspace = true, optional = true }

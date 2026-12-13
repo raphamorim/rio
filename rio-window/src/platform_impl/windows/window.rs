@@ -50,7 +50,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_SYSCOMMAND, WNDCLASSEXW,
 };
 
-use tracing::warn;
+use log::warn;
 
 use crate::cursor::Cursor;
 use crate::dpi::{PhysicalPosition, PhysicalSize, Position, Size};
@@ -433,7 +433,7 @@ impl Window {
         // TODO: Write a test once integration framework is ready to ensure that it holds.
         // If we aren't in the GUI thread, we can't return the window.
         if !self.thread_executor.in_event_loop_thread() {
-            tracing::error!("tried to access window handle outside of the main thread");
+            log::error!("tried to access window handle outside of the main thread");
             return Err(raw_window_handle::HandleError::Unavailable);
         }
 
