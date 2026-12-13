@@ -50,6 +50,7 @@ use attr::*;
 use base64::{engine::general_purpose, Engine as _};
 use bitflags::bitflags;
 use grid::row::Row;
+use log::{debug, info, trace, warn};
 use pos::{
     Boundary, CharsetIndex, Column, Cursor, CursorState, Direction, Line, Pos, Side,
 };
@@ -60,7 +61,6 @@ use std::ops::{Index, IndexMut, Range};
 use std::option::Option;
 use std::ptr;
 use std::sync::Arc;
-use tracing::{debug, info, trace, warn};
 use vi_mode::{ViModeCursor, ViMotion};
 
 pub type NamedColor = colors::NamedColor;
@@ -2260,6 +2260,17 @@ impl<U: EventListener> Crosswords<U> {
         // leave the cell widened for a modifier it does not hold, or
         // the break state rebuilt from the cell would not match what
         // was drawn.
+        // A codepoint that would widen a cell with no room to grow (the
+        // last column, with autowrap off) is dropped: kept, the cell would
+        // hold a grapheme wider than itself.
+        let widens = match c {
+            '\u{FE0F}' => vs_is_valid_base(last_cp, c),
+            '\u{FE0E}' => false,
+            _ => width > 0,
+        };
+        if widens && self.no_room_to_widen() {
+            return true;
+        }
         match c {
             '\u{FE0F}' => {
                 // A selector modifies the codepoint immediately before
@@ -2599,6 +2610,20 @@ impl<U: EventListener> Crosswords<U> {
             Wide::Spacer => col.checked_sub(1)?,
             _ => col,
         })
+    }
+
+    /// Whether the narrow cell before the cursor can't be widened: it's in
+    /// the last column, and with autowrap off it can't move to the next
+    /// row either.
+    fn no_room_to_widen(&self) -> bool {
+        !self.mode.contains(Mode::LINE_WRAP)
+            && self.prev_cell_col().is_some_and(|col| {
+                col + 1 >= self.grid.columns()
+                    && matches!(
+                        self.grid[self.grid.cursor.pos.row][Column(col)].wide(),
+                        Wide::Narrow
+                    )
+            })
     }
 
     /// Widen the narrow cell preceding the cursor into a wide pair,
@@ -3169,7 +3194,7 @@ impl<U: EventListener> Crosswords<U> {
                 ty: SelectionType::Lines,
                 ..
             }) => {
-                res = self.bounds_to_string(start, end) + "\n";
+                res = self.bounds_text(start, end, true);
             }
             _ => {
                 res = self.bounds_to_string(start, end);
@@ -3183,10 +3208,13 @@ impl<U: EventListener> Crosswords<U> {
         // A copy of the whole history leaves nothing decoded behind.
         // SAFETY: the text is owned; no reference into the grid outlives
         // the closure.
-        unsafe { grid::compress::transient_reads(|| self.bounds_text(start, end)) }
+        unsafe { grid::compress::transient_reads(|| self.bounds_text(start, end, false)) }
     }
 
-    fn bounds_text(&self, start: Pos, end: Pos) -> String {
+    /// [`bounds_to_string`](Self::bounds_to_string), ending in a newline
+    /// with `newline`: put in before the buffer gives back its spare room,
+    /// which appending it after would take again (and double).
+    fn bounds_text(&self, start: Pos, end: Pos, newline: bool) -> String {
         // About half a row of text per row.
         let rows = (end.row.0 - start.row.0).max(0) as usize + 1;
         let mut text = String::with_capacity(rows * (self.grid.columns() / 2 + 1));
@@ -3230,9 +3258,13 @@ impl<U: EventListener> Crosswords<U> {
                 continue;
             }
 
-            if blank_rows > 0 {
-                text.insert_str(row_start, &"\n".repeat(blank_rows));
-                blank_rows = 0;
+            // From a constant, a slice at a time: no buffer for them.
+            const NEWLINES: &str =
+                "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n";
+            while blank_rows > 0 {
+                let n = blank_rows.min(NEWLINES.len());
+                text.insert_str(row_start, &NEWLINES[..n]);
+                blank_rows -= n;
             }
 
             let cur_wraps = self.grid[line][last_col].wrapline();
@@ -3245,6 +3277,9 @@ impl<U: EventListener> Crosswords<U> {
         // In place: `strip_suffix` + `to_owned` would copy all of it.
         if text.ends_with('\n') {
             text.pop();
+        }
+        if newline {
+            text.push('\n');
         }
         formatter::shrink_slack(&mut text);
         text
@@ -3857,19 +3892,16 @@ impl<U: EventListener> Handler for Crosswords<U> {
         trace!("Moving backward {} tabs", count);
 
         for _ in 0..count {
-            let mut col = self.grid.cursor.pos.col;
-
+            let col = self.grid.cursor.pos.col.0;
             if col == 0 {
                 break;
             }
-
-            for i in (0..(col.0)).rev() {
-                if self.tabs[Column(i)] {
-                    col = Column(i);
-                    break;
-                }
-            }
-            self.grid.cursor.pos.col = col;
+            // The tab stop before the cursor, or the first column when
+            // there's none. Moving drops a pending wrap, as any cursor
+            // move back does.
+            let stop = (0..col).rev().find(|&i| self.tabs[Column(i)]).unwrap_or(0);
+            self.grid.cursor.pos.col = Column(stop);
+            self.grid.cursor.should_wrap = false;
         }
 
         let line = self.grid.cursor.pos.row.0 as usize;
@@ -11107,6 +11139,39 @@ mod tests {
         assert_eq!(term.selection_to_string(), Some(String::from("a\n\n\nb")));
     }
 
+    /// A selection of whole lines ends in its newline with no spare room
+    /// grown back by putting it in.
+    #[test]
+    fn a_lines_selection_ends_in_one_newline() {
+        let mut term = make_term_for_selection(3, 40);
+        for (i, c) in "hello".chars().enumerate() {
+            term.grid[Line(0)][Column(i)].set_c(c);
+        }
+        term.selection = Some(Selection::new(
+            SelectionType::Lines,
+            Pos::new(Line(0), Column(0)),
+            Side::Left,
+        ));
+        let s = term.selection_to_string().unwrap();
+        assert_eq!(s, "hello\n");
+        assert!(s.capacity() - s.len() <= s.len() / 8, "{}", s.capacity());
+    }
+
+    /// More blank rows than go in at once.
+    #[test]
+    fn a_long_run_of_blank_rows_between_content_is_preserved() {
+        for blank in [31, 32, 33, 64, 70] {
+            let mut term = make_term_for_selection(blank + 2, 3);
+            let grid = &mut term.grid;
+            grid[Line(0)][Column(0)].set_c('a');
+            grid[Line(blank as i32 + 1)][Column(1)].set_c('b');
+
+            select_simple(&mut term, (0, 0), (blank as i32 + 1, 2));
+            let want = format!("a{} b", "\n".repeat(blank + 1));
+            assert_eq!(term.selection_to_string(), Some(want), "{blank}");
+        }
+    }
+
     /// When a row wraps into the next, the trailing-space buffer must carry
     /// across so the visual gap survives the round-trip through the clipboard.
     #[test]
@@ -12379,6 +12444,67 @@ mod tests {
         // Third RI: fresh narrow cell (parity even at the boundary).
         assert_eq!(cw.grid[Line(0)][Column(2)].c(), '\u{1F1E6}');
         assert_eq!(cw.grid[Line(0)][Column(2)].wide(), Wide::Narrow);
+    }
+
+    /// With autowrap off, a codepoint that would widen the last column's
+    /// cell is dropped: there's no room for it to grow, nor a next row to
+    /// move to. Elsewhere, or with autowrap on, it still widens.
+    #[test]
+    fn mode_2027_no_room_to_widen_drops_the_codepoint() {
+        use crate::performer::handler::Handler;
+        for (base, joins) in [('\u{2764}', '\u{FE0F}'), ('\u{1F1FA}', '\u{1F1F8}')] {
+            let mut cw = term_2027(4, 2);
+            cw.mode.remove(Mode::LINE_WRAP);
+            for c in ['a', 'b', 'c', base, joins] {
+                cw.input(c);
+            }
+            let cell = cw.grid[Line(0)][Column(3)];
+            assert_eq!((cell.c(), cell.wide()), (base, Wide::Narrow), "{base}");
+            assert!(extras_of(&cw, 0, 3).is_empty(), "{base}");
+            assert_eq!(cw.grid[Line(1)][Column(0)].c(), '\0', "{base}");
+
+            // Not in the last column: it widens.
+            let mut cw = term_2027(4, 2);
+            cw.mode.remove(Mode::LINE_WRAP);
+            for c in ['a', base, joins] {
+                cw.input(c);
+            }
+            assert_eq!(cw.grid[Line(0)][Column(1)].wide(), Wide::Wide, "{base}");
+            assert_eq!(extras_of(&cw, 0, 1), [joins], "{base}");
+
+            // With autowrap on: it moves to the next row, wide.
+            let mut cw = term_2027(4, 2);
+            for c in ['a', 'b', 'c', base, joins] {
+                cw.input(c);
+            }
+            assert_eq!(cw.grid[Line(1)][Column(0)].c(), base, "{base}");
+            assert_eq!(cw.grid[Line(1)][Column(0)].wide(), Wide::Wide, "{base}");
+            assert_eq!(extras_of(&cw, 1, 0), [joins], "{base}");
+        }
+    }
+
+    /// CBT moves to the tab stop before the cursor, or the first column
+    /// when there's none, and drops a pending wrap.
+    #[test]
+    fn backward_tab_drops_a_pending_wrap() {
+        use crate::performer::handler::Handler;
+        let mut cw = new_term(10, 2);
+        for c in "abcdefghij".chars() {
+            cw.input(c);
+        }
+        assert!(cw.grid.cursor.should_wrap);
+        cw.move_backward_tabs(1);
+        assert_eq!(cw.grid.cursor.pos, Pos::new(Line(0), Column(8)));
+        assert!(!cw.grid.cursor.should_wrap);
+        cw.input('X');
+        assert_eq!(cw.grid[Line(0)][Column(8)].c(), 'X');
+        assert_eq!(cw.grid[Line(1)][Column(0)].c(), '\0');
+
+        // No tab stop before it: the first column.
+        cw.clear_tabs(TabulationClearMode::All);
+        cw.goto(Line(1), Column(5));
+        cw.move_backward_tabs(1);
+        assert_eq!(cw.grid.cursor.pos, Pos::new(Line(1), Column(0)));
     }
 
     /// Indic conjuncts join across the linker (GB9c) and the cluster

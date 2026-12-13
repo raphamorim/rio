@@ -19,8 +19,7 @@ path = "src/main.rs"
 [dependencies]
 global-hotkey = "0.8.0"
 base64 = { workspace = true }
-tracing = { workspace = true }
-tracing-subscriber = { version = "0.3.23", features = ["env-filter", "registry"] }
+log = { workspace = true, features = ["std"] }
 wgpu = { workspace = true }
 rio-backend = { workspace = true }
 rio-grid = { workspace = true }

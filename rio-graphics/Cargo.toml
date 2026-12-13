@@ -10,7 +10,7 @@ description = "Terminal graphics value types (sixel/kitty/iTerm2 image data, gly
 
 [dependencies]
 image_rs = { workspace = true, optional = true }
-tracing = { workspace = true }
+log = { workspace = true }
 rustc-hash = { workspace = true }
 skrifa = { version = "0.37.0", optional = true }
 parking_lot = { workspace = true, optional = true }

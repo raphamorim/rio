@@ -439,7 +439,7 @@ impl<T: EventListener + Clone + std::marker::Send + 'static> ContextManager<T> {
         #[cfg(not(target_os = "windows"))]
         {
             if config.use_fork {
-                tracing::info!("rio -> teletypewriter: create_pty_with_fork");
+                log::info!("rio -> teletypewriter: create_pty_with_fork");
                 pty = match create_pty_with_fork(
                     shell_program,
                     shell_args,
@@ -452,12 +452,12 @@ impl<T: EventListener + Clone + std::marker::Send + 'static> ContextManager<T> {
                 ) {
                     Ok(created_pty) => created_pty,
                     Err(err) => {
-                        tracing::error!("{err:?}");
+                        log::error!("{err:?}");
                         return Err(Box::new(err));
                     }
                 }
             } else {
-                tracing::info!("rio -> teletypewriter: create_pty_with_spawn");
+                log::info!("rio -> teletypewriter: create_pty_with_spawn");
                 pty = match create_pty_with_spawn(
                     shell_program,
                     shell_args.to_vec(),
@@ -470,7 +470,7 @@ impl<T: EventListener + Clone + std::marker::Send + 'static> ContextManager<T> {
                 ) {
                     Ok(created_pty) => created_pty,
                     Err(err) => {
-                        tracing::error!("{err:?}");
+                        log::error!("{err:?}");
                         return Err(Box::new(err));
                     }
                 }
@@ -496,7 +496,7 @@ impl<T: EventListener + Clone + std::marker::Send + 'static> ContextManager<T> {
             ) {
                 Ok(created_pty) => created_pty,
                 Err(err) => {
-                    tracing::error!("{err:?}");
+                    log::error!("{err:?}");
                     return Err(Box::new(err));
                 }
             }
@@ -566,7 +566,7 @@ impl<T: EventListener + Clone + std::marker::Send + 'static> ContextManager<T> {
         ) {
             Ok(context) => context,
             Err(err_message) => {
-                tracing::error!("{:?}", err_message);
+                log::error!("{:?}", err_message);
 
                 event_proxy.send_event(
                     RioEvent::ReportToAssistant(RioError {
@@ -1588,7 +1588,7 @@ impl<T: EventListener + Clone + std::marker::Send + 'static> ContextManager<T> {
                 self.sync_current_route();
             }
             Err(..) => {
-                tracing::error!("not able to create a new context");
+                log::error!("not able to create a new context");
             }
         }
     }
@@ -1651,7 +1651,7 @@ impl<T: EventListener + Clone + std::marker::Send + 'static> ContextManager<T> {
                 self.sync_current_route();
             }
             Err(..) => {
-                tracing::error!("not able to create a new context");
+                log::error!("not able to create a new context");
             }
         }
     }
@@ -1726,7 +1726,7 @@ impl<T: EventListener + Clone + std::marker::Send + 'static> ContextManager<T> {
                     }
                 }
                 Err(..) => {
-                    tracing::error!("not able to create a new context");
+                    log::error!("not able to create a new context");
                 }
             }
         }
