@@ -30,7 +30,9 @@
 //!
 //! Not carried: palette changes (OSC 4/10/11; the client keeps its theme),
 //! the title stack, images, and a half-parsed escape sequence (that is the
-//! parser's, not the terminal's). A tab's `\t` (kept where it started, so
+//! parser's, not the terminal's). Cells never written stay so: the
+//! client's cursor steps over them, and a link around them stays one
+//! link. A tab's `\t` (kept where it started, so
 //! copying text gives the tab back) is written as a blank: written raw it
 //! would move the client's cursor. Half of a wide character whose other
 //! half is gone (inserting or deleting characters can split one) is a
@@ -449,6 +451,14 @@ impl<'w> Out<'w> {
     /// Back to no link and the default style.
     fn plain(&mut self) {
         self.link(None);
+        self.unstyled();
+    }
+
+    /// Back to the default style, the link left as it is: what's written
+    /// next sets its own, and the pen's comes last. Closed and opened
+    /// again, a link made up an id for would get a new one, and be a
+    /// link of its own.
+    fn unstyled(&mut self) {
         self.style_id = None;
         if self.style != Style::default() {
             self.s.push_str("\x1b[0m");
@@ -662,10 +672,11 @@ impl<U: EventListener> Crosswords<U> {
                 self.write_alt_state(out);
             }
             self.write_rows(out, &self.grid, opts);
-            out.plain();
             if opts.state {
+                out.unstyled();
                 self.write_state(out);
             } else {
+                out.plain();
                 self.push_cursor(&mut out.s);
             }
             return;
@@ -706,9 +717,13 @@ impl<U: EventListener> Crosswords<U> {
             && row + 1 < rows
             && primary[Line(row)][Column(primary.columns() - 1)].wrapline()
         {
+            // (Restoring brings back the link open when saved.)
+            let link = out.link.clone();
             out.s.push_str("\x1b7");
             rewrap_cell(out, primary, row);
             out.s.push_str("\x1b8");
+            out.link = link;
+            out.link_id = None;
         }
         // Its semantic state, and a command's clock, before the alt
         // screen (whose own starts afresh) is entered.
@@ -737,7 +752,7 @@ impl<U: EventListener> Crosswords<U> {
         seen(out, &self.grid);
         out.s.push_str("\x1b[H\x1b[2J");
         self.write_rows(out, &self.grid, opts.with_scrollback(false));
-        out.plain();
+        out.unstyled();
         self.write_state(out);
     }
 
@@ -764,6 +779,8 @@ impl<U: EventListener> Crosswords<U> {
         // (What a visit leaves in the alt screen's semantic state goes
         // with its contents on the next.)
         let semantic = std::mem::replace(&mut out.semantic, false);
+        // Leaving restores the pen (its link too) that entering saved.
+        let (style, link) = (out.style, out.link.clone());
         out.s.push_str("\x1b[?1049h");
         write_keyboard_stack(
             &mut out.s,
@@ -782,6 +799,8 @@ impl<U: EventListener> Crosswords<U> {
             }
         }
         out.s.push_str("\x1b[?1049l");
+        (out.style, out.style_id) = (style, None);
+        (out.link, out.link_id) = (link, None);
         out.semantic = semantic;
     }
 
@@ -868,6 +887,14 @@ impl<U: EventListener> Crosswords<U> {
             let continues = wrapped;
             wrapped = wraps;
             if let Some(end) = end {
+                // The client wrapped onto this row at its first character,
+                // and a wrap at the bottom scrolls in a row filled with the
+                // pen of the moment, which no reset before a line break can
+                // spare: where that pen shows on a blank, the cells never
+                // written are blanked again.
+                let first = if row[Column(0)].is_spacer() { 1 } else { 0 };
+                let filled =
+                    continues && grid.style_of(&row[Column(first)]).renders_on_blank();
                 let cells = &row[..][..=end];
                 let mut col = 0;
                 while col < cells.len() {
@@ -896,6 +923,41 @@ impl<U: EventListener> Crosswords<U> {
                     }
                     let square = cells[col];
                     let at = col;
+                    // A run of cells never written, with something after
+                    // it, is stepped over (CUF): written as blanks it
+                    // would be written cells, and close the link open
+                    // around it. First on a row the client wraps onto,
+                    // one blank wraps it; that one, or the run on a row
+                    // the client filled with its pen, is erased (in no
+                    // style).
+                    if square.is_default() {
+                        let n =
+                            cells[col..].iter().take_while(|s| s.is_default()).count();
+                        if col + n < cells.len() {
+                            let wraps_here = continues && at == 0;
+                            if wraps_here || filled {
+                                if out.style.renders_on_blank() {
+                                    out.s.push_str("\x1b[0m");
+                                    out.style = Style::default();
+                                    out.style_id = None;
+                                }
+                                if wraps_here {
+                                    // (Under prompt content the wrap
+                                    // would mark this row.)
+                                    out.content(SemanticContent::Output);
+                                    out.s.push_str(" \x08");
+                                }
+                                let _ = write!(out.s, "\x1b[{n}X");
+                            }
+                            if n == 1 {
+                                out.s.push_str("\x1b[C");
+                            } else {
+                                let _ = write!(out.s, "\x1b[{n}C");
+                            }
+                            col += n;
+                            continue;
+                        }
+                    }
                     col += 1;
                     // Wide characters, by the cell's half. The client makes
                     // a pair's second half itself, and the blank a wide
@@ -967,21 +1029,15 @@ impl<U: EventListener> Crosswords<U> {
                         col = 0;
                     }
                 }
-                // The client wrapped onto this row at its first character,
-                // and a wrap at the bottom scrolls in a row filled with the
-                // pen of the moment, which no reset before a line break can
-                // spare: if that pen shows on a blank, blank the trimmed
-                // rest of the row again.
+                // Where the client filled this row with its pen (above),
+                // blank the trimmed rest of it again.
                 // (Not where the client's cursor already waits to wrap, as
                 // after a wide character that ends the row: EL would erase
                 // its second half.)
                 let reached = end + if written_wide(&row[..], end) { 2 } else { 1 };
-                if continues && reached < cols {
-                    let first = if row[Column(0)].is_spacer() { 1 } else { 0 };
-                    if grid.style_of(&row[Column(first)]).renders_on_blank() {
-                        out.plain();
-                        out.s.push_str("\x1b[K");
-                    }
+                if filled && reached < cols {
+                    out.plain();
+                    out.s.push_str("\x1b[K");
                 }
             }
             // Its prompt mark (OSC 133), now that the client's cursor is on
@@ -1051,7 +1107,7 @@ impl<U: EventListener> Crosswords<U> {
                     out.s.push(visible(c));
                 }
             }
-            out.plain();
+            out.unstyled();
         } else {
             let _ = write!(out.s, "\x1b[{to};{}H", col + 1);
         }
@@ -1074,7 +1130,7 @@ impl<U: EventListener> Crosswords<U> {
         for (_, intro) in line_drawing(&saved.charsets) {
             let _ = write!(out.s, "\x1b{intro}B");
         }
-        out.plain();
+        out.unstyled();
     }
 
     /// The current screen's state, after its rows.
@@ -1366,7 +1422,7 @@ fn rewrap_cell(out: &mut Out, grid: &Grid<Square>, row: i32) {
         _ => grid[Line(row)].semantic_prompt,
     };
     out.cell(grid, square, next);
-    out.plain();
+    out.unstyled();
     if square.is_empty() {
         out.s.push_str("\x08\x1b[X");
     }
@@ -1384,7 +1440,7 @@ fn rewrap_cell(out: &mut Out, grid: &Grid<Square>, row: i32) {
     if again {
         out.s.push('\r');
         out.cell(grid, square, next);
-        out.plain();
+        out.unstyled();
     }
 }
 
@@ -1506,6 +1562,10 @@ fn ascii_run(
     let spare = v.spare_capacity_mut();
     let mut n = 0;
     for square in cells {
+        // Never-written cells are stepped over, not written.
+        if square.is_default() {
+            break;
+        }
         match square.ascii_in(style, link) {
             Some(b) => {
                 spare[n].write(b);
@@ -1582,8 +1642,8 @@ fn row_last_col(
         if square.is_default() {
             return false;
         }
-        let c = square.c();
-        (c != ' ' && c != '\0')
+        // A written space is content: rio's reflow counts it.
+        square.c() != '\0'
             || (links && square.has_hyperlink())
             || (semantic && square.semantic_content() != SemanticContent::Output)
             || grid.style_of(square).renders_on_blank()
@@ -2847,6 +2907,137 @@ mod snapshot_tests {
             Some(std::path::Path::new("/tmp/a b"))
         );
         assert!(!b.term.mode().contains(Mode::SHOW_CURSOR));
+    }
+
+    /// A written space is content to rio's reflow, so it comes along
+    /// at the end of a row too (with marks on it, those).
+    #[test]
+    fn written_trailing_spaces_come_along() {
+        let mut a = T::new(16, 4);
+        a.feed(b"abcdefgh      \r\n$ ");
+        let mut b = a.copy();
+        assert_same(&a, &b);
+        assert_eq!(b.term.grid[Line(0)][Column(13)].c(), ' ');
+        assert_eq!(b.term.grid[Line(1)][Column(1)].c(), ' ');
+        a.term.resize(CrosswordsSize::new(10, 4));
+        b.term.resize(CrosswordsSize::new(10, 4));
+        assert_same(&a, &b);
+
+        let mut a = T::new(10, 3);
+        a.feed("ab \u{301}".as_bytes());
+        let b = a.copy();
+        assert_same(&a, &b);
+        assert_eq!(b.text(), "ab \u{301}");
+    }
+
+    /// Cells never written between written ones are stepped over: they
+    /// stay unwritten, and a link around them stays one link.
+    #[test]
+    fn cells_never_written_are_stepped_over() {
+        let ids = |t: &T, cols: &[usize]| -> Vec<Option<String>> {
+            cols.iter()
+                .map(|&c| {
+                    let g = &t.term.grid;
+                    cell_link(g, &g[Line(0)][Column(c)]).map(|l| l.id().to_owned())
+                })
+                .collect()
+        };
+        let mut a = T::new(10, 3);
+        a.feed(b"\x1b]8;;http://x\x1b\\ab\x1b[5Gcd");
+        let vt = a.term.format(FormatOptions::snapshot());
+        assert!(vt.contains("ab\x1b[2Ccd"), "{vt:?}");
+        let b = a.copy();
+        assert_same(&a, &b);
+        assert!(b.term.grid[Line(0)][Column(2)].is_default());
+        assert!(b.term.grid[Line(0)][Column(3)].is_default());
+        let got = ids(&b, &[0, 1, 4, 5]);
+        assert!(
+            got[0].is_some() && got.iter().all(|id| *id == got[0]),
+            "{got:?}"
+        );
+
+        // The link the cursor writes in goes on as the same one.
+        let mut a = T::new(10, 3);
+        a.feed(b"\x1b]8;;http://x\x1b\\ab");
+        let mut b = a.copy();
+        a.feed(b"cd");
+        b.feed(b"cd");
+        let got = ids(&b, &[0, 1, 2, 3]);
+        assert!(
+            got[0].is_some() && got.iter().all(|id| *id == got[0]),
+            "{got:?}"
+        );
+    }
+
+    /// First on a row the client wraps onto, and on a row a wrap at the
+    /// bottom filled with the pen, cells never written are erased again.
+    #[test]
+    fn cells_never_written_on_a_wrapped_row_stay_unwritten() {
+        // The wrapped-onto row's first cell.
+        let mut a = T::new(5, 3);
+        a.feed(b"abcdefgh\x1b[2;1H\x1b[X");
+        assert!(a.term.grid[Line(1)][Column(0)].is_default());
+        let b = a.copy();
+        assert_same(&a, &b);
+        assert!(b.term.grid[Line(0)][Column(4)].wrapline());
+        assert!(b.term.grid[Line(1)][Column(0)].is_default());
+
+        // A wrap the client makes at the bottom (the original made it
+        // higher up, on a row still blank), in a pen with a background.
+        let mut a = T::new(5, 2);
+        a.feed(b"t1\r\n\r\n\x1b[Habcde\x1b[44mf\x1b[0m\x1b[4Gh");
+        assert_eq!(a.term.grid.history_size(), 1);
+        assert!(a.term.grid[Line(1)][Column(1)].is_default());
+        let b = a.copy();
+        assert_same(&a, &b);
+        for col in [1, 2] {
+            assert!(b.term.grid[Line(1)][Column(col)].is_default(), "{col}");
+        }
+    }
+
+    /// The blank that wraps the client onto a row whose first cell was
+    /// never written goes as output: under the prompt content a prompt
+    /// that ran a command leaves the client in, the wrap would mark the
+    /// row a continuation of it.
+    #[test]
+    fn a_wrap_onto_a_cell_never_written_after_a_command_start() {
+        let mut a = T::new(6, 2);
+        a.feed(b"h0\r\n\x1b]133;A\x07$ \x1b]133;C\x07abcdef\x1b[2;1H\x1b[X\x1b[2;2Hx\x1b[1;4H");
+        assert_eq!(a.term.grid.history_size(), 1);
+        assert!(a.term.grid[Line(1)][Column(0)].is_default());
+        let b = a.copy();
+        assert_same(&a, &b);
+        assert_eq!(a.shell(), b.shell());
+        assert!(b.term.grid[Line(1)][Column(0)].is_default());
+    }
+
+    /// A grapheme that would widen the last column's cell with autowrap
+    /// off is dropped, so the client doesn't widen (and wrap) it either.
+    #[test]
+    fn a_grapheme_with_no_room_to_widen() {
+        let mut a = T::new(7, 3);
+        a.feed("\x1b[?7labcdef\u{2764}\u{fe0f}\x1b[?7h\r\nl2\r\nl3\r\nl4".as_bytes());
+        let b = a.copy();
+        assert_same(&a, &b);
+        assert_eq!(b.term.grid.history_size(), 1);
+
+        let mut a = T::new(7, 3);
+        a.feed("\x1b[?7labcdef\u{2764}\u{fe0f}".as_bytes());
+        let b = a.copy();
+        assert_same(&a, &b);
+    }
+
+    /// CBT drops a pending wrap, so a copy's cursor is where it is.
+    #[test]
+    fn a_backward_tab_after_a_full_row() {
+        let mut a = T::new(10, 3);
+        a.feed(b"abcdefghij\x1b[Z");
+        let mut b = a.copy();
+        assert_same(&a, &b);
+        a.feed(b"X");
+        b.feed(b"X");
+        assert_same(&a, &b);
+        assert_eq!(a.term.grid[Line(0)][Column(8)].c(), 'X');
     }
 
     #[test]
