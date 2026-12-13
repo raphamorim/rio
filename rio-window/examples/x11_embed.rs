@@ -1,6 +1,9 @@
 //! A demonstration of embedding a winit window in an existing X11 application.
 use std::error::Error;
 
+#[path = "util/logger.rs"]
+mod logger;
+
 #[cfg(x11_platform)]
 fn main() -> Result<(), Box<dyn Error>> {
     use rio_window::application::ApplicationHandler;
@@ -55,7 +58,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .ok_or("Expected a 32-bit X11 window ID as the first argument.")?
         .parse::<u32>()?;
 
-    tracing_subscriber::fmt::init();
+    logger::init();
     let event_loop = EventLoop::new()?;
 
     let mut app = XEmbedDemo {

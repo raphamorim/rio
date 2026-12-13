@@ -2463,9 +2463,9 @@ impl Screen<'_> {
             let main_fd = *self.ctx().current().main_fd;
             let shell_pid = &self.ctx().current().shell_pid;
             match teletypewriter::spawn_daemon(program, args, main_fd, *shell_pid) {
-                Ok(_) => tracing::debug!("Launched {} with args {:?}", program, args),
+                Ok(_) => log::debug!("Launched {} with args {:?}", program, args),
                 Err(_) => {
-                    tracing::warn!("Unable to launch {} with args {:?}", program, args)
+                    log::warn!("Unable to launch {} with args {:?}", program, args)
                 }
             }
         }
@@ -2473,9 +2473,9 @@ impl Screen<'_> {
         #[cfg(windows)]
         {
             match teletypewriter::spawn_daemon(program, args) {
-                Ok(_) => tracing::debug!("Launched {} with args {:?}", program, args),
+                Ok(_) => log::debug!("Launched {} with args {:?}", program, args),
                 Err(_) => {
-                    tracing::warn!("Unable to launch {} with args {:?}", program, args)
+                    log::warn!("Unable to launch {} with args {:?}", program, args)
                 }
             }
         }
@@ -4841,7 +4841,7 @@ impl Screen<'_> {
 
         // Validate dimensions before calculation
         if cell_width <= 0.0 || cell_height <= 0.0 {
-            tracing::warn!(
+            log::warn!(
                 "Invalid cell dimensions for IME cursor positioning: {}x{}",
                 cell_width,
                 cell_height
@@ -4861,7 +4861,7 @@ impl Screen<'_> {
 
         // Validate final coordinates
         if pixel_x.is_nan() || pixel_y.is_nan() || pixel_x < 0.0 || pixel_y < 0.0 {
-            tracing::warn!("Invalid IME cursor coordinates: ({}, {})", pixel_x, pixel_y);
+            log::warn!("Invalid IME cursor coordinates: ({}, {})", pixel_x, pixel_y);
             return;
         }
 
@@ -5160,7 +5160,7 @@ fn shell_execute_open(target: &str) {
     // that appears to do nothing at all.
     let code = result as isize;
     if code <= 32 {
-        tracing::warn!("ShellExecuteW could not open {target}: code {code}");
+        log::warn!("ShellExecuteW could not open {target}: code {code}");
     }
 }
 

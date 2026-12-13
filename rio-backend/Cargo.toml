@@ -14,7 +14,7 @@ path = "src/lib.rs"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-tracing = { workspace = true }
+log = { workspace = true }
 
 # Most of the former dependencies (corcovado, copypasta, onig-based search,
 # simd, image_rs, …) moved with the terminal core to `rio-vt`. What remains

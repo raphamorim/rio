@@ -13,9 +13,9 @@ pub enum ClipboardType {
 // `ClipboardType` enum above, so the rest is gated behind the `clipboard`
 // feature.
 #[cfg(feature = "clipboard")]
-use raw_window_handle::RawDisplayHandle;
+use log::warn;
 #[cfg(feature = "clipboard")]
-use tracing::warn;
+use raw_window_handle::RawDisplayHandle;
 
 #[cfg(feature = "clipboard")]
 use copypasta::nop_clipboard::NopClipboardContext;

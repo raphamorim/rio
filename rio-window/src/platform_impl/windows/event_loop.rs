@@ -522,7 +522,7 @@ impl ActiveEventLoop {
         let inner = match WinCursor::new(&source.inner.0) {
             Ok(cursor) => cursor,
             Err(err) => {
-                tracing::warn!("Failed to create custom cursor: {err}");
+                log::warn!("Failed to create custom cursor: {err}");
                 WinCursor::Failed
             }
         };
@@ -802,7 +802,7 @@ fn wait_for_messages_impl(
         if let Err(error_code) = res {
             // We successfully got timer but failed to set it?
             // Should be some bug in our code.
-            tracing::trace!(
+            log::trace!(
                 "Failed to set high resolution timer: last error {}",
                 error_code
             );
@@ -837,7 +837,7 @@ fn wait_for_messages_impl(
         if result == WAIT_FAILED {
             // Well, nothing smart to do in such case.
             // Treat it as spurious wake up.
-            tracing::warn!(
+            log::warn!(
                 "Failed to MsgWaitForMultipleObjectsEx: error code {}",
                 GetLastError(),
             );

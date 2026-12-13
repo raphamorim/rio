@@ -4,7 +4,7 @@ use std::thread;
 #[cfg(not(web_platform))]
 use std::time;
 
-use ::tracing::{info, warn};
+use ::log::{info, warn};
 #[cfg(web_platform)]
 use web_time as time;
 
@@ -16,8 +16,8 @@ use rio_window::window::{Window, WindowId};
 
 #[path = "util/fill.rs"]
 mod fill;
-#[path = "util/tracing.rs"]
-mod tracing;
+#[path = "util/logger.rs"]
+mod logger;
 
 const WAIT_TIME: time::Duration = time::Duration::from_millis(100);
 const POLL_SLEEP_TIME: time::Duration = time::Duration::from_millis(100);
@@ -34,7 +34,7 @@ fn main() -> Result<(), impl std::error::Error> {
     #[cfg(web_platform)]
     console_error_panic_hook::set_once();
 
-    tracing::init();
+    logger::init();
 
     info!("Press '1' to switch to Wait mode.");
     info!("Press '2' to switch to WaitUntil mode.");

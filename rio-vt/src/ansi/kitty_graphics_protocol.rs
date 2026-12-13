@@ -1,9 +1,9 @@
 use crate::simd_base64;
 use crate::time::{Duration, Instant};
+use log::debug;
 use rio_graphics::{ColorType, GraphicData, GraphicId, ResizeCommand, ResizeParameter};
 use smallvec::SmallVec;
 use std::collections::HashMap;
-use tracing::debug;
 
 /// Maximum width or height (per axis) we accept for a kitty-graphics
 /// image. Matches upstream kitty. Anything larger is a DoS
