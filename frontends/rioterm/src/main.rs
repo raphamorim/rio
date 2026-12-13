@@ -117,7 +117,7 @@ fn setup_logs_by_filter_level(
     }
     logger::init(filter_level, file)?;
 
-    log::info!("logging level: {log_level}");
+    log::info!("logging level: {filter_level}");
     if log_file {
         log::info!("logging to a file: {}", log_file_path.display());
     }
