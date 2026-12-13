@@ -50,6 +50,7 @@ use attr::*;
 use base64::{engine::general_purpose, Engine as _};
 use bitflags::bitflags;
 use grid::row::Row;
+use log::{debug, info, trace, warn};
 use pos::{
     Boundary, CharsetIndex, Column, Cursor, CursorState, Direction, Line, Pos, Side,
 };
@@ -60,7 +61,6 @@ use std::ops::{Index, IndexMut, Range};
 use std::option::Option;
 use std::ptr;
 use std::sync::Arc;
-use tracing::{debug, info, trace, warn};
 use vi_mode::{ViModeCursor, ViMotion};
 
 pub type NamedColor = colors::NamedColor;

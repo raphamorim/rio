@@ -160,7 +160,7 @@ fn powershell_command(
         return None;
     }
     if !args.is_empty() {
-        tracing::info!("shell integration skipped: PowerShell spawn has configured args");
+        log::info!("shell integration skipped: PowerShell spawn has configured args");
         return None;
     }
     #[cfg(target_os = "windows")]
@@ -202,7 +202,7 @@ fn integration_dir() -> Option<&'static Path> {
             .join("rio")
             .join(format!("shell-integration-{}", env!("CARGO_PKG_VERSION")));
         if let Err(err) = materialize(&base) {
-            tracing::warn!("shell integration scripts not written: {err}");
+            log::warn!("shell integration scripts not written: {err}");
             return None;
         }
         Some(base)

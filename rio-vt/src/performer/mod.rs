@@ -34,6 +34,8 @@ use corcovado::unix::UnixReady;
 #[cfg(feature = "pty")]
 use corcovado::{self, Events, PollOpt, Ready};
 #[cfg(feature = "pty")]
+use log::error;
+#[cfg(feature = "pty")]
 use std::borrow::Cow;
 #[cfg(feature = "pty")]
 use std::io::{self, ErrorKind, Read};
@@ -45,8 +47,6 @@ use std::sync::Arc;
 use std::thread::{Builder, JoinHandle};
 #[cfg(feature = "pty")]
 use std::time::Instant;
-#[cfg(feature = "pty")]
-use tracing::error;
 
 /// Like `thread::spawn`, but with a `name` argument.
 #[cfg(feature = "pty")]
@@ -632,7 +632,7 @@ where
                         std::thread::sleep(std::time::Duration::from_millis(2));
                         continue;
                     }
-                    Err(err) => tracing::debug!("PTY final drain: {err}"),
+                    Err(err) => log::debug!("PTY final drain: {err}"),
                     _ => (),
                 }
                 break;
@@ -804,7 +804,7 @@ where
                     // The PTY is gone, a child that exited and closed
                     // its side; what was pending has nowhere to go. The
                     // reader notices the exit and stops this thread.
-                    tracing::debug!("PTY write failed, bytes dropped: {err}");
+                    log::debug!("PTY write failed, bytes dropped: {err}");
                     self.pending.clear();
                     self.written = 0;
                 }

@@ -223,7 +223,7 @@ fn family_candidates(
         source.select_family_by_name(name).ok()
     });
     let Some(family_handle) = family_handle else {
-        tracing::debug!("no family match for '{family_name}'");
+        log::debug!("no family match for '{family_name}'");
         return;
     };
     for handle in family_handle.fonts() {
@@ -233,7 +233,7 @@ fn family_candidates(
             #[cfg(not(target_os = "macos"))]
             let (weight, instance) = recover_instance(&font, handle, weight);
             let style_name = style_name(&font, handle);
-            tracing::debug!(
+            log::debug!(
                 "found candidate: weight={}, stretch={:?}, style={:?}",
                 weight.0,
                 props.stretch,
@@ -694,7 +694,7 @@ impl Database {
     pub fn query(&self, query: &Query) -> Option<ID> {
         use font_kit::family_name::FamilyName;
 
-        tracing::debug!("Query starting: {:?}", query);
+        log::debug!("Query starting: {:?}", query);
 
         // Convert query to font-kit family name
         for family in query.families {
@@ -718,7 +718,7 @@ impl Database {
             };
             let family_name_lower = family_name_str.to_lowercase();
 
-            tracing::debug!(
+            log::debug!(
                 "Searching for family: '{}' (lowercase: '{}')",
                 family_name_str,
                 family_name_lower
@@ -727,7 +727,7 @@ impl Database {
             let mut candidates = Vec::new();
 
             // Step 1: collect all font faces from additional sources (user directories)
-            tracing::debug!(
+            log::debug!(
                 "checking {} additional sources",
                 self.additional_sources.len()
             );
@@ -752,19 +752,19 @@ impl Database {
                 );
             }
 
-            tracing::debug!("Total candidates found: {}", candidates.len());
+            log::debug!("Total candidates found: {}", candidates.len());
 
             // Step 3: an exact style-name request wins over CSS matching.
             let chosen = query.style_name.and_then(|want| {
                 let index = candidates
                     .iter()
                     .position(|c| style_name_matches(c, want))?;
-                tracing::debug!("style name '{want}' matched candidate {index}");
+                log::debug!("style name '{want}' matched candidate {index}");
                 Some(index)
             });
             let chosen = chosen.or_else(|| find_best_match(&candidates, query));
             if let Some(index) = chosen {
-                tracing::debug!("Best match selected at index {}", index);
+                log::debug!("Best match selected at index {}", index);
                 let candidate = &candidates[index];
                 #[cfg(not(target_os = "macos"))]
                 let id = ID::from_handle(
@@ -778,11 +778,11 @@ impl Database {
                 let id = ID::from_handle(candidate.handle.clone());
                 return Some(id);
             } else {
-                tracing::debug!("No best match found from candidates");
+                log::debug!("No best match found from candidates");
             }
         }
 
-        tracing::debug!("Query failed: no fonts found");
+        log::debug!("Query failed: no fonts found");
         None
     }
 
@@ -795,15 +795,15 @@ impl Database {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn face_source(&self, id: ID) -> Option<(Source, u32)> {
         // Reconstruct handle from ID
-        tracing::debug!("face_source: getting source for ID");
+        log::debug!("face_source: getting source for ID");
         if let Some(handle) = id.to_handle() {
-            tracing::debug!("face_source: handle retrieved");
+            log::debug!("face_source: handle retrieved");
             match handle {
                 font_kit::handle::Handle::Path {
                     ref path,
                     font_index,
                 } => {
-                    tracing::debug!(
+                    log::debug!(
                         "face_source: Path source - {}, index {}",
                         path.display(),
                         font_index
@@ -811,14 +811,14 @@ impl Database {
                     return Some((Source::File(path.clone()), font_index));
                 }
                 font_kit::handle::Handle::Memory { bytes, font_index } => {
-                    tracing::debug!(
+                    log::debug!(
                         "face_source: Memory source, {} bytes, index {}",
                         bytes.len(),
                         font_index
                     );
                     // Try to find the actual file path for this font
                     if let Some(path) = find_font_path_from_data(&bytes) {
-                        tracing::debug!(
+                        log::debug!(
                             "face_source: Found file path for memory font: {}",
                             path.display()
                         );
@@ -832,9 +832,9 @@ impl Database {
                 }
             }
         } else {
-            tracing::debug!("face_source: handle is None!");
+            log::debug!("face_source: handle is None!");
         }
-        tracing::debug!("face_source: returning None");
+        log::debug!("face_source: returning None");
         None
     }
 
@@ -926,7 +926,7 @@ fn find_font_path_from_data(data: &[u8]) -> Option<PathBuf> {
     let target_name = get_font_name(&face)?;
     let target_name_lower = target_name.to_lowercase();
 
-    tracing::debug!("find_font_path_from_data: searching for '{}'", target_name);
+    log::debug!("find_font_path_from_data: searching for '{}'", target_name);
 
     // Search each directory for the font file
     for dir in get_font_dirs() {
@@ -965,7 +965,7 @@ fn find_font_path_from_data(data: &[u8]) -> Option<PathBuf> {
                 if let Ok(file_face) = ttf_parser::Face::parse(&mmap, index) {
                     if let Some(file_name) = get_font_name(&file_face) {
                         if file_name.to_lowercase() == target_name_lower {
-                            tracing::debug!(
+                            log::debug!(
                                 "find_font_path_from_data: found match at {}",
                                 path.display()
                             );
@@ -977,7 +977,7 @@ fn find_font_path_from_data(data: &[u8]) -> Option<PathBuf> {
         }
     }
 
-    tracing::debug!(
+    log::debug!(
         "find_font_path_from_data: no file found for '{}'",
         target_name
     );

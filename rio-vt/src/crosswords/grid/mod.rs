@@ -279,7 +279,7 @@ impl ExtrasTable {
             return id;
         }
         if self.slots.len() >= u16::MAX as usize {
-            tracing::warn!("ExtrasTable hit u16::MAX slots; dropping new extras");
+            log::warn!("ExtrasTable hit u16::MAX slots; dropping new extras");
             return 0;
         }
         let id = self.slots.len() as u16;

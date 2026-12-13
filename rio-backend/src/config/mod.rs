@@ -30,6 +30,7 @@ use crate::config::renderer::Renderer;
 use crate::config::title::Title;
 use crate::config::window::Window;
 use colors::Colors;
+use log::warn;
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::PathBuf;
@@ -37,7 +38,6 @@ use std::{default::Default, fs::File};
 #[cfg(feature = "renderer")]
 use sugarloaf::font::fonts::SugarloafFonts;
 use theme::{AdaptiveColors, AdaptiveTheme, AppearanceTheme, Theme};
-use tracing::warn;
 
 /// `program` of `None` means no program was configured, so the user's default
 /// shell is used (and, on macOS, started as a login shell).
@@ -335,7 +335,7 @@ pub fn config_file_content() -> String {
 pub fn create_config_file(path: Option<PathBuf>) {
     let default_file_path = path.clone().unwrap_or(config_file_path());
     if default_file_path.exists() {
-        tracing::info!(
+        log::info!(
             "configuration file already exists at {}",
             default_file_path.display()
         );
@@ -346,32 +346,27 @@ pub fn create_config_file(path: Option<PathBuf>) {
         let default_dir_path = config_dir_path();
         match std::fs::create_dir_all(&default_dir_path) {
             Ok(_) => {
-                tracing::info!(
-                    "configuration path created {}",
-                    default_dir_path.display()
-                );
+                log::info!("configuration path created {}", default_dir_path.display());
             }
             Err(err_message) => {
-                tracing::error!("could not create config directory: {err_message}");
+                log::error!("could not create config directory: {err_message}");
             }
         }
     }
 
     match File::create(&default_file_path) {
         Err(err_message) => {
-            tracing::error!(
+            log::error!(
                 "could not create config file {}: {err_message}",
                 default_file_path.display()
             )
         }
         Ok(mut created_file) => {
-            tracing::info!("configuration file created {}", default_file_path.display());
+            log::info!("configuration file created {}", default_file_path.display());
 
             if let Err(err_message) = writeln!(created_file, "{}", config_file_content())
             {
-                tracing::error!(
-                    "could not update config file with defaults: {err_message}"
-                )
+                log::error!("could not update config file with defaults: {err_message}")
             }
         }
     }
