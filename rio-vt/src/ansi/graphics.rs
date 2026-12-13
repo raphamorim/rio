@@ -585,6 +585,10 @@ pub struct Graphics {
     /// Shared palette for Sixel graphics.
     pub sixel_shared_palette: Option<Vec<ColorRgb>>,
 
+    /// The shared palette as it was when the Sixel graphic being parsed
+    /// began (which has it meanwhile), for an abort to put back.
+    pub sixel_palette_before: Option<Vec<ColorRgb>>,
+
     /// Cell height in pixels.
     pub cell_height: f32,
 
@@ -686,6 +690,7 @@ impl Default for Graphics {
             pending_images: Vec::new(),
             texture_operations: Arc::new(Mutex::new(Vec::new())),
             sixel_shared_palette: None,
+            sixel_palette_before: None,
             cell_height: 0.0,
             cell_width: 0.0,
             sixel_parser: None,
