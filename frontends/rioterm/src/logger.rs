@@ -13,7 +13,12 @@ struct Logger {
 
 impl Log for Logger {
     fn enabled(&self, metadata: &Metadata) -> bool {
-        metadata.level() <= self.level
+        let level = if is_rio(metadata.target()) {
+            self.level
+        } else {
+            self.level.min(LevelFilter::Warn)
+        };
+        metadata.level() <= level
     }
 
     fn log(&self, record: &Record) {
@@ -63,6 +68,21 @@ impl Log for Logger {
     }
 }
 
+fn is_rio(target: &str) -> bool {
+    let krate = target.split("::").next().unwrap_or(target);
+    krate == "rio"
+        || krate.starts_with("rio_")
+        || matches!(krate, "sugarloaf" | "teletypewriter" | "corcovado")
+}
+
+pub fn log_panics() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        log::error!("{info}\n{}", std::backtrace::Backtrace::force_capture());
+        previous(info);
+    }));
+}
+
 pub fn init(level: LevelFilter, file: Option<File>) -> Result<(), log::SetLoggerError> {
     let color = std::io::stdout().is_terminal()
         && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty());
@@ -74,4 +94,32 @@ pub fn init(level: LevelFilter, file: Option<File>) -> Result<(), log::SetLogger
     }))?;
     log::set_max_level(level);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_rio;
+
+    #[test]
+    fn rio_targets() {
+        for target in [
+            "rio",
+            "rio::screen",
+            "rio_window::platform_impl",
+            "sugarloaf::font",
+            "teletypewriter",
+            "corcovado::poll",
+        ] {
+            assert!(is_rio(target), "{target}");
+        }
+        for target in [
+            "wgpu_core::device",
+            "naga::back",
+            "zbus",
+            "riot",
+            "sugarloaf_extra",
+        ] {
+            assert!(!is_rio(target), "{target}");
+        }
+    }
 }

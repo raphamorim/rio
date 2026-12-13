@@ -116,6 +116,9 @@ fn setup_logs_by_filter_level(
         file = Some(std::fs::File::create(&log_file_path)?);
     }
     logger::init(filter_level, file)?;
+    if log_file {
+        logger::log_panics();
+    }
 
     log::info!("logging level: {filter_level}");
     if log_file {
