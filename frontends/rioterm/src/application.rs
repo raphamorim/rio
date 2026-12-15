@@ -2407,6 +2407,9 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                 }
 
                 route.window.screen.resize(new_size);
+                // A pixel resize can leave the terminal row and column counts unchanged.
+                #[cfg(target_os = "windows")]
+                route.window.screen.mark_dirty();
                 if self.title_tracks_size {
                     route.window.screen.refresh_titles();
                 }
@@ -2423,6 +2426,20 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                     .screen
                     .set_scale(scale, route.window.winit_window.inner_size());
                 route.window.update_vblank_interval();
+                route.request_redraw();
+            }
+
+            #[cfg(target_os = "windows")]
+            WindowEvent::DpiMoveCompleted => {
+                // An idle terminal skips presentation when no panel is dirty.
+                // Rebuild the visible panes once at the final size and scale.
+                let grid = route.window.screen.context_manager.current_grid_mut();
+                for pane in grid.contexts_mut().values_mut() {
+                    pane.context_mut()
+                        .renderable_content
+                        .pending_update
+                        .set_terminal_damage(rio_backend::event::TerminalDamage::Full);
+                }
                 route.request_redraw();
             }
 

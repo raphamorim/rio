@@ -10,6 +10,8 @@ pub struct WgpuContext<'a> {
     pub adapter_info: wgpu::AdapterInfo,
     surface_caps: wgpu::SurfaceCapabilities,
     pub size: SugarloafWindowSize,
+    #[cfg(target_os = "windows")]
+    configured_size: (u32, u32),
     pub scale: f32,
     pub supports_f16: bool,
     pub colorspace: Colorspace,
@@ -240,6 +242,8 @@ impl<'a> WgpuContext<'a> {
             surface,
             format,
             alpha_mode,
+            #[cfg(target_os = "windows")]
+            configured_size: (size.width as u32, size.height as u32),
             size: SugarloafWindowSize {
                 width: size.width,
                 height: size.height,
@@ -281,6 +285,31 @@ impl<'a> WgpuContext<'a> {
         self.size.width = width as f32;
         self.size.height = height as f32;
 
+        // On Windows, reconfiguring the swap chain discards the displayed
+        // contents. Coalesce DPI and size changes until a frame is ready.
+        #[cfg(not(target_os = "windows"))]
+        self.configure_surface(width, height);
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(crate) fn acquire_surface_frame(
+        &mut self,
+    ) -> (wgpu::CurrentSurfaceTexture, bool) {
+        let size = (self.size.width as u32, self.size.height as u32);
+        let resized = self.configured_size != size;
+        if resized {
+            self.configure_surface(size.0, size.1);
+            self.configured_size = size;
+        }
+        let frame = self.surface.get_current_texture();
+        if matches!(frame, wgpu::CurrentSurfaceTexture::Outdated) {
+            self.configure_surface(size.0, size.1);
+            return (self.surface.get_current_texture(), resized);
+        }
+        (frame, resized)
+    }
+
+    fn configure_surface(&self, width: u32, height: u32) {
         // Configure view formats for wide color gamut support
         let view_formats = match self.colorspace {
             Colorspace::DisplayP3 | Colorspace::Rec2020 => {
