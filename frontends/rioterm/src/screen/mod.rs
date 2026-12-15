@@ -88,11 +88,6 @@ pub struct Screen<'screen> {
     last_focused_match: Option<rio_backend::crosswords::search::Match>,
     last_ime_cursor_pos: Option<(f32, f32, f32)>,
     hints_config: Vec<std::rc::Rc<rio_backend::config::hints::Hint>>,
-    /// Hint regexes compiled on first use, keyed by pattern. Hover
-    /// hit-testing runs on every mouse move; recompiling the URL
-    /// pattern each time is measurable jank.
-    hint_regex_cache:
-        std::cell::RefCell<std::collections::HashMap<String, std::rc::Rc<onig::Regex>>>,
     /// The viewport cell and modifiers of the last hover-hint probe
     /// that found nothing. Mouse events arrive per pixel; re-probing
     /// the same cell would re-extract and re-scan the logical line for
@@ -351,7 +346,6 @@ impl Screen<'_> {
                 .iter()
                 .map(|h| std::rc::Rc::new(h.clone()))
                 .collect(),
-            hint_regex_cache: Default::default(),
             last_hint_probe: None,
             mouse_bindings: crate::bindings::default_mouse_bindings(),
             modifiers: Modifiers::default(),
@@ -2374,19 +2368,10 @@ impl Screen<'_> {
         })
     }
 
-    /// Compiled regex for a hint pattern, from the cache when possible.
-    /// A pattern that fails to compile is cached as absent implicitly:
-    /// the failed compile repeats, but invalid patterns are a config
-    /// error and rare.
+    /// Compiled regex for a hint pattern, from the shared cache when
+    /// possible; a pattern that fails to compile is warned about once.
     fn compiled_hint_regex(&self, pattern: &str) -> Option<std::rc::Rc<onig::Regex>> {
-        if let Some(regex) = self.hint_regex_cache.borrow().get(pattern) {
-            return Some(regex.clone());
-        }
-        let regex = std::rc::Rc::new(onig::Regex::new(pattern).ok()?);
-        self.hint_regex_cache
-            .borrow_mut()
-            .insert(pattern.to_string(), regex.clone());
-        Some(regex)
+        crate::hints::cached_hint_regex(pattern)
     }
 
     /// Whether a hint (regex match or OSC 8 link) is currently highlighted
