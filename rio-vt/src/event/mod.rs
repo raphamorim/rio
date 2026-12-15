@@ -567,9 +567,35 @@ pub struct SearchState {
 
     /// Compiled search automatons.
     pub dfas: Option<RegexSearch>,
+
+    /// The query string `dfas` was last built for, so unchanged queries
+    /// (e.g. history navigation) skip the four-DFA rebuild.
+    pub built_for: Option<String>,
 }
 
 impl SearchState {
+    /// Rebuild the search DFAs when the query changed since the last
+    /// build, so unchanged queries (history navigation) keep the
+    /// compiled automaton. Returns `Some(false)` when a search is
+    /// active with a query (fresh build or reuse), `None` when the
+    /// query is empty — the caller resets search state then.
+    pub fn refresh_dfas(&mut self) -> Option<bool> {
+        let Some(regex) = self.regex().cloned() else {
+            return None;
+        };
+        if regex.is_empty() {
+            self.dfas = None;
+            self.built_for = None;
+            return None;
+        }
+        if self.built_for.as_deref() == Some(regex.as_str()) {
+            return Some(false);
+        }
+        self.dfas = RegexSearch::new(&regex).ok();
+        self.built_for = Some(regex);
+        Some(true)
+    }
+
     /// Search regex text if a search is active.
     pub fn regex(&self) -> Option<&String> {
         self.history_index.and_then(|index| self.history.get(index))
@@ -617,6 +643,7 @@ impl Default for SearchState {
             history: Default::default(),
             origin: Default::default(),
             dfas: Default::default(),
+            built_for: Default::default(),
         }
     }
 }
