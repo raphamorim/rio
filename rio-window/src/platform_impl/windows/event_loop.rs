@@ -2547,15 +2547,14 @@ unsafe fn public_window_callback_inner(
                 }
             }
 
-            let new_outer_rect: RECT;
             // During a live move, MonitorFromWindow can still identify the previous
             // monitor. Nudging the window back there can trap it at the DPI boundary.
             // Follow Windows' proposed bounds unless the client chose a different size.
-            if window_flags.contains(WindowFlags::MARKER_MOVING)
+            let new_outer_rect = if window_flags.contains(WindowFlags::MARKER_MOVING)
                 && allow_resize
                 && new_physical_inner_size == default_inner_size
             {
-                new_outer_rect = suggested_rect;
+                suggested_rect
             } else {
                 let suggested_ul = (
                     suggested_rect.left + margin_left,
@@ -2602,7 +2601,7 @@ unsafe fn public_window_callback_inner(
                     unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONULL) };
                 let conservative_rect_monitor =
                     unsafe { MonitorFromRect(&conservative_rect, MONITOR_DEFAULTTONULL) };
-                new_outer_rect = if conservative_rect_monitor == new_dpi_monitor {
+                if conservative_rect_monitor == new_dpi_monitor {
                     conservative_rect
                 } else {
                     let get_monitor_rect = |monitor| {
@@ -2657,8 +2656,8 @@ unsafe fn public_window_callback_inner(
                     }
 
                     conservative_rect
-                };
-            }
+                }
+            };
 
             unsafe {
                 SetWindowPos(
