@@ -36,7 +36,6 @@ use rio_backend::clipboard::ClipboardType;
 use rio_backend::config::layout::Margin;
 use rio_backend::config::renderer::Backend;
 use rio_backend::crosswords::pos::{Boundary, Direction, Line};
-use rio_backend::crosswords::search::RegexSearch;
 use rio_backend::error::{RioError, RioErrorLevel, RioErrorType};
 use rio_backend::event::{ClickState, EventProxy, SearchState};
 use rio_backend::sugarloaf::{
@@ -3296,6 +3295,7 @@ impl Screen<'_> {
         }
 
         self.search_state.dfas = None;
+        self.search_state.built_for = None;
         self.exit_search();
         self.update_hint_state();
     }
@@ -3348,21 +3348,15 @@ impl Screen<'_> {
     }
 
     fn update_search(&mut self) {
-        let regex = match self.search_state.regex() {
-            Some(regex) => regex,
-            None => return,
-        };
-
-        if regex.is_empty() {
-            // Stop search if there's nothing to search for.
-            self.search_reset_state();
-            self.search_state.dfas = None;
-        } else {
-            // Create search dfas for the new regex string.
-            self.search_state.dfas = RegexSearch::new(regex).ok();
-
-            // Update search highlighting.
-            self.goto_match(MAX_SEARCH_WHILE_TYPING);
+        match self.search_state.refresh_dfas() {
+            None => {
+                // Stop search if there's nothing to search for.
+                self.search_reset_state();
+            }
+            Some(_) => {
+                // Update search highlighting.
+                self.goto_match(MAX_SEARCH_WHILE_TYPING);
+            }
         }
     }
 
