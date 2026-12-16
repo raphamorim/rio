@@ -395,13 +395,31 @@ impl<T: GridSquare + Default + PartialEq + Clone> Grid<T> {
 
     #[inline]
     pub fn scroll_down(&mut self, region: &Range<Line>, positions: usize) {
+        if self.scroll_down_unmarked(region, positions) {
+            self.mark_region_dirty(region);
+        }
+    }
+
+    #[inline]
+    pub fn mark_region_dirty(&mut self, region: &Range<Line>) {
+        self.raw
+            .mark_lines_dirty(region.start, (region.end.0 - region.start.0) as usize);
+    }
+
+    /// `scroll_down` leaving moved rows their own dirty bit. False when
+    /// the whole region was cleared.
+    pub fn scroll_down_unmarked(
+        &mut self,
+        region: &Range<Line>,
+        positions: usize,
+    ) -> bool {
         // When rotating the entire region, just reset everything.
         if region.end - region.start <= positions {
             for i in (region.start.0..region.end.0).map(Line::from) {
                 self.raw[i].reset(&self.cursor.template);
             }
 
-            return;
+            return false;
         }
 
         // Which implementation we can use depends on the existence of a scrollback history.
@@ -447,12 +465,7 @@ impl<T: GridSquare + Default + PartialEq + Clone> Grid<T> {
             }
         }
 
-        // See `scroll_up` for the rationale — `raw.swap` / `raw.rotate`
-        // don't propagate `Row::dirty` across line indices, so we mark
-        // the whole region dirty at the end.
-        for i in (region.start.0..region.end.0).map(Line::from) {
-            self.raw[i].dirty = true;
-        }
+        true
     }
 
     pub fn cursor_square(&mut self) -> &mut T {
@@ -467,16 +480,28 @@ impl<T: GridSquare + Default + PartialEq + Clone> Grid<T> {
         // Storage-level shifts below (`raw.swap`, `raw.rotate`) move
         // row content between line indices without going through
         // `IndexMut`, so the moved Row's `dirty` bit travels with the
-        // content rather than tracking the destination line. We mark
-        // the whole region dirty at the end so the snapshot picks up
-        // the post-scroll layout. Same fix for `scroll_down` below.
+        // content rather than tracking the destination line. The region
+        // is marked dirty after the move so the snapshot picks up the
+        // post-scroll layout. Full-screen scrolls skip this; the caller
+        // marks full damage, and the snapshot's full path copies rows
+        // regardless of the bit.
+        if self.scroll_up_unmarked(region, positions)
+            && (region.start.0 != 0 || region.end.0 as usize != self.screen_lines())
+        {
+            self.mark_region_dirty(region);
+        }
+    }
+
+    /// `scroll_up` leaving moved rows their own dirty bit. False when
+    /// the whole region was cleared.
+    pub fn scroll_up_unmarked(&mut self, region: &Range<Line>, positions: usize) -> bool {
         // When rotating the entire region with fixed lines at the top, just reset everything.
         if region.end - region.start <= positions && region.start != 0 {
             for i in (region.start.0..region.end.0).map(Line::from) {
                 self.raw[i].reset(&self.cursor.template);
             }
 
-            return;
+            return false;
         }
 
         // Only rotate the entire history if the active region starts at the top.
@@ -530,15 +555,7 @@ impl<T: GridSquare + Default + PartialEq + Clone> Grid<T> {
             self.raw[i].reset(&self.cursor.template);
         }
 
-        // Mark every row in the region dirty. Reset rows above already
-        // got `dirty = true` from `Row::reset`; the swap/rotate'd ones
-        // still have whatever bit they carried in via the source line.
-        // Full-screen scrolls skip this; the caller marks full damage,
-        // and the snapshot's full path copies rows regardless of the bit.
-        if region.start.0 != 0 || region.end.0 as usize != self.screen_lines() {
-            self.raw
-                .mark_lines_dirty(region.start, (region.end.0 - region.start.0) as usize);
-        }
+        true
     }
 
     pub fn clear_viewport(&mut self) {

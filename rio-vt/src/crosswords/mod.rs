@@ -41,7 +41,7 @@ use crate::crosswords::colors::term::TermColors;
 use crate::crosswords::grid::{Dimensions, Grid, GridSquare, Scroll};
 use crate::crosswords::square::{CellFlags, Wide};
 use crate::event::WindowId;
-use crate::event::{EventListener, RioEvent, TerminalDamage};
+use crate::event::{EventListener, RioEvent, ScrollDamage, TerminalDamage};
 use crate::performer::handler::Handler;
 use crate::performer::parser::Params;
 use crate::selection::{Selection, SelectionRange, SelectionType};
@@ -273,6 +273,47 @@ struct TermDamageState {
     /// Where the rendered cursor was when the last frame was consumed:
     /// the vi cursor in vi mode, the terminal cursor otherwise.
     last_cursor: Pos,
+
+    /// Rows of one scroll region moved since damage was last reset, in
+    /// viewport rows.
+    scroll: Option<ScrollDamage>,
+
+    /// The display offset the last snapshot's rows and the moves
+    /// recorded since account for. A snapshot taken at another offset
+    /// copies every row.
+    view_offset: usize,
+
+    /// The moves `reset` consumed and no snapshot has applied yet.
+    rotation: Rotation,
+}
+
+/// What a snapshot owes the rows it holds for moves already reported.
+#[derive(Debug, Clone, Copy, Default)]
+enum Rotation {
+    #[default]
+    None,
+    Rotate(ScrollDamage),
+    /// Moves that don't add up to one rotation: copy every row.
+    Lost,
+}
+
+impl Rotation {
+    fn absorb(&mut self, scroll: ScrollDamage) {
+        *self = match *self {
+            Rotation::None => Rotation::Rotate(scroll),
+            Rotation::Rotate(mut held)
+                if held.start == scroll.start && held.end == scroll.end =>
+            {
+                held.delta += scroll.delta;
+                if held.delta.unsigned_abs() as usize >= held.end - held.start {
+                    Rotation::Lost
+                } else {
+                    Rotation::Rotate(held)
+                }
+            }
+            _ => Rotation::Lost,
+        };
+    }
 }
 
 impl TermDamageState {
@@ -283,6 +324,9 @@ impl TermDamageState {
             full: true,
             lines,
             last_cursor: Default::default(),
+            scroll: None,
+            rotation: Rotation::None,
+            view_offset: 0,
         }
     }
 
@@ -291,6 +335,8 @@ impl TermDamageState {
         // Reset point, so old cursor won't end up outside of the viewport.
         self.last_cursor = Default::default();
         self.full = true;
+        self.scroll = None;
+        self.rotation = Rotation::None;
 
         self.lines.clear();
         self.lines.reserve(num_lines);
@@ -309,6 +355,17 @@ impl TermDamageState {
     fn reset(&mut self) {
         self.full = false;
         self.lines.iter_mut().for_each(|line| line.reset());
+        if let Some(scroll) = self.scroll.take() {
+            self.rotation.absorb(scroll);
+        }
+    }
+
+    /// Every move not yet applied to a snapshot, reported or not.
+    fn take_rotation(&mut self) -> Rotation {
+        if let Some(scroll) = self.scroll.take() {
+            self.rotation.absorb(scroll);
+        }
+        std::mem::take(&mut self.rotation)
     }
 }
 
@@ -780,7 +837,7 @@ impl<U: EventListener> Crosswords<U> {
         let cursor = self.rendered_cursor_pos();
         let previous_cursor = mem::replace(&mut self.damage.last_cursor, cursor);
 
-        if self.damage.full {
+        if self.damage.full || self.damage.scroll.is_some() {
             return TermDamage::Full;
         }
 
@@ -824,6 +881,8 @@ impl<U: EventListener> Crosswords<U> {
     pub fn peek_damage_event(&self) -> Option<TerminalDamage> {
         if self.damage.full {
             Some(TerminalDamage::Full)
+        } else if let Some(scroll) = self.damage.scroll {
+            Some(TerminalDamage::Scroll(scroll))
         } else if self.damage.lines.iter().any(|line| line.is_damaged())
             || self.damage.last_cursor != self.rendered_cursor_pos()
         {
@@ -842,6 +901,9 @@ impl<U: EventListener> Crosswords<U> {
     /// cell as a run of its own rebuilds both from the rows it holds.
     #[inline]
     pub fn reset_damage(&mut self) {
+        if self.damage.full {
+            self.damage.view_offset = self.grid.display_offset();
+        }
         self.damage.reset();
         self.damage.last_cursor = self.rendered_cursor_pos();
     }
@@ -1567,7 +1629,9 @@ impl<U: EventListener> Crosswords<U> {
         }
 
         // Check if there's any partial damage
-        if self.damage.lines.iter().any(|line| line.is_damaged()) {
+        if self.damage.scroll.is_some()
+            || self.damage.lines.iter().any(|line| line.is_damaged())
+        {
             return true;
         }
 
@@ -1609,17 +1673,9 @@ impl<U: EventListener> Crosswords<U> {
 
         // Scroll between origin and bottom
         self.grid.sync_template_style();
-        self.grid.scroll_down(&region, lines);
-        // Mark the scroll region as damaged; a full-screen region
-        // coalesces into full damage, like scroll_up_relative. The rows
-        // themselves were marked by the grid.
-        if region.start.0 == 0 && region.end.0 as usize == self.grid.screen_lines() {
-            self.mark_fully_damaged();
-        } else {
-            for line in region.start.0..region.end.0 {
-                self.damage.damage_line(line as usize);
-            }
-        }
+        let offset = self.grid.display_offset();
+        let moved = self.grid.scroll_down_unmarked(&region, lines);
+        self.damage_scroll(&region, -(lines as i32), moved, offset);
         // Partial-region scrolls move grid-plane images with their
         // content (kitty placements float and are not adjusted).
         self.shift_atlas_placements_in_region(&region, lines as i64);
@@ -1647,25 +1703,7 @@ impl<U: EventListener> Crosswords<U> {
 
         self.grid.sync_template_style();
         let pinned_offset = self.grid.display_offset();
-        self.grid.scroll_up(&region, lines);
-
-        // A viewport pinned in scrollback normally absorbs the scroll:
-        // the offset grows and the same absolute rows stay on screen.
-        // At the history cap the offset clamps, the view slides, and
-        // every visible row changes while the region damage below only
-        // covers active-area lines. Nothing less than full damage is
-        // correct then. The same holds when the region ends above the
-        // bottom and a fixed row below it is on screen: the offset grew
-        // but the fixed rows kept their grid index, so they moved down
-        // the viewport without changing.
-        let offset = self.grid.display_offset();
-        if region.start == 0
-            && pinned_offset != 0
-            && (offset != pinned_offset + lines
-                || region.end.0 as usize + offset < self.grid.screen_lines())
-        {
-            self.mark_fully_damaged();
-        }
+        let moved = self.grid.scroll_up_unmarked(&region, lines);
 
         // Scroll vi mode cursor.
         let viewport_top = Line(-(self.grid.display_offset() as i32));
@@ -1678,15 +1716,7 @@ impl<U: EventListener> Crosswords<U> {
         if (top <= *line) && region.end > *line {
             *line = std::cmp::max(*line - lines, top);
         }
-        // Mark the scroll region as damaged; a full-screen region
-        // coalesces into full damage, like scroll_down_relative.
-        if region.start.0 == 0 && region.end.0 as usize == self.grid.screen_lines() {
-            self.mark_fully_damaged();
-        } else {
-            for line in region.start.0..region.end.0 {
-                self.damage.damage_line(line as usize);
-            }
-        }
+        self.damage_scroll(&region, lines as i32, moved, pinned_offset);
         if !self.graphics.kitty_placements.is_empty() {
             // Placements whose rows all scrolled off the ring expire,
             // like kitty: the image data survives for future
@@ -1710,6 +1740,90 @@ impl<U: EventListener> Crosswords<U> {
             self.shift_atlas_placements_in_region(&region, -(lines as i64));
         }
         self.expire_atlas_placements();
+    }
+
+    /// Record that the rows of `region` moved up by `delta` lines,
+    /// down when negative, as a move of viewport rows, with the display
+    /// offset at `before` until then. A move that is not one rotation of
+    /// one range damages the rows instead.
+    fn damage_scroll(
+        &mut self,
+        region: &Range<Line>,
+        delta: i32,
+        moved: bool,
+        before: usize,
+    ) {
+        if self.damage.full {
+            return;
+        }
+        if before != self.damage.view_offset {
+            self.mark_fully_damaged();
+            return;
+        }
+        let offset = self.grid.display_offset();
+        self.damage.view_offset = offset;
+        if !moved {
+            self.damage_region(region);
+            return;
+        }
+        let screen = self.grid.screen_lines();
+        let (start, end, delta) = if delta > 0 && region.start.0 == 0 && before != 0 {
+            let slid = delta - (offset - before) as i32;
+            if region.end.0 as usize + before < screen {
+                // A fixed row below the region is on screen: the rows
+                // above it slid while it stayed.
+                self.mark_fully_damaged();
+                return;
+            }
+            (0, screen, slid)
+        } else {
+            let start = region.start.0 as usize + offset;
+            if start >= screen {
+                return;
+            }
+            (start, (region.end.0 as usize + offset).min(screen), delta)
+        };
+        let scroll = match &mut self.damage.scroll {
+            None => self
+                .damage
+                .scroll
+                .insert(ScrollDamage { start, end, delta }),
+            Some(scroll) if scroll.start == start && scroll.end == end => {
+                scroll.delta += delta;
+                scroll
+            }
+            Some(_) => {
+                self.damage_view_rows(start, end);
+                return;
+            }
+        };
+        if scroll.delta.unsigned_abs() as usize >= end - start {
+            self.damage.scroll = None;
+            self.damage_view_rows(start, end);
+        }
+    }
+
+    fn damage_view_rows(&mut self, start: usize, end: usize) {
+        if start == 0 && end == self.grid.screen_lines() {
+            self.mark_fully_damaged();
+            return;
+        }
+        let offset = self.grid.display_offset() as i32;
+        for y in start..end {
+            self.grid[Line(y as i32 - offset)].dirty = true;
+            self.damage.damage_line(y);
+        }
+    }
+
+    fn damage_region(&mut self, region: &Range<Line>) {
+        if region.start.0 == 0 && region.end.0 as usize == self.grid.screen_lines() {
+            self.mark_fully_damaged();
+            return;
+        }
+        self.grid.mark_region_dirty(region);
+        for line in region.start.0..region.end.0 {
+            self.damage.damage_line(line as usize);
+        }
     }
 
     /// Drop sixel/iTerm2 placements whose rows all scrolled off the
@@ -2704,49 +2818,56 @@ impl<U: EventListener> Crosswords<U> {
 
     /// Copy the visible rows marked dirty into `dst`, or every visible
     /// row when `damage` is full or the buffers are the wrong size,
-    /// marking each copied row dirty for the renderer, and record their
-    /// styles on `pending`. The caller fills `row_styles` from `pending`
-    /// once per snapshot, after releasing the terminal lock; until then
-    /// the per-cell styles of the copied rows are stale.
+    /// marking each copied row dirty for the renderer, and resolve
+    /// their styles into `row_styles`.
+    ///
+    /// When rows of a scroll region moved since the last snapshot, and
+    /// this one is not full, `dst` and `row_styles` are rotated the same
+    /// way first and only the rows the move exposed, plus dirty ones,
+    /// are copied. The rotation is returned: a renderer that keeps
+    /// per-row output for `dst` rotates it too, or rebuilds every row.
     pub fn snapshot_visible(
         &mut self,
         damage: &crate::event::TerminalDamage,
         dst: &mut Vec<Row<Square>>,
         row_styles: &mut Vec<Vec<crate::crosswords::style::Style>>,
         extras: &mut rustc_hash::FxHashMap<u16, crate::crosswords::square::Extras>,
-    ) {
+    ) -> Option<ScrollDamage> {
         use crate::event::TerminalDamage;
         let (start, end) = self.visible_line_bounds();
         let count = (end - start) as usize;
+        let view_offset =
+            std::mem::replace(&mut self.damage.view_offset, self.grid.display_offset());
+        let scroll = match self.damage.take_rotation() {
+            Rotation::None => None,
+            Rotation::Rotate(scroll)
+                if view_offset == self.grid.display_offset() && scroll.end <= count =>
+            {
+                Some(scroll)
+            }
+            Rotation::Rotate(_) | Rotation::Lost => {
+                return self.snapshot_all(start, end, dst, row_styles, extras);
+            }
+        };
 
         let needs_full = matches!(damage, TerminalDamage::Full)
             || dst.len() != count
-            || row_styles.len() != count;
+            || row_styles.len() != count
+            || view_offset != self.grid.display_offset();
 
         // Styles are resolved to values per copied row, so the snapshot
         // holds no style ids at all: sweeps reusing ids, table growth,
         // and grid swaps can't affect rows copied on earlier frames.
         if needs_full {
-            // Every full-screen scroll lands here, so a flood of output
-            // takes this path on every frame. The rows already in `dst`
-            // keep their buffers: `copy_from` writes into them, and only
-            // slots that do not exist yet allocate.
-            dst.truncate(count);
-            dst.reserve(count - dst.len());
-            row_styles.resize_with(count, Vec::new);
-            extras.clear();
-            for (i, row_idx) in (start..end).enumerate() {
-                let src = &self.grid[Line(row_idx)];
-                match dst.get_mut(i) {
-                    Some(row) => row.copy_from(src),
-                    None => dst.push(src.clone()),
-                }
-                dst[i].dirty = true;
-                self.grid.resolve_row_styles(src, &mut row_styles[i]);
-                self.refresh_row_extras(src, extras);
-                self.grid[Line(row_idx)].dirty = false;
+            return self.snapshot_all(start, end, dst, row_styles, extras);
+        }
+
+        if let Some(scroll) = scroll {
+            scroll.rotate(dst);
+            scroll.rotate(row_styles);
+            for y in scroll.exposed() {
+                self.grid[Line(start + y as i32)].dirty = true;
             }
-            return;
         }
 
         // One walk over the viewport: a dirty row is copied and its bit
@@ -2767,6 +2888,39 @@ impl<U: EventListener> Crosswords<U> {
             self.refresh_row_extras(src, extras);
             self.grid[Line(row_idx)].dirty = false;
         }
+        scroll
+    }
+
+    /// Copy every visible row, `start..end` in grid lines.
+    fn snapshot_all(
+        &mut self,
+        start: i32,
+        end: i32,
+        dst: &mut Vec<Row<Square>>,
+        row_styles: &mut Vec<Vec<crate::crosswords::style::Style>>,
+        extras: &mut rustc_hash::FxHashMap<u16, crate::crosswords::square::Extras>,
+    ) -> Option<ScrollDamage> {
+        let count = (end - start) as usize;
+        // Output that scrolls a screen or more between frames lands
+        // here on every frame. The rows already in `dst`
+        // keep their buffers: `copy_from` writes into them, and only
+        // slots that do not exist yet allocate.
+        dst.truncate(count);
+        dst.reserve(count - dst.len());
+        row_styles.resize_with(count, Vec::new);
+        extras.clear();
+        for (i, row_idx) in (start..end).enumerate() {
+            let src = &self.grid[Line(row_idx)];
+            match dst.get_mut(i) {
+                Some(row) => row.copy_from(src),
+                None => dst.push(src.clone()),
+            }
+            dst[i].dirty = true;
+            self.grid.resolve_row_styles(src, &mut row_styles[i]);
+            self.refresh_row_extras(src, extras);
+            self.grid[Line(row_idx)].dirty = false;
+        }
+        None
     }
 
     /// Insert (overwriting) every extras id referenced by `row`'s
@@ -7892,9 +8046,6 @@ mod tests {
         );
     }
 
-    // A reverse index inside a scroll region moves only the region's
-    // rows, so only they are damaged; the full screen still coalesces
-    // into full damage.
     #[test]
     fn a_region_scroll_down_damages_only_the_region() {
         use crate::event::TerminalDamage;
@@ -7907,16 +8058,139 @@ mod tests {
         }
 
         parser.advance(&mut cw, b"\x1bM");
-        assert_eq!(cw.peek_damage_event(), Some(TerminalDamage::Partial));
+        assert_eq!(
+            cw.peek_damage_event(),
+            Some(TerminalDamage::Scroll(crate::event::ScrollDamage {
+                start: 1,
+                end: 3,
+                delta: -1
+            }))
+        );
         assert!(!cw.grid[Line(0)].dirty);
-        assert!(cw.grid[Line(1)].dirty);
-        assert!(cw.grid[Line(2)].dirty);
+        assert!(cw.grid[Line(1)].dirty, "the row the scroll cleared");
+        assert!(!cw.grid[Line(2)].dirty, "moved rows keep their own bit");
         assert!(!cw.grid[Line(3)].dirty);
 
         parser.advance(&mut cw, b"\x1b[r\x1b[1;1H");
         cw.reset_damage();
         parser.advance(&mut cw, b"\x1bM");
+        assert_eq!(
+            cw.peek_damage_event(),
+            Some(TerminalDamage::Scroll(crate::event::ScrollDamage {
+                start: 0,
+                end: 4,
+                delta: -1
+            }))
+        );
+        let (mut rows, mut styles, mut extras) = (
+            vec![Row::new(4); 4],
+            vec![Vec::new(); 4],
+            rustc_hash::FxHashMap::default(),
+        );
+        cw.reset_damage();
+        let rotation = cw.snapshot_visible(
+            &TerminalDamage::Partial,
+            &mut rows,
+            &mut styles,
+            &mut extras,
+        );
+        assert_eq!(rotation, None);
+        assert!(rows.iter().all(|row| row.dirty), "every row copied");
+
+        parser.advance(&mut cw, b"\x1bM\x1bM\x1bM\x1bM");
         assert_eq!(cw.peek_damage_event(), Some(TerminalDamage::Full));
+    }
+
+    #[test]
+    fn a_pending_scroll_needs_a_render() {
+        let mut cw = make_crosswords();
+        let mut parser = crate::performer::handler::Processor::default();
+        parser.advance(&mut cw, b"a\r\nb\r\nc\r\nd");
+        cw.reset_damage();
+        assert!(!cw.needs_render());
+        parser.advance(&mut cw, b"\x1bD");
+        assert!(matches!(
+            cw.peek_damage_event(),
+            Some(crate::event::TerminalDamage::Scroll(_))
+        ));
+        assert!(cw.needs_render());
+    }
+
+    #[test]
+    fn a_full_screen_linefeed_rotates_the_snapshot() {
+        use crate::event::{ScrollDamage, TerminalDamage};
+        let mut cw = make_crosswords();
+        let mut parser = crate::performer::handler::Processor::default();
+        parser.advance(&mut cw, b"a\r\nb\r\nc\r\nd");
+        let (mut rows, mut styles, mut extras) =
+            (Vec::new(), Vec::new(), rustc_hash::FxHashMap::default());
+        cw.reset_damage();
+        cw.snapshot_visible(&TerminalDamage::Full, &mut rows, &mut styles, &mut extras);
+        rows.iter_mut().for_each(|row| row.dirty = false);
+
+        parser.advance(&mut cw, b"\r\ne");
+        let damage = cw.peek_damage_event().unwrap();
+        let scroll = ScrollDamage {
+            start: 0,
+            end: 4,
+            delta: 1,
+        };
+        assert_eq!(damage, TerminalDamage::Scroll(scroll));
+        cw.reset_damage();
+        assert_eq!(cw.peek_damage_event(), None);
+        let rotation = cw.snapshot_visible(&damage, &mut rows, &mut styles, &mut extras);
+        assert_eq!(rotation, Some(scroll));
+        let text: Vec<char> = rows.iter().map(|row| row.inner[0].c()).collect();
+        assert_eq!(text, ['b', 'c', 'd', 'e']);
+        let dirty: Vec<bool> = rows.iter().map(|row| row.dirty).collect();
+        assert_eq!(dirty, [false, false, false, true]);
+    }
+
+    #[test]
+    fn scrolls_add_up_until_a_screen_or_a_viewport_in_history() {
+        use crate::event::{ScrollDamage, TerminalDamage};
+        let mut cw = make_crosswords();
+        let mut parser = crate::performer::handler::Processor::default();
+        parser.advance(&mut cw, b"\x1b[4;1H");
+        cw.reset_damage();
+        cw.snapshot_visible(
+            &TerminalDamage::Full,
+            &mut Vec::new(),
+            &mut Vec::new(),
+            &mut Default::default(),
+        );
+
+        parser.advance(&mut cw, b"\n\n");
+        cw.reset_damage();
+        parser.advance(&mut cw, b"\x1b[1;1H\x1bM\x1b[4;1H\n\n");
+        assert_eq!(
+            cw.peek_damage_event(),
+            Some(TerminalDamage::Scroll(ScrollDamage {
+                start: 0,
+                end: 4,
+                delta: 1,
+            }))
+        );
+        parser.advance(&mut cw, b"\n\n\n");
+        assert_eq!(cw.peek_damage_event(), Some(TerminalDamage::Full));
+
+        let (mut rows, mut styles, mut extras) =
+            (Vec::new(), Vec::new(), rustc_hash::FxHashMap::default());
+        cw.reset_damage();
+        cw.snapshot_visible(&TerminalDamage::Full, &mut rows, &mut styles, &mut extras);
+        cw.scroll_display(Scroll::Delta(2));
+        cw.reset_damage();
+        cw.snapshot_visible(&TerminalDamage::Full, &mut rows, &mut styles, &mut extras);
+        parser.advance(&mut cw, b"\n");
+        assert_eq!(
+            cw.peek_damage_event(),
+            Some(TerminalDamage::Scroll(ScrollDamage {
+                start: 0,
+                end: 4,
+                delta: 0,
+            })),
+            "the viewport in history keeps its rows"
+        );
     }
 
     // Marking a range marks the rows of it that are on screen, as rows
@@ -8397,6 +8671,7 @@ mod tests {
     #[test]
     fn an_incremental_snapshot_matches_a_fresh_one_after_random_bursts() {
         use crate::event::TerminalDamage;
+        let mut rotations = 0;
         for seed in 1..=60u64 {
             let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
             let mut cw = Crosswords::new(
@@ -8430,7 +8705,18 @@ mod tests {
                 let peeked = cw.peek_damage_event();
                 let damage = peeked.unwrap_or(TerminalDamage::Noop);
                 cw.reset_damage();
-                cw.snapshot_visible(&damage, &mut rows, &mut row_styles, &mut extras);
+                let rotation =
+                    cw.snapshot_visible(&damage, &mut rows, &mut row_styles, &mut extras);
+                if let Some(rotation) = rotation {
+                    assert!(
+                        matches!(damage, TerminalDamage::Scroll(_)),
+                        "a rotation the peek did not report: seed {seed}, burst {burst}"
+                    );
+                    rotation.rotate(&mut previous);
+                    rotations += 1;
+                }
+                let exposed =
+                    |y: usize| rotation.is_some_and(|r| r.exposed().contains(&y));
 
                 let mut fresh_rows = Vec::new();
                 let mut fresh_styles = Vec::new();
@@ -8467,7 +8753,7 @@ mod tests {
                 for (y, fresh) in fresh_cells.iter().enumerate() {
                     if previous.get(y) != Some(fresh) {
                         assert!(
-                            full_before || dirty_before[y],
+                            full_before || dirty_before[y] || exposed(y),
                             "row {y} changed without a mark: {}",
                             context()
                         );
@@ -8510,6 +8796,7 @@ mod tests {
                 }
             }
         }
+        assert!(rotations > 100, "only {rotations} snapshots rotated");
     }
 
     #[test]
@@ -9961,7 +10248,9 @@ mod tests {
 
         // Specifically check that it's not just cursor-only damage
         match damage {
-            Some(TerminalDamage::Partial) | Some(TerminalDamage::Full) => {
+            Some(TerminalDamage::Partial)
+            | Some(TerminalDamage::Full)
+            | Some(TerminalDamage::Scroll(_)) => {
                 // Good - line damage was registered
             }
             Some(TerminalDamage::CursorOnly) | Some(TerminalDamage::Noop) => {
@@ -12486,6 +12775,30 @@ mod tests {
         }
     }
 
+    fn snapshot_matches_fresh(
+        cw: &mut Crosswords<VoidListener>,
+        rows: &mut Vec<Row<Square>>,
+    ) -> Option<crate::event::ScrollDamage> {
+        use crate::event::TerminalDamage;
+        let damage = cw.peek_damage_event().unwrap_or(TerminalDamage::Noop);
+        cw.reset_damage();
+        let mut styles = vec![Vec::new(); rows.len()];
+        let rotation =
+            cw.snapshot_visible(&damage, rows, &mut styles, &mut Default::default());
+        let mut fresh = Vec::new();
+        cw.snapshot_visible(
+            &TerminalDamage::Full,
+            &mut fresh,
+            &mut Vec::new(),
+            &mut Default::default(),
+        );
+        for (y, (kept, fresh)) in rows.iter().zip(&fresh).enumerate() {
+            assert_eq!(kept.inner, fresh.inner, "row {y}");
+        }
+        rows.iter_mut().for_each(|row| row.dirty = false);
+        rotation
+    }
+
     fn scrolled_back_term() -> Crosswords<VoidListener> {
         use crate::crosswords::grid::Scroll;
         use crate::performer::handler::Handler;
@@ -12538,48 +12851,75 @@ mod tests {
     /// only the region lines are damaged, not the whole screen.
     #[test]
     fn pinned_viewport_absorbs_history_scroll() {
+        use crate::event::{ScrollDamage, TerminalDamage};
         use crate::performer::handler::Handler;
         let mut cw = new_term(10, 6);
-        for _ in 0..20 {
+        for i in 0..20 {
+            cw.input((b'a' + i as u8) as char);
             cw.linefeed();
+            cw.carriage_return();
         }
         cw.scroll_display(crate::crosswords::grid::Scroll::Delta(5));
         assert_eq!(cw.display_offset(), 5);
-        cw.reset_damage();
+        let mut rows = Vec::new();
+        snapshot_matches_fresh(&mut cw, &mut rows);
 
         // Region 0..5 with a fixed bottom line: rows rotate into
-        // history and offset grows in lockstep while under the cap.
+        // history and offset grows in lockstep while under the cap, so
+        // the same rows stay on screen: a rotation by zero, no row to
+        // copy.
         cw.set_scrolling_region(1, Some(5));
         cw.grid.cursor.pos = Pos::new(Line(4), Column(0));
         cw.linefeed();
         assert_eq!(cw.display_offset(), 6, "pin did not absorb the scroll");
         assert!(cw.display_offset() <= cw.history_size());
-        assert!(
-            !matches!(cw.peek_damage_event(), Some(TerminalDamage::Full)),
-            "absorbed scroll needs no full repaint"
-        );
+        let still = ScrollDamage {
+            start: 0,
+            end: 6,
+            delta: 0,
+        };
+        assert_eq!(cw.peek_damage_event(), Some(TerminalDamage::Scroll(still)));
+        assert_eq!(snapshot_matches_fresh(&mut cw, &mut rows), Some(still));
     }
 
     /// At the history cap the pinned offset clamps and the whole
-    /// scrolled-back view slides one row: every visible row changes
-    /// while region damage only covers active-area lines. That frame
-    /// must be full damage or the view keeps stale rows.
+    /// scrolled-back view slides one row: the snapshot rotates every
+    /// visible row by one and copies the row that came in below. With
+    /// the fixed row below the region on screen, the rows above it slid
+    /// while it stayed, which is full damage.
     #[test]
-    fn pinned_viewport_slide_at_cap_is_full_damage() {
+    fn pinned_viewport_slide_at_cap_rotates_the_view() {
+        use crate::event::{ScrollDamage, TerminalDamage};
         use crate::performer::handler::Handler;
         let mut cw = scrolled_back_term();
         let cap = cw.history_size();
         assert_eq!(cw.display_offset(), cap, "expected offset pinned at cap");
+        let mut rows = Vec::new();
+        cw.mark_fully_damaged();
+        snapshot_matches_fresh(&mut cw, &mut rows);
 
         cw.set_scrolling_region(1, Some(5));
         cw.grid.cursor.pos = Pos::new(Line(4), Column(0));
         cw.linefeed();
         assert_eq!(cw.history_size(), cap, "history can no longer grow");
         assert_eq!(cw.display_offset(), cap, "offset must clamp at the cap");
-        assert!(
-            matches!(cw.peek_damage_event(), Some(TerminalDamage::Full)),
-            "slid view must be fully damaged"
-        );
+        let slid = ScrollDamage {
+            start: 0,
+            end: 6,
+            delta: 1,
+        };
+        assert_eq!(cw.peek_damage_event(), Some(TerminalDamage::Scroll(slid)));
+        assert_eq!(snapshot_matches_fresh(&mut cw, &mut rows), Some(slid));
+        assert_eq!(rows.iter().filter(|row| row.dirty).count(), 0);
+
+        cw.scroll_display(crate::crosswords::grid::Scroll::Bottom);
+        cw.scroll_display(crate::crosswords::grid::Scroll::Delta(2));
+        snapshot_matches_fresh(&mut cw, &mut rows);
+        cw.set_scrolling_region(1, Some(3));
+        cw.grid.cursor.pos = Pos::new(Line(2), Column(0));
+        cw.linefeed();
+        assert_eq!(cw.peek_damage_event(), Some(TerminalDamage::Full));
+        snapshot_matches_fresh(&mut cw, &mut rows);
     }
 
     /// Growing the viewport pulls rows from history; the offset must

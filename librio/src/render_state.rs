@@ -18,7 +18,7 @@ use rio_vt::crosswords::square::{ContentTag, Extras, Square};
 use rio_vt::crosswords::style::Style;
 use rio_vt::crosswords::Crosswords;
 use rio_vt::event::sync::TerminalLock;
-use rio_vt::event::TerminalDamage;
+use rio_vt::event::{ScrollDamage, TerminalDamage};
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
 
@@ -218,6 +218,8 @@ pub struct RenderState {
     /// or `None` when no row was. A change marks the row it left and
     /// the row it is on dirty; neither changed, so neither is copied.
     shaped_cursor: Option<(usize, usize)>,
+    scroll_rotation: bool,
+    scroll: Option<ScrollDamage>,
     /// Terminal palette (OSC-set / dynamic colors), snapshotted under
     /// the same lock as the grid so the GPU emit path resolves indexed
     /// and named colors against the exact frame it draws.
@@ -273,6 +275,8 @@ impl RenderState {
             cursor_visible: true,
             cursor_shaping_break,
             shaped_cursor: None,
+            scroll_rotation: false,
+            scroll: None,
             cursor_shape: CursorShape::Block,
             term_colors,
             display_offset: 0,
@@ -308,12 +312,34 @@ impl RenderState {
             term.peek_damage_event().unwrap_or(TerminalDamage::Noop)
         };
         term.reset_damage();
-        term.snapshot_visible(
+        let rotation = term.snapshot_visible(
             &damage,
             &mut self.rows,
             &mut self.row_styles,
             &mut self.extras,
         );
+        if let Some(rotation) = rotation.filter(|rotation| rotation.delta != 0) {
+            self.shaped_cursor = self.shaped_cursor.and_then(|(line, column)| {
+                if !(rotation.start..rotation.end).contains(&line) {
+                    return Some((line, column));
+                }
+                let moved = line as i64 - rotation.delta as i64;
+                (rotation.start as i64..rotation.end as i64)
+                    .contains(&moved)
+                    .then_some((moved as usize, column))
+            });
+            if self.scroll_rotation {
+                add_scroll(&mut self.scroll, &mut self.rows, rotation);
+            } else {
+                mark_rows_dirty(&mut self.rows, rotation.start, rotation.end);
+            }
+        }
+        if self
+            .scroll
+            .is_some_and(|scroll| scroll.end > self.rows.len())
+        {
+            self.scroll = None;
+        }
         term.damage_event_in_flight = false;
         self.columns = term.grid.columns();
         self.display_offset = term.display_offset();
@@ -486,6 +512,22 @@ impl RenderState {
         for row in &mut self.rows {
             row.dirty = false;
         }
+        self.scroll = None;
+    }
+
+    pub fn set_scroll_rotation(&mut self, enabled: bool) {
+        if !enabled {
+            if let Some(scroll) = self.scroll.take() {
+                mark_rows_dirty(&mut self.rows, scroll.start, scroll.end);
+            }
+        }
+        self.scroll_rotation = enabled;
+    }
+
+    /// How rows moved since the dirty bits were last reset, with
+    /// scroll rotation on.
+    pub fn scroll(&self) -> Option<ScrollDamage> {
+        self.scroll
     }
 
     /// The codepoints attached to a square's grapheme cluster
@@ -1012,4 +1054,35 @@ fn copy_rgba(data: &GraphicData, buf: &mut [u8]) -> usize {
         }
     }
     expected
+}
+
+fn add_scroll(
+    pending: &mut Option<ScrollDamage>,
+    rows: &mut [Row<Square>],
+    rotation: ScrollDamage,
+) {
+    *pending = match pending.take() {
+        None => Some(rotation),
+        Some(mut held) if held.start == rotation.start && held.end == rotation.end => {
+            held.delta += rotation.delta;
+            if held.delta.unsigned_abs() as usize >= held.end - held.start {
+                mark_rows_dirty(rows, held.start, held.end);
+                None
+            } else {
+                Some(held).filter(|held| held.delta != 0)
+            }
+        }
+        Some(held) => {
+            mark_rows_dirty(rows, held.start, held.end);
+            mark_rows_dirty(rows, rotation.start, rotation.end);
+            None
+        }
+    };
+}
+
+fn mark_rows_dirty(rows: &mut [Row<Square>], start: usize, end: usize) {
+    let end = end.min(rows.len());
+    for row in &mut rows[start.min(end)..end] {
+        row.dirty = true;
+    }
 }
