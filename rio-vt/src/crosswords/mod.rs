@@ -2221,16 +2221,14 @@ impl<U: EventListener> Crosswords<U> {
         // mark to the whole hyperlink span. Clone, extend, and
         // re-intern instead; the marked cell gets its own
         // (marks + hyperlink) slot and its neighbors keep theirs.
-        let existing = self.grid[row][column]
-            .extras_id()
-            .and_then(|id| self.grid.extras_table.get(id));
-        if existing.is_some_and(|extras| extras.zerowidth.len() >= MAX_ZEROWIDTH_PER_CELL)
+        let base = self.grid[row][column].extras_id();
+        if base
+            .and_then(|id| self.grid.extras_table.get(id))
+            .is_some_and(|extras| extras.zerowidth.len() >= MAX_ZEROWIDTH_PER_CELL)
         {
             return false;
         }
-        let mut extras = existing.cloned().unwrap_or_default();
-        extras.zerowidth.push(c);
-        let id = self.grid.alloc_extras(extras);
+        let id = self.grid.alloc_appended_extras(base.unwrap_or(0), c);
         if id != 0 {
             let cell = &mut self.grid[row][column];
             cell.set_extras_id(Some(id));

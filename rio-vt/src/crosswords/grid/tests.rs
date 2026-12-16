@@ -989,3 +989,66 @@ fn display_iter_starts_at_the_top_of_the_viewport() {
     grid.scroll_display(Scroll::Delta(1));
     assert_eq!(visible(&grid), "abcxyz", "scrolled to the top of history");
 }
+
+#[test]
+fn alloc_appended_matches_clone_and_alloc() {
+    use crate::crosswords::square::{Extras, Hyperlink};
+
+    fn reference(table: &mut ExtrasTable, base: u16, c: char) -> u16 {
+        let mut extras = table.get(base).cloned().unwrap_or_default();
+        extras.zerowidth.push(c);
+        table.alloc(extras)
+    }
+
+    let mut seed: u64 = 0x2545_F491_4F6C_DD1D;
+    let mut next = move |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    let chars = ['\u{FE0F}', '\u{200D}', '\u{0301}', '\u{1F3FB}', 'a'];
+    let links: Vec<Hyperlink> = (0..3)
+        .map(|i| Hyperlink::new(Some(format!("id{i}")), format!("file:///{i}")))
+        .collect();
+    let mut fast = ExtrasTable::new();
+    let mut slow = ExtrasTable::new();
+    let mut ids: Vec<u16> = vec![0];
+    for round in 0..200_000 {
+        match next(100) {
+            0 => {
+                let mut live = vec![0u64; ID_BITSET_WORDS];
+                ids.retain(|_| next(3) != 0);
+                ids.push(0);
+                for &id in &ids {
+                    live[id as usize / 64] |= 1 << (id % 64);
+                }
+                fast.sweep_unmarked(&live);
+                slow.sweep_unmarked(&live);
+            }
+            1..=4 => {
+                let extras = Extras {
+                    hyperlink: Some(links[next(3) as usize].clone()),
+                    ..Default::default()
+                };
+                let a = fast.alloc(extras.clone());
+                assert_eq!(a, slow.alloc(extras), "round {round}");
+                ids.push(a);
+            }
+            _ => {
+                let base = ids[next(ids.len() as u64) as usize];
+                let c = chars[next(chars.len() as u64) as usize];
+                let a = fast.alloc_appended(base, c);
+                let b = reference(&mut slow, base, c);
+                assert_eq!(a, b, "round {round}");
+                assert_eq!(fast.get(a), slow.get(b), "round {round}");
+                if fast.get(a).is_some_and(|e| e.zerowidth.len() < 6) {
+                    ids.push(a);
+                }
+            }
+        }
+        if ids.len() > 2000 {
+            ids.drain(..1000);
+        }
+    }
+}

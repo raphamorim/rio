@@ -156,6 +156,9 @@ pub struct ExtrasTable {
     /// every referencing cell, so writers must copy-on-write
     /// (clone, modify, re-alloc).
     lookup: rustc_hash::FxHashMap<crate::crosswords::square::Extras, u16>,
+    /// `(base id, appended zero-width char)` to the id of the base's
+    /// extras with that char pushed. Valid until the next sweep.
+    appended: AppendCache,
     /// Allocations since the last mark-and-sweep. The table holds
     /// hyperlink, zero-width and Glyph Protocol binding data whose
     /// slots stay referenced by cells until their rows scroll off the
@@ -175,6 +178,18 @@ pub struct ExtrasTable {
     #[cfg(feature = "graphics")]
     glyph_only: GlyphOnlyCache,
 }
+
+/// A cache, so not part of what makes two tables equal.
+#[derive(Clone, Debug, Default)]
+struct AppendCache(rustc_hash::FxHashMap<(u16, char), u16>);
+
+impl PartialEq for AppendCache {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+const APPEND_CACHE_MAX: usize = 4096;
 
 /// A cache, so not part of what makes two tables equal.
 #[cfg(feature = "graphics")]
@@ -202,6 +217,7 @@ impl ExtrasTable {
             slots: vec![None],
             free: Vec::new(),
             lookup: rustc_hash::FxHashMap::default(),
+            appended: AppendCache::default(),
             allocs_since_reclaim: 0,
             #[cfg(feature = "graphics")]
             glyph_only: GlyphOnlyCache::default(),
@@ -288,6 +304,29 @@ impl ExtrasTable {
         id
     }
 
+    /// Intern the extras of `base` (none for `0`) with `c` appended to
+    /// its zero-width chars, without building them when the same append
+    /// was interned since the last sweep.
+    pub fn alloc_appended(
+        &mut self,
+        base: crate::crosswords::square::ExtrasId,
+        c: char,
+    ) -> crate::crosswords::square::ExtrasId {
+        if let Some(&id) = self.appended.0.get(&(base, c)) {
+            return id;
+        }
+        let mut extras = self.get(base).cloned().unwrap_or_default();
+        extras.zerowidth.push(c);
+        let id = self.alloc(extras);
+        if id != 0 {
+            if self.appended.0.len() >= APPEND_CACHE_MAX {
+                self.appended.0.clear();
+            }
+            self.appended.0.insert((base, c), id);
+        }
+        id
+    }
+
     /// Nearly out of slot ids: time for `Grid::reclaim_extras`.
     pub fn under_pressure(&self) -> bool {
         self.slots.len() >= u16::MAX as usize && self.free.len() < 256
@@ -303,6 +342,7 @@ impl ExtrasTable {
     /// Resets the reclaim cadence, matching `StyleSet::sweep_unmarked`.
     pub fn sweep_unmarked(&mut self, live: &[u64]) {
         self.allocs_since_reclaim = 0;
+        self.appended.0.clear();
         // Freed ids are reused for other extras.
         #[cfg(feature = "graphics")]
         self.glyph_only.0.fill((0, 0));
@@ -745,6 +785,20 @@ impl Grid<Square> {
             self.reclaim_extras();
         }
         self.extras_table.alloc(extras)
+    }
+
+    pub fn alloc_appended_extras(
+        &mut self,
+        base: crate::crosswords::square::ExtrasId,
+        c: char,
+    ) -> crate::crosswords::square::ExtrasId {
+        if self.extras_table.should_reclaim() {
+            let mut extras = self.extras_table.get(base).cloned().unwrap_or_default();
+            extras.zerowidth.push(c);
+            self.reclaim_extras();
+            return self.extras_table.alloc(extras);
+        }
+        self.extras_table.alloc_appended(base, c)
     }
 
     pub fn reclaim_extras(&mut self) {
