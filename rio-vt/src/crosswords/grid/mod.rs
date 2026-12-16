@@ -315,10 +315,12 @@ impl ExtrasTable {
         if let Some(&id) = self.appended.0.get(&(base, c)) {
             return id;
         }
-        let mut extras = self.get(base).cloned().unwrap_or_default();
+        let existing = self.get(base);
+        let cacheable = base == 0 || existing.is_some();
+        let mut extras = existing.cloned().unwrap_or_default();
         extras.zerowidth.push(c);
         let id = self.alloc(extras);
-        if id != 0 {
+        if id != 0 && cacheable {
             if self.appended.0.len() >= APPEND_CACHE_MAX {
                 self.appended.0.clear();
             }

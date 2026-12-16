@@ -1014,11 +1014,18 @@ fn alloc_appended_matches_clone_and_alloc() {
     let mut fast = ExtrasTable::new();
     let mut slow = ExtrasTable::new();
     let mut ids: Vec<u16> = vec![0];
+    let mut dead: Vec<u16> = Vec::new();
     for round in 0..200_000 {
         match next(100) {
             0 => {
                 let mut live = vec![0u64; ID_BITSET_WORDS];
-                ids.retain(|_| next(3) != 0);
+                ids.retain(|&id| {
+                    let keep = next(3) != 0;
+                    if !keep && id != 0 {
+                        dead.push(id);
+                    }
+                    keep
+                });
                 ids.push(0);
                 for &id in &ids {
                     live[id as usize / 64] |= 1 << (id % 64);
@@ -1036,7 +1043,11 @@ fn alloc_appended_matches_clone_and_alloc() {
                 ids.push(a);
             }
             _ => {
-                let base = ids[next(ids.len() as u64) as usize];
+                let base = if !dead.is_empty() && next(20) == 0 {
+                    dead[next(dead.len() as u64) as usize]
+                } else {
+                    ids[next(ids.len() as u64) as usize]
+                };
                 let c = chars[next(chars.len() as u64) as usize];
                 let a = fast.alloc_appended(base, c);
                 let b = reference(&mut slow, base, c);
@@ -1049,6 +1060,9 @@ fn alloc_appended_matches_clone_and_alloc() {
         }
         if ids.len() > 2000 {
             ids.drain(..1000);
+        }
+        if dead.len() > 2000 {
+            dead.drain(..1000);
         }
     }
 }
