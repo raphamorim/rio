@@ -4368,6 +4368,7 @@ impl Screen<'_> {
                         }
                         rio_backend::event::TerminalDamage::Scroll(_)
                             if p.preedit_line.is_some()
+                                || p.focused_match.is_some()
                                 || (p.is_active && self.last_preedit_row.is_some()) =>
                         {
                             RowsToRebuild::All

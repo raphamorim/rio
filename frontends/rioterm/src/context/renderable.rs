@@ -163,7 +163,10 @@ impl RenderableContent {
                     .set_terminal_damage(TerminalDamage::Full);
             }
             self.pending_update.reset();
-            if !matches!(self.frame_damage, TerminalDamage::Scroll(_)) {
+            if !matches!(
+                self.frame_damage,
+                TerminalDamage::Scroll(_) | TerminalDamage::Full
+            ) {
                 self.frame_damage = TerminalDamage::Noop;
             }
             self.kitty_graphics_dirty = false;
@@ -265,9 +268,15 @@ impl RenderableContent {
     }
 
     fn paints_over_rows<U: EventListener>(&self, terminal: &Crosswords<U>) -> bool {
-        terminal.selection.is_some()
-            || self.selection_range.is_some()
-            || self.hint_labels.is_some()
+        let lines = terminal.screen_lines() as i32;
+        let on_screen = |range: &SelectionRange, offset: usize| {
+            let top = -(offset as i32);
+            range.start.row.0 < top + lines && range.end.row.0 >= top
+        };
+        self.selection_range.as_ref().is_some_and(|range| {
+            on_screen(range, self.display_offset)
+                || on_screen(range, terminal.display_offset())
+        }) || self.hint_labels.is_some()
             || self.highlighted_hint.is_some()
             || self.hint_matches.as_ref().is_some_and(|m| !m.is_empty())
     }
@@ -653,13 +662,22 @@ mod pipeline_tests {
             assert_eq!(frame.painted, grid_text(&term));
         }
 
-        use rio_backend::crosswords::pos::{Pos, Side};
-        use rio_backend::selection::{Selection, SelectionType};
-        term.selection = Some(Selection::new(
-            SelectionType::Simple,
-            Pos::new(Line(2), Column(0)),
-            Side::Left,
-        ));
+        use rio_backend::crosswords::pos::Pos;
+        use rio_backend::selection::SelectionRange;
+        let range = |line| {
+            SelectionRange::new(
+                Pos::new(Line(line), Column(0)),
+                Pos::new(Line(line), Column(3)),
+                false,
+            )
+        };
+        frame.content.selection_range = Some(range(-(ROWS as i32) - 5));
+        parser.advance(&mut term, b"\r\noff screen");
+        frame.consume(&mut term, &mut None);
+        assert_eq!(frame.rebuilt, vec![ROWS - 2, ROWS - 1]);
+        assert_eq!(frame.painted, grid_text(&term));
+
+        frame.content.selection_range = Some(range(2));
         parser.advance(&mut term, b"\r\nmore");
         frame.consume(&mut term, &mut None);
         assert_eq!(frame.rebuilt.len(), ROWS);
