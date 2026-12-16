@@ -704,7 +704,7 @@ impl<T> Grid<T> {
 }
 
 use crate::crosswords::square::Square;
-use crate::crosswords::style::{Style, StyleId};
+use crate::crosswords::style::{Style, StyleId, DEFAULT_STYLE_ID};
 
 impl Grid<Square> {
     /// The full text of the cell at `pos`: its base character followed by any
@@ -902,6 +902,9 @@ impl Grid<Square> {
     fn intern_style(&mut self, style: Style) -> StyleId {
         if self.style_set.should_sweep() {
             self.reclaim_styles();
+        }
+        if style == Style::default() {
+            return DEFAULT_STYLE_ID;
         }
         self.style_set.intern(style)
     }
