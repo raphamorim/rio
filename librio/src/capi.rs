@@ -1395,7 +1395,7 @@ pub unsafe extern "C" fn rio_render_state_cell(
             return empty_cell();
         };
         let mut markers = 0;
-        if state.cluster_of(square).is_some() {
+        if state.cluster_of(line as usize, column as usize).is_some() {
             markers |= RIO_CELL_HAS_CLUSTER;
         }
         if style.underline_color.is_some() {
@@ -1599,7 +1599,7 @@ pub unsafe extern "C" fn rio_render_state_cell_cluster(
         let Some(square) = state.square(line as usize, column as usize) else {
             return 0;
         };
-        let Some(cluster) = state.cluster_of(square) else {
+        let Some(cluster) = state.cluster_of(line as usize, column as usize) else {
             return 0;
         };
         let total = 1 + cluster.len();

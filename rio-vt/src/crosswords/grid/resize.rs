@@ -2,7 +2,8 @@
 // https://github.com/alacritty/alacritty/blob/e35e5ad14fce8456afdd89f2b392b9924bb27471/alacritty_terminal/src/grid/resize.rs
 // which is licensed under Apache 2.0 license.
 
-use crate::crosswords::grid::row::SemanticPrompt;
+use crate::crosswords::grid::marks::Marks;
+use crate::crosswords::grid::row::{RowFlags, SemanticPrompt};
 use crate::crosswords::grid::{Dimensions, Grid, GridSquare, ReflowRemap};
 use crate::crosswords::pos::{Boundary, Column, Line};
 use crate::crosswords::square::{Square, Wide};
@@ -185,7 +186,10 @@ impl Grid<Square> {
                 }
                 row.semantic_prompt = SemanticPrompt::PromptContinuation;
             }
-            last_row.command_start |= mem::take(&mut row.command_start);
+            if row.command_start() {
+                row.flags.remove(RowFlags::COMMAND_START);
+                last_row.flags.insert(RowFlags::COMMAND_START);
+            }
 
             // Remove wrap flag before appending additional cells.
             if let Some(cell) = last_row.last_mut() {
@@ -222,7 +226,7 @@ impl Grid<Square> {
                 let mut spacer = Square::default();
                 spacer.set_wide(Wide::LeadingSpacer);
                 last_row.inner.push(spacer);
-                last_row.occ += 1;
+                last_row.set_occ(last_row.occ() + 1);
             } else {
                 last_row.append_front_of(&mut row, len);
             }
@@ -398,7 +402,7 @@ impl Grid<Square> {
         if !self.track_reflow_remap
             && (!reflow || effective_cursor_col <= columns)
             && self.raw.rows().all(|row| {
-                row.occ <= columns
+                row.occ() <= columns
                     || row.inner.get(columns..).is_none_or(|tail| {
                         tail.iter().all(|cell| cell.is_empty() || cell.is_fill())
                     })
@@ -436,7 +440,7 @@ impl Grid<Square> {
         }
 
         let mut new_raw = Vec::with_capacity(self.raw.len());
-        let mut buffered: Option<Vec<Square>> = None;
+        let mut buffered: Option<(Vec<Square>, Marks)> = None;
 
         let mut rows = self.raw.take_all();
         let old_len = rows.len();
@@ -487,12 +491,12 @@ impl Grid<Square> {
 
         for (i, mut row) in rows.drain(..).enumerate().rev() {
             if remap.is_some() {
-                let own_first = buffered.as_ref().map_or(0, |b| b.len()) as i64;
+                let own_first = buffered.as_ref().map_or(0, |b| b.0.len()) as i64;
                 trackers.push((old_len - 1 - i, own_first));
             }
 
             // Append lines left over from the previous row.
-            if let Some(buffered) = buffered.take() {
+            if let Some((buffered, buffered_cell_marks)) = buffered.take() {
                 // Add a column for every cell added before the cursor, if it goes beyond the new
                 // width it is then later reflown. A cursor that arrived in
                 // the buffered cells is already placed.
@@ -501,7 +505,7 @@ impl Grid<Square> {
                 }
                 cursor_in_buffered = false;
 
-                row.append_front(buffered);
+                row.append_front(buffered, buffered_cell_marks);
                 if buffered_marked && row.semantic_prompt == SemanticPrompt::None {
                     row.semantic_prompt = SemanticPrompt::PromptContinuation;
                 }
@@ -510,25 +514,26 @@ impl Grid<Square> {
             loop {
                 // Remove all cells which require reflowing.
                 let fill = row.inner.last().copied().filter(GridSquare::is_fill);
-                let mut wrapped = match row.shrink(columns) {
-                    Some(wrapped) if reflow => wrapped,
-                    _ => {
-                        if reflow && i == cursor_i && self.cursor.pos.col > columns {
-                            // If there are empty cells before the cursor, we assume it is explicit
-                            // whitespace and need to wrap it like normal content.
-                            Vec::new()
-                        } else {
-                            // Since it fits, just push the existing line without any reflow.
-                            new_raw.push(row);
-                            if let Some(r) = remap.as_mut() {
-                                for (p, _) in trackers.drain(..) {
-                                    r.new_pos[p] = (new_raw.len() - 1) as i64;
+                let (mut wrapped, mut wrapped_marks) =
+                    match row.shrink_with_marks(columns) {
+                        Some(wrapped) if reflow => wrapped,
+                        _ => {
+                            if reflow && i == cursor_i && self.cursor.pos.col > columns {
+                                // If there are empty cells before the cursor, we assume it is explicit
+                                // whitespace and need to wrap it like normal content.
+                                (Vec::new(), Marks::default())
+                            } else {
+                                // Since it fits, just push the existing line without any reflow.
+                                new_raw.push(row);
+                                if let Some(r) = remap.as_mut() {
+                                    for (p, _) in trackers.drain(..) {
+                                        r.new_pos[p] = (new_raw.len() - 1) as i64;
+                                    }
                                 }
+                                break;
                             }
-                            break;
                         }
-                    }
-                };
+                    };
 
                 // Insert spacer if a wide char would be wrapped into the last column.
                 let mut displaced = 0i64;
@@ -544,11 +549,13 @@ impl Grid<Square> {
                         // Spacer that followed it so it cannot claim a row
                         // of its own.
                         row[Column(columns - 1)] = Square::default();
+                        row.marks.remove(columns - 1);
                         while matches!(
                             wrapped.first().map(|cell| cell.wide()),
                             Some(Wide::Spacer)
                         ) {
                             wrapped.remove(0);
+                            wrapped_marks.delete(0, 1);
                         }
                     } else {
                         let mut spacer = Square::default();
@@ -557,6 +564,8 @@ impl Grid<Square> {
                         let wide_char =
                             mem::replace(&mut row[Column(columns - 1)], spacer);
                         wrapped.insert(0, wide_char);
+                        wrapped_marks.insert(0, 1, usize::MAX);
+                        wrapped_marks.set(0, row.marks.remove(columns - 1));
                         displaced = 1;
                     }
                 }
@@ -577,6 +586,7 @@ impl Grid<Square> {
                         // Remove the leading spacer from the end of the wrapped row.
                         wrapped[len - 2].set_wrapline(true);
                         wrapped.truncate(len - 1);
+                        wrapped_marks.truncate(len - 1);
                     }
                 }
 
@@ -632,7 +642,7 @@ impl Grid<Square> {
                     }
 
                     // Add removed cells to start of next row.
-                    buffered = Some(wrapped);
+                    buffered = Some((wrapped, wrapped_marks));
                     buffered_marked = marked;
                     break;
                 } else {
@@ -669,6 +679,7 @@ impl Grid<Square> {
                         wrapped.resize(columns, fill.unwrap_or_default());
                     }
                     row = Row::from_vec(wrapped, occ);
+                    row.marks = wrapped_marks;
                     if marked {
                         row.semantic_prompt = SemanticPrompt::PromptContinuation;
                     }

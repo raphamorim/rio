@@ -4895,8 +4895,10 @@ fn test_reclaim_cadence_trigger() {
     // counting as an allocation (and per-slot free no longer exists —
     // the sweep is the only reclamation).
     for i in 0..4096u32 {
-        let mut extras = crate::crosswords::square::Extras::default();
-        extras.zerowidth.push(char::from_u32(0x1000 + i).unwrap());
+        let extras = crate::crosswords::square::Extras {
+            glyph: Some(i),
+            ..Default::default()
+        };
         let _ = term.grid.extras_table.alloc(extras);
     }
     assert!(term.grid.extras_table.should_reclaim(), "cadence elapsed");

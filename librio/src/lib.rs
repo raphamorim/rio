@@ -1544,13 +1544,8 @@ impl Surface {
 
                 let c = square.c();
                 out.push(if c == '\0' { ' ' } else { c });
-                if let Some(extras) = square
-                    .extras_id_checked()
-                    .and_then(|id| grid.extras_table.get(id))
-                {
-                    for z in &extras.zerowidth {
-                        out.push(*z);
-                    }
+                if square.has_grapheme() {
+                    out.extend(row.marks.get(col));
                 }
             }
 
