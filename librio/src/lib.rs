@@ -2134,6 +2134,54 @@ mod tests {
         assert!(state.row_dirty(2), "the row the cursor left");
     }
 
+    #[test]
+    fn scroll_rotation_reports_the_move_instead_of_dirtying_rows() {
+        let engine = Engine::new(Arc::new(CountingDelegate {
+            wakeups: AtomicUsize::new(0),
+        }));
+        let surface = engine
+            .create_surface(&SurfaceDesc {
+                shell: Some("/bin/sh".to_string()),
+                args: vec!["-c".to_string(), "sleep 300".to_string()],
+                ..SurfaceDesc::default()
+            })
+            .expect("spawn sleeper");
+        surface.set_cursor_shaping_break(false);
+        let mut state = RenderState::new(&surface);
+        state.update();
+        let lines = state.lines();
+        surface.inject_output(format!("\x1b[{lines};1H").as_bytes());
+        state.update();
+        state.reset_dirty();
+        let dirty = |state: &RenderState| -> Vec<usize> {
+            (0..state.lines()).filter(|&y| state.row_dirty(y)).collect()
+        };
+
+        surface.inject_output(b"\r\nnew");
+        state.update();
+        assert_eq!(state.scroll(), None, "off by default");
+        assert_eq!(dirty(&state).len(), lines, "every moved row is dirty");
+        state.reset_dirty();
+
+        state.set_scroll_rotation(true);
+        surface.inject_output(b"\r\none");
+        state.update();
+        surface.inject_output(b"\r\ntwo");
+        state.update();
+        let scroll = state.scroll().expect("the move is reported");
+        assert_eq!((scroll.start, scroll.end, scroll.delta), (0, lines, 2));
+        assert_eq!(dirty(&state), vec![lines - 2, lines - 1]);
+        assert_eq!(state.square(lines - 1, 0).map(|sq| sq.c()), Some('t'));
+        state.reset_dirty();
+        assert_eq!(state.scroll(), None, "taken with the dirty bits");
+
+        surface.inject_output(b"\r\nthree");
+        state.update();
+        state.set_scroll_rotation(false);
+        assert_eq!(state.scroll(), None);
+        assert_eq!(dirty(&state).len(), lines, "the pending move is dirtied");
+    }
+
     /// Move the active update's last BSU far enough back that it expired.
     fn expire_hold(surface: &Surface) {
         surface.terminal().lock().sync_update_started = rio_vt::time::Instant::now()
