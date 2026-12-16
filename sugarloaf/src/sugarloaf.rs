@@ -1146,17 +1146,11 @@ impl Sugarloaf<'_> {
         let frame = match surface_frame {
             wgpu::CurrentSurfaceTexture::Success(frame)
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
-            #[cfg(target_os = "windows")]
-            wgpu::CurrentSurfaceTexture::Timeout
-            | wgpu::CurrentSurfaceTexture::Outdated
-            | wgpu::CurrentSurfaceTexture::Occluded
-                if retry_resize =>
-            {
-                self.renderer.frame_dropped = true;
-                self.reset();
-                return;
-            }
             _ => {
+                #[cfg(target_os = "windows")]
+                if retry_resize {
+                    self.renderer.frame_dropped = true;
+                }
                 self.reset();
                 return;
             }

@@ -25,7 +25,8 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MonitorFromRect,
     MonitorFromWindow, RedrawWindow, ScreenToClient, ValidateRect, MONITORINFO,
-    MONITOR_DEFAULTTONULL, RDW_INTERNALPAINT, SC_SCREENSAVE,
+    MONITOR_DEFAULTTONULL, RDW_INTERNALPAINT, RDW_INVALIDATE, RDW_NOERASE, RDW_UPDATENOW,
+    SC_SCREENSAVE,
 };
 use windows_sys::Win32::System::Ole::RevokeDragDrop;
 use windows_sys::Win32::System::Threading::{
@@ -2670,6 +2671,21 @@ unsafe fn public_window_callback_inner(
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 )
             };
+
+            // Paint the resized surface before returning to the modal move
+            // loop. Waiting for the next vsync can expose a blank frame.
+            if window_flags.contains(WindowFlags::MARKER_MOVING)
+                && !userdata.event_loop_runner.should_buffer()
+            {
+                unsafe {
+                    RedrawWindow(
+                        window,
+                        ptr::null(),
+                        ptr::null_mut(),
+                        RDW_INVALIDATE | RDW_NOERASE | RDW_UPDATENOW,
+                    );
+                }
+            }
 
             result = ProcResult::Value(0);
         }

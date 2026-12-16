@@ -12,6 +12,8 @@ pub struct WgpuContext<'a> {
     pub size: SugarloafWindowSize,
     #[cfg(target_os = "windows")]
     configured_size: (u32, u32),
+    #[cfg(target_os = "windows")]
+    resize_retries_left: u8,
     pub scale: f32,
     pub supports_f16: bool,
     pub colorspace: Colorspace,
@@ -244,6 +246,8 @@ impl<'a> WgpuContext<'a> {
             alpha_mode,
             #[cfg(target_os = "windows")]
             configured_size: (size.width as u32, size.height as u32),
+            #[cfg(target_os = "windows")]
+            resize_retries_left: 0,
             size: SugarloafWindowSize {
                 width: size.width,
                 height: size.height,
@@ -296,17 +300,31 @@ impl<'a> WgpuContext<'a> {
         &mut self,
     ) -> (wgpu::CurrentSurfaceTexture, bool) {
         let size = (self.size.width as u32, self.size.height as u32);
-        let resized = self.configured_size != size;
-        if resized {
+        if self.configured_size != size {
             self.configure_surface(size.0, size.1);
             self.configured_size = size;
+            // A display transition can outlast one refresh. Bound retries
+            // so a persistently occluded window can still go idle.
+            self.resize_retries_left = 3;
         }
-        let frame = self.surface.get_current_texture();
+        let mut frame = self.surface.get_current_texture();
         if matches!(frame, wgpu::CurrentSurfaceTexture::Outdated) {
             self.configure_surface(size.0, size.1);
-            return (self.surface.get_current_texture(), resized);
+            frame = self.surface.get_current_texture();
         }
-        (frame, resized)
+        let retry = self.resize_retries_left > 0
+            && matches!(
+                frame,
+                wgpu::CurrentSurfaceTexture::Timeout
+                    | wgpu::CurrentSurfaceTexture::Outdated
+                    | wgpu::CurrentSurfaceTexture::Occluded
+            );
+        if retry {
+            self.resize_retries_left -= 1;
+        } else {
+            self.resize_retries_left = 0;
+        }
+        (frame, retry)
     }
 
     fn configure_surface(&self, width: u32, height: u32) {
