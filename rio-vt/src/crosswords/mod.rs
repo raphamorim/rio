@@ -1629,7 +1629,9 @@ impl<U: EventListener> Crosswords<U> {
         }
 
         // Check if there's any partial damage
-        if self.damage.lines.iter().any(|line| line.is_damaged()) {
+        if self.damage.scroll.is_some()
+            || self.damage.lines.iter().any(|line| line.is_damaged())
+        {
             return true;
         }
 
@@ -8127,6 +8129,21 @@ mod tests {
 
         parser.advance(&mut cw, b"\x1bM\x1bM\x1bM\x1bM");
         assert_eq!(cw.peek_damage_event(), Some(TerminalDamage::Full));
+    }
+
+    #[test]
+    fn a_pending_scroll_needs_a_render() {
+        let mut cw = make_crosswords();
+        let mut parser = crate::performer::handler::Processor::default();
+        parser.advance(&mut cw, b"a\r\nb\r\nc\r\nd");
+        cw.reset_damage();
+        assert!(!cw.needs_render());
+        parser.advance(&mut cw, b"\x1bD");
+        assert!(matches!(
+            cw.peek_damage_event(),
+            Some(crate::event::TerminalDamage::Scroll(_))
+        ));
+        assert!(cw.needs_render());
     }
 
     #[test]
