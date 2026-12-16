@@ -20,15 +20,15 @@ use super::app_delegate::ApplicationDelegate;
 use super::cursor::{default_cursor, invisible_cursor};
 use super::event::{
     code_to_key, code_to_location, create_key_event, event_mods, lalt_pressed,
-    ralt_pressed, scancode_to_physicalkey,
+    ralt_pressed, scancode_to_physicalkey, KeyEventExtra,
 };
 use super::window::WinitWindow;
 use super::window_delegate::WindowDelegate;
 use super::DEVICE_ID;
 use crate::dpi::{LogicalPosition, LogicalSize};
 use crate::event::{
-    DeviceEvent, ElementState, Ime, Modifiers, MouseButton, MouseScrollDelta, TouchPhase,
-    WindowEvent,
+    DeviceEvent, ElementState, Ime, KeyEvent, Modifiers, MouseButton, MouseScrollDelta,
+    TouchPhase, WindowEvent,
 };
 use crate::keyboard::{Key, KeyCode, KeyLocation, ModifiersState, NamedKey};
 use crate::platform::macos::OptionAsAlt;
@@ -90,6 +90,35 @@ fn key_to_modifier(key: &Key) -> Option<ModifiersState> {
         Key::Named(NamedKey::Shift) => Some(ModifiersState::SHIFT),
         _ => None,
     }
+}
+
+/// Make the key event of a `flagsChanged:` event from its key code alone.
+///
+/// Returns `None` when the key code is not a modifier key. `flagsChanged:`
+/// can carry an ordinary key code, for example while Caps Lock is held
+/// (alacritty/alacritty#8268). Reading characters from such an event makes
+/// AppKit throw an exception, and the process aborts. So this function does
+/// not take the `NSEvent`.
+///
+/// The returned `state` is a placeholder. The caller sets the real state.
+fn modifier_key_event(scancode: u16) -> Option<(KeyEvent, ModifiersState)> {
+    let physical_key = scancode_to_physicalkey(scancode as u32);
+    let logical_key = code_to_key(physical_key, scancode);
+    let modifier = key_to_modifier(&logical_key)?;
+
+    let event = KeyEvent {
+        location: code_to_location(physical_key),
+        logical_key: logical_key.clone(),
+        physical_key,
+        repeat: false,
+        state: ElementState::Released,
+        text: None,
+        platform_specific: KeyEventExtra {
+            text_with_all_modifiers: None,
+            key_without_modifiers: logical_key,
+        },
+    };
+    Some((event, modifier))
 }
 
 fn get_right_modifier_code(key: &Key) -> KeyCode {
@@ -1154,21 +1183,14 @@ impl WinitView {
         'send_event: {
             if is_flags_changed_event && unsafe { ns_event.keyCode() } != 0 {
                 let scancode = unsafe { ns_event.keyCode() };
-                let physical_key = scancode_to_physicalkey(scancode as u32);
 
-                // We'll correct the `is_press` later.
-                let mut event =
-                    create_key_event(ns_event, false, false, Some(physical_key));
-
-                let key = code_to_key(physical_key, scancode);
                 // Ignore processing of unknown modifiers because we can't determine whether
-                // it was pressed or release reliably.
-                let Some(event_modifier) = key_to_modifier(&key) else {
+                // it was pressed or release reliably. We'll correct the state later.
+                let Some((mut event, event_modifier)) = modifier_key_event(scancode)
+                else {
                     break 'send_event;
                 };
-                event.physical_key = physical_key;
-                event.logical_key = key.clone();
-                event.location = code_to_location(physical_key);
+                let key = event.logical_key.clone();
                 let location_mask = ModLocationMask::from_location(event.location);
 
                 let mut phys_mod_state = self.ivars().phys_modifiers.borrow_mut();
@@ -1379,5 +1401,32 @@ pub(crate) unsafe fn get_window_delegate(
         } else {
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keyboard::PhysicalKey;
+
+    // macOS can report ordinary keys through `flagsChanged:`, for example
+    // while Caps Lock is held. These key codes came from three crash reports:
+    // kVK_ANSI_C (0x08) and kVK_ANSI_P (0x23).
+    #[test]
+    fn flags_changed_with_letter_key_code_makes_no_key_event() {
+        assert!(modifier_key_event(0x08).is_none());
+        assert!(modifier_key_event(0x23).is_none());
+    }
+
+    #[test]
+    fn flags_changed_with_modifier_key_code_makes_key_event() {
+        let (event, modifier) =
+            modifier_key_event(0x3c).expect("right shift is a modifier key");
+
+        assert_eq!(modifier, ModifiersState::SHIFT);
+        assert_eq!(event.physical_key, PhysicalKey::Code(KeyCode::ShiftRight));
+        assert_eq!(event.logical_key, Key::Named(NamedKey::Shift));
+        assert_eq!(event.location, KeyLocation::Right);
+        assert_eq!(event.text, None);
     }
 }
