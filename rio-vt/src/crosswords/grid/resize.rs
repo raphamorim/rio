@@ -3,7 +3,7 @@
 // which is licensed under Apache 2.0 license.
 
 use crate::crosswords::grid::row::SemanticPrompt;
-use crate::crosswords::grid::{Dimensions, Grid, ReflowRemap};
+use crate::crosswords::grid::{Dimensions, Grid, GridSquare, ReflowRemap};
 use crate::crosswords::pos::{Boundary, Column, Line};
 use crate::crosswords::square::{Square, Wide};
 use crate::crosswords::Row;
@@ -388,15 +388,21 @@ impl Grid<Square> {
         // Fast path: if no row has occupied content beyond `columns` there is
         // nothing to wrap down, so shrinking is a per-row truncation of
         // trailing blank cells. Wrapped rows are full width, so `occ <=
-        // columns` also rules them out. Requires the cursor to fit (otherwise
-        // the full path wraps it onto a new line, which is not a plain
-        // truncation) and no image-placement tracking (whose remap the full
-        // path builds).
+        // columns` also rules them out, as does a cut-off tail of only empty
+        // or fill cells (a wrapline cell is neither). Requires the cursor to
+        // fit (otherwise the full path wraps it onto a new line, which is not
+        // a plain truncation) and no image-placement tracking (whose remap
+        // the full path builds).
         let effective_cursor_col =
             self.cursor.pos.col.0 + usize::from(self.cursor.should_wrap && reflow);
         if !self.track_reflow_remap
             && (!reflow || effective_cursor_col <= columns)
-            && self.raw.rows().all(|row| row.occ <= columns)
+            && self.raw.rows().all(|row| {
+                row.occ <= columns
+                    || row.inner.get(columns..).is_none_or(|tail| {
+                        tail.iter().all(|cell| cell.is_empty() || cell.is_fill())
+                    })
+            })
         {
             self.columns = columns;
             if self.cursor.should_wrap && reflow {
@@ -503,6 +509,7 @@ impl Grid<Square> {
 
             loop {
                 // Remove all cells which require reflowing.
+                let fill = row.inner.last().copied().filter(GridSquare::is_fill);
                 let mut wrapped = match row.shrink(columns) {
                     Some(wrapped) if reflow => wrapped,
                     _ => {
@@ -659,7 +666,7 @@ impl Grid<Square> {
                     // Make sure new row is at least as long as new width.
                     let occ = wrapped.len();
                     if occ < columns {
-                        wrapped.resize_with(columns, Square::default);
+                        wrapped.resize(columns, fill.unwrap_or_default());
                     }
                     row = Row::from_vec(wrapped, occ);
                     if marked {

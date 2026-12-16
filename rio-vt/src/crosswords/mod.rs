@@ -3816,9 +3816,7 @@ impl<U: EventListener> Handler for Crosswords<U> {
         self.split_wide_seam(line, end.0, blank);
         let row = &mut self.grid[line];
         row.has_styles |= blank.carries_style();
-        for cell in &mut row[start..end] {
-            *cell = blank;
-        }
+        row.fill_cells(start.0, end.0, blank);
         self.clip_atlas_placements(line.0, line.0 + 1, start.0, end.0);
         if !self.graphics.kitty_placements.is_empty() {
             self.graphics.kitty_graphics_dirty = true;
@@ -3835,27 +3833,15 @@ impl<U: EventListener> Handler for Crosswords<U> {
         let count = std::cmp::min(count, columns);
 
         let start = self.grid.cursor.pos.col.0;
-        let end = std::cmp::min(start + count, columns - 1);
-        let num_cells = columns - end;
 
         let line = self.grid.cursor.pos.row;
         self.damage.damage_line(line.0 as usize);
         self.split_wide_seam(line, start, blank);
         self.split_wide_seam(line, (start + count).min(columns), blank);
         self.split_wide_seam(line, columns, blank);
-        self.grid[line].has_styles |= blank.carries_style();
-        let row = &mut self.grid[line][..];
-
-        for offset in 0..num_cells {
-            row.swap(start + offset, end + offset);
-        }
-
-        // Clear last `count` cells in the row. If deleting 1 char, need to delete
-        // 1 cell.
-        let end = columns - count;
-        for cell in &mut row[end..] {
-            *cell = blank;
-        }
+        let row = &mut self.grid[line];
+        row.has_styles |= blank.carries_style();
+        row.delete_cells(start, count, blank);
         // Image cells in the shifted tail stop showing their slices
         // (placement-model approximation, like other placement-based
         // terminals).
@@ -3906,18 +3892,9 @@ impl<U: EventListener> Handler for Crosswords<U> {
             }
         }
 
-        self.grid[line].has_styles |= blank.carries_style();
-        let row = &mut self.grid[line][..];
-
-        for offset in (0..num_cells).rev() {
-            row.swap(destination + offset, source.0 + offset);
-        }
-
-        // Squares were just moved out toward the end of the line;
-        // fill in between source and dest with blanks.
-        for cell in &mut row[source.0..destination] {
-            *cell = blank;
-        }
+        let row = &mut self.grid[line];
+        row.has_styles |= blank.carries_style();
+        row.insert_cells(source.0, count, blank);
         // Placement-model approximation: image cells from the insert
         // point onward stop showing their slices.
         let columns = self.grid.columns();
@@ -4379,12 +4356,8 @@ impl<U: EventListener> Handler for Crosswords<U> {
         if self.mode.contains(Mode::INSERT) && self.grid.cursor.pos.col + width < columns
         {
             let line = self.grid.cursor.pos.row;
-            let col = self.grid.cursor.pos.col;
-            let row = &mut self.grid[line][..];
-
-            for col in (col.0..(columns - width)).rev() {
-                row.swap(col + width, col);
-            }
+            let col = self.grid.cursor.pos.col.0;
+            self.grid[line].insert_cells(col, width, Square::default());
         }
 
         // Set the per-row kitty placeholder flag so the renderer can
@@ -4890,10 +4863,9 @@ impl<U: EventListener> Handler for Crosswords<U> {
                 let end = std::cmp::min(cursor.col + 1, Column(self.grid.columns()));
                 self.split_wide_seam(cursor.row, 0, blank);
                 self.split_wide_seam(cursor.row, end.0, blank);
-                self.grid[cursor.row].has_styles |= blank.carries_style();
-                for cell in &mut self.grid[cursor.row][..end] {
-                    *cell = blank;
-                }
+                let row = &mut self.grid[cursor.row];
+                row.has_styles |= blank.carries_style();
+                row.fill_cells(0, end.0, blank);
 
                 let range = Line(0)..=cursor.row;
                 self.selection =
@@ -4906,10 +4878,10 @@ impl<U: EventListener> Handler for Crosswords<U> {
             ClearMode::Below => {
                 let cursor = self.grid.cursor.pos;
                 self.split_wide_seam(cursor.row, cursor.col.0, blank);
-                self.grid[cursor.row].has_styles |= blank.carries_style();
-                for cell in &mut self.grid[cursor.row][cursor.col..] {
-                    *cell = blank;
-                }
+                let columns = self.grid.columns();
+                let row = &mut self.grid[cursor.row];
+                row.has_styles |= blank.carries_style();
+                row.fill_cells(cursor.col.0, columns, blank);
 
                 if (cursor.row.0 as usize) < screen_lines - 1 {
                     self.grid.reset_region((cursor.row + 1)..);
@@ -5242,9 +5214,7 @@ impl<U: EventListener> Handler for Crosswords<U> {
         self.split_wide_seam(point.row, right.0, blank);
         let row = &mut self.grid[point.row];
         row.has_styles |= blank.carries_style();
-        for cell in &mut row[left..right] {
-            *cell = blank;
-        }
+        row.fill_cells(left.0, right.0, blank);
         let range = self.grid.cursor.pos.row..=self.grid.cursor.pos.row;
         self.selection = self.selection.take().filter(|s| !s.intersects_range(range));
         self.clip_atlas_placements(point.row.0, point.row.0 + 1, left.0, right.0);
@@ -8114,6 +8084,309 @@ mod tests {
         }
         parser.advance(cw, bytes.as_bytes());
         bytes.escape_debug().to_string()
+    }
+
+    fn assert_occ_contract<T: EventListener>(cw: &Crosswords<T>, context: &str) {
+        for (i, row) in cw.grid.raw.rows().enumerate() {
+            if let Some(last) = row.inner.last() {
+                assert!(
+                    row.fill_tail
+                        || !(GridSquare::is_fill(last) && *last != Square::default()),
+                    "row {i}: ends in fill without the fill_tail hint: {context}"
+                );
+            }
+            let occ = row.occ.min(row.inner.len());
+            let tail = &row.inner[occ..];
+            let Some(first) = tail.first() else { continue };
+            let split = tail.iter().position(|c| c != first).unwrap_or(tail.len());
+            assert!(
+                tail[split..].iter().all(|c| *c == Square::default()),
+                "row {i}: cells past occ {} are not one fill then defaults: {context}",
+                row.occ
+            );
+        }
+    }
+
+    #[test]
+    fn occ_contract_holds_after_random_bursts() {
+        for seed in 1..=80u64 {
+            let mut rng = Rng(seed.wrapping_mul(0xD1B5_4A32_D192_ED03));
+            let mut cw = Crosswords::new(
+                CrosswordsSize::new(12, 5),
+                CursorShape::Block,
+                VoidListener {},
+                crate::event::WindowId::from(0),
+                0,
+                40,
+            );
+            let mut parser = crate::performer::handler::Processor::default();
+            for burst in 0..400 {
+                let what = random_burst(&mut cw, &mut parser, &mut rng);
+                assert_occ_contract(&cw, &format!("seed {seed}, burst {burst}: {what}"));
+            }
+        }
+    }
+
+    fn small_term(
+        cols: usize,
+    ) -> (
+        Crosswords<VoidListener>,
+        crate::performer::handler::Processor,
+    ) {
+        let cw = Crosswords::new(
+            CrosswordsSize::new(cols, 3),
+            CursorShape::Block,
+            VoidListener {},
+            crate::event::WindowId::from(0),
+            0,
+            10,
+        );
+        (cw, crate::performer::handler::Processor::default())
+    }
+
+    #[test]
+    fn default_erases_keep_occ_exact() {
+        let cases: &[(&[u8], usize)] = &[
+            (b"abcdef\x1b[K", 6),
+            (b"abcdef\x1b[1;3H\x1b[K", 2),
+            (b"abcdef\x1b[1;3H\x1b[2K", 0),
+            (b"abcdef\x1b[1;3H\x1b[J", 2),
+            (b"abcdef\x1b[1;5H\x1b[9X", 4),
+            (b"abcdef\x1b[1;5H\x1b[1X", 6),
+            (b"abcdef\x1b[1;3H\x1b[2P", 4),
+            (b"abcdef\x1b[1;3H\x1b[2@", 8),
+            (b"ab\x1b[1;6H\x1b[2@", 2),
+        ];
+        for (input, occ) in cases {
+            let (mut cw, mut parser) = small_term(10);
+            parser.advance(&mut cw, input);
+            assert_eq!(
+                cw.grid[Line(0)].occ,
+                *occ,
+                "{}",
+                String::from_utf8_lossy(input).escape_debug()
+            );
+            assert_occ_contract(&cw, "deterministic");
+        }
+    }
+
+    fn row_cells(cw: &Crosswords<VoidListener>, y: i32) -> Vec<Square> {
+        cw.grid[Line(y)].inner.clone()
+    }
+
+    #[test]
+    fn colored_erase_is_fill_trimmed_on_shrink_and_extended_on_grow() {
+        let (mut cw, mut parser) = small_term(10);
+        parser.advance(&mut cw, b"ab\x1b[44m\x1b[K\x1b[0m\r\n");
+        assert_eq!(cw.grid[Line(0)].occ, 2);
+        let original = row_cells(&cw, 0);
+        assert!(original[2..].iter().all(|c| c.is_bg_only()));
+
+        assert!(assert_shrink_paths_agree(&cw, 9, "colored erase"));
+        cw.resize(CrosswordsSize::new(9, 3));
+        assert_eq!(cw.grid.history_size(), 0);
+        assert!(!cw.grid[Line(0)][Column(8)].wrapline());
+        assert_eq!(row_cells(&cw, 0), original[..9].to_vec());
+
+        cw.resize(CrosswordsSize::new(10, 3));
+        assert_eq!(row_cells(&cw, 0), original);
+    }
+
+    #[test]
+    fn colored_line_that_wraps_round_trips_its_fill() {
+        let (mut cw, mut parser) = small_term(10);
+        parser.advance(&mut cw, b"abcdefg\x1b[44m\x1b[K\x1b[0m\r\n");
+        let original = row_cells(&cw, 0);
+
+        assert_shrink_paths_agree(&cw, 5, "wrapping colored line");
+        cw.resize(CrosswordsSize::new(5, 3));
+        assert!(cw.grid[Line(0)][Column(4)].wrapline());
+        let continuation = row_cells(&cw, 1);
+        assert_eq!(continuation[0].c(), 'f');
+        assert_eq!(continuation[1].c(), 'g');
+        assert!(continuation[2..].iter().all(|c| c.is_bg_only()));
+
+        cw.resize(CrosswordsSize::new(10, 3));
+        assert_eq!(row_cells(&cw, 0), original);
+    }
+
+    #[test]
+    fn rows_reset_with_a_colored_template_take_the_same_shrink_on_both_paths() {
+        let (mut cw, mut parser) = small_term(10);
+        parser.advance(&mut cw, b"x\x1b[44m\r\n\r\n\r\n\r\n\x1b[0mab");
+        let rows_before = grid_cells(&cw).len();
+        assert!(assert_shrink_paths_agree(&cw, 9, "template reset rows"));
+        cw.resize(CrosswordsSize::new(9, 3));
+        assert_eq!(grid_cells(&cw).len(), rows_before);
+    }
+
+    #[test]
+    fn alt_screen_grow_extends_a_filled_row() {
+        let (mut cw, mut parser) = small_term(10);
+        parser.advance(&mut cw, b"\x1b[?1049h\x1b[44m\x1b[2J\x1b[0mhi");
+        cw.resize(CrosswordsSize::new(12, 3));
+        let fill = cw.grid[Line(1)][Column(0)];
+        assert!(GridSquare::is_fill(&fill) && fill != Square::default());
+        assert_eq!(cw.grid[Line(1)][Column(11)], fill);
+        assert_eq!(cw.grid[Line(0)][Column(11)], cw.grid[Line(0)][Column(9)]);
+    }
+
+    #[test]
+    fn delete_chars_past_line_end_keeps_cells_left_of_cursor() {
+        let (mut cw, mut parser) = small_term(10);
+        parser.advance(&mut cw, b"abcdefghij\x1b[1;6H\x1b[50P");
+        let text: String = (0..10).map(|x| cw.grid[Line(0)][Column(x)].c()).collect();
+        assert_eq!(text, "abcde\0\0\0\0\0");
+        assert_eq!(cw.grid[Line(0)].occ, 5);
+    }
+
+    #[test]
+    fn shrink_with_stale_occ_and_empty_tail_matches_full_reflow() {
+        let (mut fast, mut parser_a) = small_term(10);
+        let (mut full, mut parser_b) = small_term(10);
+        for cw_parser in [(&mut fast, &mut parser_a), (&mut full, &mut parser_b)] {
+            let (cw, parser) = cw_parser;
+            parser.advance(cw, b"abc\r\nde\r\nf");
+            cw.grid[Line(0)].occ = 10;
+        }
+        assert!(assert_shrink_paths_agree(&fast, 9, "stale occ"));
+        fast.resize(CrosswordsSize::new(9, 3));
+        full.resize(CrosswordsSize::new(9, 3));
+        assert_eq!(grid_cells(&fast), grid_cells(&full));
+        assert_eq!(fast.grid[Line(0)].occ, 9);
+    }
+
+    #[test]
+    fn shrink_after_default_erase_takes_fast_path() {
+        let (mut cw, mut parser) = small_term(10);
+        for i in 0..20 {
+            parser.advance(&mut cw, format!("ln{i}\x1b[K\r\n").as_bytes());
+        }
+        assert!(cw.grid.raw.rows().all(|row| row.occ <= 9));
+        let before = grid_cells(&cw);
+        cw.resize(CrosswordsSize::new(9, 3));
+        let after = grid_cells(&cw);
+        assert_eq!(before.len(), after.len());
+        for (b, a) in before.iter().zip(&after) {
+            assert_eq!(&b[..9], &a[..]);
+        }
+    }
+
+    fn grid_rows(grid: &Grid<Square>) -> Vec<Vec<Square>> {
+        let top = grid.topmost_line().0;
+        let bottom = grid.bottommost_line().0;
+        (top..=bottom)
+            .map(|y| grid[Line(y)].inner.clone())
+            .collect()
+    }
+
+    fn assert_shrink_paths_agree<T: EventListener>(
+        cw: &Crosswords<T>,
+        columns: usize,
+        context: &str,
+    ) -> bool {
+        let reflow = !cw.mode.contains(Mode::ALT_SCREEN);
+        let lines = cw.grid.screen_lines();
+        let fast_eligible = cw.grid.raw.rows().all(|row| {
+            row.occ <= columns
+                || row.inner.get(columns..).is_none_or(|tail| {
+                    tail.iter().all(|c| GridSquare::is_empty(c) || c.is_fill())
+                })
+        });
+        let mut fast = cw.grid.clone();
+        let mut full = cw.grid.clone();
+        fast.track_reflow_remap = false;
+        full.track_reflow_remap = true;
+        fast.resize(reflow, lines, columns);
+        full.resize(reflow, lines, columns);
+        let (fr, ur) = (grid_rows(&fast), grid_rows(&full));
+        if fr != ur {
+            let show = |r: &Vec<Square>| -> String {
+                r.iter()
+                    .map(|c| {
+                        if c.is_bg_only() {
+                            'B'
+                        } else if c.style_id_checked().unwrap_or(0) != 0 && c.c() == '\0'
+                        {
+                            'S'
+                        } else if c.c() == '\0' {
+                            '.'
+                        } else {
+                            c.c()
+                        }
+                    })
+                    .collect::<String>()
+                    + if r.last().is_some_and(|c| c.wrapline()) {
+                        "~"
+                    } else {
+                        ""
+                    }
+            };
+            let before = grid_rows(&cw.grid);
+            panic!(
+                "paths differ ({} vs {} rows): {context}\nbefore:\n{}\nfast:\n{}\nfull:\n{}",
+                fr.len(),
+                ur.len(),
+                before.iter().map(show).collect::<Vec<_>>().join("\n"),
+                fr.iter().map(show).collect::<Vec<_>>().join("\n"),
+                ur.iter().map(show).collect::<Vec<_>>().join("\n"),
+            );
+        }
+        assert_eq!(fast.cursor.pos, full.cursor.pos, "{context}");
+        assert_eq!(
+            fast.cursor.should_wrap, full.cursor.should_wrap,
+            "{context}"
+        );
+        assert_eq!(fast.display_offset(), full.display_offset(), "{context}");
+        assert_eq!(fast.saved_cursor.pos, full.saved_cursor.pos, "{context}");
+        fast_eligible
+    }
+
+    fn grid_cells<T: EventListener>(cw: &Crosswords<T>) -> Vec<Vec<Square>> {
+        let top = cw.grid.topmost_line().0;
+        let bottom = cw.grid.bottommost_line().0;
+        (top..=bottom)
+            .map(|y| cw.grid[Line(y)].inner.clone())
+            .collect()
+    }
+
+    #[test]
+    fn shrink_fast_path_matches_full_reflow() {
+        let mut fast_hits = 0;
+        for seed in 1..=80u64 {
+            let mut rng_a = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let mut rng_b = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let make = || {
+                Crosswords::new(
+                    CrosswordsSize::new(16, 6),
+                    CursorShape::Block,
+                    VoidListener {},
+                    crate::event::WindowId::from(0),
+                    0,
+                    40,
+                )
+            };
+            let (mut fast, mut full) = (make(), make());
+            let mut parser_a = crate::performer::handler::Processor::default();
+            let mut parser_b = crate::performer::handler::Processor::default();
+            for burst in 0..120 {
+                let what = random_burst(&mut fast, &mut parser_a, &mut rng_a);
+                random_burst(&mut full, &mut parser_b, &mut rng_b);
+                let cols = fast.grid.columns();
+                if cols < 3 {
+                    continue;
+                }
+                let context = format!("seed {seed}, burst {burst}: {what}");
+                fast_hits +=
+                    assert_shrink_paths_agree(&fast, cols - 1, &context) as usize;
+                let lines = fast.grid.screen_lines();
+                fast.resize(CrosswordsSize::new(cols - 1, lines));
+                full.resize(CrosswordsSize::new(cols - 1, lines));
+                assert_eq!(grid_cells(&fast), grid_cells(&full), "{context}");
+                assert_occ_contract(&fast, &context);
+            }
+        }
+        assert!(fast_hits > 0);
     }
 
     // The snapshot a frontend keeps across frames, copying only the

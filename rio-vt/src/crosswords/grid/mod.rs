@@ -34,6 +34,11 @@ pub trait GridSquare: Sized {
     fn carries_style(&self) -> bool {
         false
     }
+    /// A character-less blank, possibly colored: trimmed from a row's tail
+    /// on reflow and repeated to the new edge on grow.
+    fn is_fill(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Clone)]

@@ -7,7 +7,7 @@ use std::mem;
 use std::mem::MaybeUninit;
 use std::ops::{Index, IndexMut};
 
-use super::Row;
+use super::{GridSquare, Row};
 use crate::crosswords::Line;
 
 /// Maximum number of buffered lines outside of the grid for performance optimization.
@@ -250,7 +250,7 @@ impl<T> Storage<T> {
     #[inline]
     pub fn grow_all_rows(&mut self, columns: usize)
     where
-        T: Clone + Default,
+        T: Clone + Default + PartialEq + GridSquare,
     {
         for row in &mut self.inner {
             row.grow(columns);
