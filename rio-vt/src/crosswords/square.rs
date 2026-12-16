@@ -577,6 +577,13 @@ impl GridSquare for Square {
     }
 
     #[inline]
+    fn is_fill(&self) -> bool {
+        self.0 & (CELL_FLAGS_MASK | WIDE_MASK) == 0
+            && (self.is_bg_only()
+                || (self.c() == '\0' && self.extras_id_checked().is_none()))
+    }
+
+    #[inline]
     fn reset(&mut self, template: &Self) {
         let style_id = template.style_id();
         *self = Square(0).with_style_id(style_id);

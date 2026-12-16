@@ -28,8 +28,10 @@ pub struct Row<T> {
 
     /// Maximum number of occupied entries.
     ///
-    /// This is the upper bound on the number of elements in the row, which have been modified
-    /// since the last reset. All cells after this point are guaranteed to be equal.
+    /// Upper bound on the cells that may differ from the row's tail. Cells at
+    /// and after `occ` hold one `GridSquare::is_fill` value followed only by
+    /// default cells. Writes raise it; erases that leave such a tail may
+    /// lower it.
     pub(crate) occ: usize,
 
     /// Set when at least one cell in the row contains a kitty Unicode
@@ -55,6 +57,10 @@ pub struct Row<T> {
 
     pub command_start: bool,
 
+    /// Conservative "the last cell may be a non-default fill" hint, so
+    /// `grow` reads cell memory only for rows that can need extending.
+    pub(crate) fill_tail: bool,
+
     /// Per-row dirty bit set on every write through `IndexMut` /
     /// `last_mut` / `iter_mut` / `reset` / `append*` / `front_split_off`.
     /// Read + cleared by the renderer's snapshot path so it can copy
@@ -74,6 +80,7 @@ impl<T> Default for Row<T> {
             has_styles: false,
             semantic_prompt: SemanticPrompt::None,
             command_start: false,
+            fill_tail: false,
             dirty: true,
         }
     }
@@ -115,6 +122,7 @@ impl<T: Clone + Default> Row<T> {
             has_styles: false,
             semantic_prompt: SemanticPrompt::None,
             command_start: false,
+            fill_tail: false,
             dirty: true,
         }
     }
@@ -134,6 +142,7 @@ impl<T: Clone + Default> Row<T> {
         self.has_styles = src.has_styles;
         self.semantic_prompt = src.semantic_prompt;
         self.command_start = src.command_start;
+        self.fill_tail = src.fill_tail;
     }
 
     /// Reset a recycled row back to a blank `columns`-wide row, reusing the
@@ -152,6 +161,7 @@ impl<T: Clone + Default> Row<T> {
         self.has_styles = false;
         self.semantic_prompt = SemanticPrompt::None;
         self.command_start = false;
+        self.fill_tail = false;
         self.dirty = true;
     }
 
@@ -163,19 +173,28 @@ impl<T: Clone + Default> Row<T> {
     pub fn truncate_columns(&mut self, columns: usize) {
         if self.inner.len() > columns {
             self.inner.truncate(columns);
+            self.fill_tail |= self.occ >= columns;
             self.occ = min(self.occ, columns);
             self.dirty = true;
         }
     }
 
-    /// Increase the number of columns in the row.
+    /// Increase the number of columns in the row, repeating a trailing fill cell.
     #[inline]
-    pub fn grow(&mut self, columns: usize) {
-        if self.inner.len() >= columns {
+    pub fn grow(&mut self, columns: usize)
+    where
+        T: Clone + Default + PartialEq + GridSquare,
+    {
+        let old = self.inner.len();
+        if old >= columns {
             return;
         }
 
         self.inner.resize_with(columns, T::default);
+        if self.fill_tail && old > 0 && ends_with_fill(&self.inner[..old]) {
+            let fill = self.inner[old - 1].clone();
+            self.inner[old..].fill(fill);
+        }
     }
 
     pub fn shrink(&mut self, columns: usize) -> Option<Vec<T>>
@@ -190,10 +209,11 @@ impl<T: Clone + Default> Row<T> {
         let mut new_row = self.inner.split_off(columns);
         let index = new_row
             .iter()
-            .rposition(|c| !c.is_empty())
+            .rposition(|c| !c.is_empty() && !c.is_fill())
             .map_or(0, |i| i + 1);
         new_row.truncate(index);
 
+        self.fill_tail |= self.occ >= columns;
         self.occ = min(self.occ, columns);
         self.dirty = true;
 
@@ -239,8 +259,18 @@ impl<T: Clone + Default> Row<T> {
         self.has_styles = template.carries_style();
         self.semantic_prompt = SemanticPrompt::None;
         self.command_start = false;
+        let mut proto = T::default();
+        proto.reset(template);
+        self.fill_tail = ends_with_fill(std::slice::from_ref(&proto));
         self.dirty = true;
     }
+}
+
+#[inline]
+fn ends_with_fill<T: GridSquare + Default + PartialEq>(cells: &[T]) -> bool {
+    cells
+        .last()
+        .is_some_and(|cell| cell.is_fill() && *cell != T::default())
 }
 
 #[allow(clippy::len_without_is_empty)]
@@ -248,9 +278,10 @@ impl<T> Row<T> {
     #[inline]
     pub fn from_vec(vec: Vec<T>, occ: usize) -> Row<T>
     where
-        T: GridSquare,
+        T: GridSquare + Default + PartialEq,
     {
         let has_styles = vec.iter().any(GridSquare::carries_style);
+        let fill_tail = ends_with_fill(&vec);
         Row {
             inner: vec,
             occ,
@@ -259,6 +290,7 @@ impl<T> Row<T> {
             has_styles,
             semantic_prompt: SemanticPrompt::None,
             command_start: false,
+            fill_tail,
             dirty: true,
         }
     }
@@ -276,6 +308,7 @@ impl<T> Row<T> {
     #[inline]
     pub fn last_mut(&mut self) -> Option<&mut T> {
         self.occ = self.inner.len();
+        self.fill_tail = true;
         self.dirty = true;
         self.inner.last_mut()
     }
@@ -283,8 +316,11 @@ impl<T> Row<T> {
     #[inline]
     pub fn append(&mut self, vec: &mut Vec<T>)
     where
-        T: GridSquare,
+        T: GridSquare + Default + PartialEq,
     {
+        if !vec.is_empty() {
+            self.fill_tail = ends_with_fill(vec);
+        }
         self.occ += vec.len();
         self.dirty = true;
         self.has_extras = true;
@@ -301,9 +337,12 @@ impl<T> Row<T> {
     #[inline]
     pub fn append_front_of(&mut self, src: &mut Row<T>, count: usize)
     where
-        T: Copy + GridSquare,
+        T: Copy + Default + PartialEq + GridSquare,
     {
         self.inner.extend_from_slice(&src.inner[..count]);
+        if count > 0 {
+            self.fill_tail = ends_with_fill(&self.inner);
+        }
         self.occ += count;
         self.dirty = true;
         self.has_extras = true;
@@ -326,6 +365,87 @@ impl<T> Row<T> {
 
         vec.append(&mut self.inner);
         self.inner = vec;
+    }
+
+    /// Write `blank` to `start..end`, lowering `occ` when the tail is fill.
+    #[inline]
+    pub fn fill_cells(&mut self, start: usize, end: usize, blank: T)
+    where
+        T: Copy + Default + PartialEq + GridSquare,
+    {
+        let len = self.inner.len();
+        debug_assert!(start <= end && end <= len);
+        let occ = self.occ;
+        let lowers =
+            blank.is_fill() && (end == len || (end >= occ && self.inner[end] == blank));
+        let tail_was_blank = occ < len && self.inner[occ] == blank;
+        self.inner[start..end].fill(blank);
+        self.dirty = true;
+        if end == len && end > start {
+            self.fill_tail = ends_with_fill(&[blank]);
+        }
+        self.occ = if !lowers {
+            max(occ, end)
+        } else if start <= occ || !tail_was_blank {
+            start
+        } else {
+            occ
+        };
+    }
+
+    /// Delete `count` cells at `start`, filling the right edge with `blank`.
+    #[inline]
+    pub fn delete_cells(&mut self, start: usize, count: usize, blank: T)
+    where
+        T: Copy + Default + PartialEq + GridSquare,
+    {
+        let len = self.inner.len();
+        debug_assert!(start <= len);
+        let count = count.min(len - start);
+        let occ = self.occ;
+        let tail_was_blank = occ == len || self.inner[occ] == blank;
+        self.inner.copy_within(start + count..len, start);
+        self.inner[len - count..].fill(blank);
+        self.dirty = true;
+        if count > 0 {
+            self.fill_tail = ends_with_fill(&[blank]);
+        }
+        let shifted_end = if occ <= start {
+            occ
+        } else {
+            max(start, occ.saturating_sub(count))
+        };
+        self.occ = if !blank.is_fill() {
+            len
+        } else if tail_was_blank {
+            shifted_end
+        } else {
+            len - count
+        };
+    }
+
+    /// Insert `count` copies of `blank` at `start`, dropping cells past the end.
+    #[inline]
+    pub fn insert_cells(&mut self, start: usize, count: usize, blank: T)
+    where
+        T: Copy + PartialEq,
+    {
+        let len = self.inner.len();
+        debug_assert!(start <= len);
+        let count = count.min(len - start);
+        let occ = self.occ;
+        let tail_was_blank = occ < len && self.inner[occ] == blank;
+        self.inner.copy_within(start..len - count, start + count);
+        self.inner[start..start + count].fill(blank);
+        self.fill_tail = true;
+        self.dirty = true;
+        self.occ = if occ > start {
+            min(len, occ + count)
+        } else if tail_was_blank {
+            occ
+        } else {
+            min(len, start + count)
+        };
     }
 
     #[inline]
@@ -364,6 +484,7 @@ impl<'a, T> IntoIterator for &'a mut Row<T> {
     #[inline]
     fn into_iter(self) -> slice::IterMut<'a, T> {
         self.occ = self.len();
+        self.fill_tail = true;
         self.dirty = true;
         self.inner.iter_mut()
     }
@@ -382,6 +503,7 @@ impl<T> IndexMut<Column> for Row<T> {
     #[inline]
     fn index_mut(&mut self, index: Column) -> &mut T {
         self.occ = max(self.occ, *index + 1);
+        self.fill_tail |= *index + 1 >= self.inner.len();
         self.dirty = true;
         &mut self.inner[index.0]
     }
@@ -400,6 +522,7 @@ impl<T> IndexMut<Range<Column>> for Row<T> {
     #[inline]
     fn index_mut(&mut self, index: Range<Column>) -> &mut [T] {
         self.occ = max(self.occ, *index.end);
+        self.fill_tail |= *index.end >= self.inner.len();
         self.dirty = true;
         &mut self.inner[(index.start.0)..(index.end.0)]
     }
@@ -418,6 +541,7 @@ impl<T> IndexMut<RangeTo<Column>> for Row<T> {
     #[inline]
     fn index_mut(&mut self, index: RangeTo<Column>) -> &mut [T] {
         self.occ = max(self.occ, *index.end);
+        self.fill_tail |= *index.end >= self.inner.len();
         self.dirty = true;
         &mut self.inner[..(index.end.0)]
     }
@@ -436,6 +560,7 @@ impl<T> IndexMut<RangeFrom<Column>> for Row<T> {
     #[inline]
     fn index_mut(&mut self, index: RangeFrom<Column>) -> &mut [T] {
         self.occ = self.len();
+        self.fill_tail = true;
         self.dirty = true;
         &mut self.inner[(index.start.0)..]
     }
@@ -454,6 +579,7 @@ impl<T> IndexMut<RangeFull> for Row<T> {
     #[inline]
     fn index_mut(&mut self, _: RangeFull) -> &mut [T] {
         self.occ = self.len();
+        self.fill_tail = true;
         self.dirty = true;
         &mut self.inner[..]
     }
@@ -472,6 +598,7 @@ impl<T> IndexMut<RangeToInclusive<Column>> for Row<T> {
     #[inline]
     fn index_mut(&mut self, index: RangeToInclusive<Column>) -> &mut [T] {
         self.occ = max(self.occ, *index.end);
+        self.fill_tail |= *index.end + 1 >= self.inner.len();
         self.dirty = true;
         &mut self.inner[..=(index.end.0)]
     }
