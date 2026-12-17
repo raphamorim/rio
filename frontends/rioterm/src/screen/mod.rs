@@ -2326,7 +2326,7 @@ impl Screen<'_> {
         // Look up the cell's hyperlink via the per-grid extras table.
         // Cells in the same OSC 8 span share an `extras_id`, so we
         // walk left/right comparing the hyperlink itself (extras slots
-        // are interned by content, so a cell with combining marks has
+        // are interned by content, so a cell with a glyph binding has
         // a different id while belonging to the same link) to find the
         // span boundaries.
         let hyperlink = terminal.cell_hyperlink(point.row, point.col)?;
