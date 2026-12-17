@@ -1014,6 +1014,9 @@ impl RenderState {
             // as spaces so scrollback text doesn't accumulate NULs.
             let c = if square.is_bg_only() { ' ' } else { square.c() };
             text.push(if c == '\0' { ' ' } else { c });
+            if square.has_grapheme() {
+                text.extend(row.marks.get(column));
+            }
         }
         text.trim_end().to_string()
     }

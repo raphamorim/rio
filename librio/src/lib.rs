@@ -3110,6 +3110,22 @@ mod tests {
         assert_eq!(state.display_offset(), 0, "input should snap to bottom");
     }
 
+    #[test]
+    fn text_row_keeps_zero_width_marks() {
+        let delegate = Arc::new(CountingDelegate {
+            wakeups: AtomicUsize::new(0),
+        });
+        let engine = Engine::new(delegate);
+        let surface = engine
+            .create_surface(&SurfaceDesc::default())
+            .expect("spawn shell");
+        let mut state = RenderState::new(&surface);
+
+        surface.inject_output("\x1b[6;1He\u{301}\u{4E2D}\u{302}x".as_bytes());
+        state.update();
+        assert_eq!(state.text_row(5), "e\u{301}\u{4E2D}\u{302} x");
+    }
+
     // Erase fills (EL/ED with a colored bg, htop's header bar, `clear`)
     // produce bg-only cells that encode the color inline instead of a
     // style id; the snapshot accessors must decode them, not read the

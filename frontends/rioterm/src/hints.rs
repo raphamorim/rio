@@ -222,11 +222,14 @@ impl HintState {
             }
 
             // Extract text from the line
-            let line_text = self.extract_line_text(term, line);
+            let (line_text, char_cols) = self.extract_line_text(term, line);
 
             // Find all matches in this line. Onig yields (byte_start, byte_end);
             for (start, end) in regex.find_iter(&line_text) {
-                let start_col = Column(line_text[..start].chars().count());
+                let first = line_text[..start].chars().count();
+                let Some(&start_col) = char_cols.get(first) else {
+                    continue;
+                };
                 let mut match_text = line_text[start..end].to_string();
 
                 // Apply post-processing if enabled
@@ -237,8 +240,8 @@ impl HintState {
                     }
                 }
 
-                let end_col =
-                    Column(start_col.0 + match_text.chars().count().saturating_sub(1));
+                let last = first + match_text.chars().count().saturating_sub(1);
+                let end_col = char_cols[last.min(char_cols.len() - 1)];
 
                 let hint_match = HintMatch {
                     text: match_text,
@@ -312,16 +315,25 @@ impl HintState {
         &self,
         term: &rio_backend::crosswords::Crosswords<T>,
         line: Line,
-    ) -> String {
+    ) -> (String, Vec<Column>) {
         let grid = &term.grid;
         let mut text = String::new();
+        let mut cols = Vec::with_capacity(grid.columns());
 
         for col in 0..grid.columns() {
             let cell = &grid[line][Column(col)];
             text.push(cell.c());
+            cols.push(Column(col));
+            if cell.has_grapheme() {
+                for &mark in grid[line].marks.get(col) {
+                    text.push(mark);
+                    cols.push(Column(col));
+                }
+            }
         }
 
-        text.trim_end().to_string()
+        text.truncate(text.trim_end().len());
+        (text, cols)
     }
 
     fn generate_labels(&mut self) {
@@ -700,6 +712,48 @@ pub fn resolve_path_for_opening(text: &str, cwd: Option<&Path>) -> Option<PathBu
 mod tests {
     use super::*;
     use rio_backend::config::hints::{HintAction, HintInternalAction};
+
+    #[test]
+    fn regex_hints_keep_columns_after_marks() {
+        use rio_backend::performer::handler::Handler;
+        let mut term = Crosswords::new(
+            CrosswordsSize::new(20, 1),
+            CursorShape::Block,
+            VoidListener {},
+            WindowId::from(0),
+            0,
+            0,
+        );
+        for c in "e\u{301}\u{302} \u{4E2D}\u{301} abc".chars() {
+            term.input(c);
+        }
+        let mut state = HintState::new("abc".to_string());
+        let hint = Rc::new(Hint {
+            regex: Some("[a-c]+|\u{4E2D}\u{301}".to_string()),
+            hyperlinks: false,
+            post_processing: false,
+            persist: false,
+            action: HintAction::Action {
+                action: HintInternalAction::Copy,
+            },
+            mouse: Default::default(),
+            binding: None,
+        });
+        let regex = onig::Regex::new(hint.regex.as_deref().unwrap()).unwrap();
+        state.find_regex_matches(&term, &regex, hint);
+        let found: Vec<_> = state
+            .matches
+            .iter()
+            .map(|m| (m.text.clone(), m.start.col.0, m.end.col.0))
+            .collect();
+        assert_eq!(
+            found,
+            vec![
+                ("\u{4E2D}\u{301}".to_string(), 2, 2),
+                ("abc".to_string(), 5, 7),
+            ]
+        );
+    }
 
     #[test]
     fn test_label_generator() {
