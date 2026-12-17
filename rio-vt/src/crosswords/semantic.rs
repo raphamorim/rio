@@ -67,7 +67,7 @@ impl<U: EventListener> Crosswords<U> {
             let prompt = self.prompt_start_at_or_above(above);
             let out = self.command_output_from(prompt, above, false)?;
             let ran = out.output.is_some()
-                || prompt.is_some_and(|(line, _)| self.grid[line].command_start);
+                || prompt.is_some_and(|(line, _)| self.grid[line].command_start());
             match prompt {
                 Some((line, _)) if !ran => current = line,
                 _ => return Some(out),
@@ -97,8 +97,9 @@ impl<U: EventListener> Crosswords<U> {
         // history, the open command is taken to be this prompt's, as it
         // is when the whole prompt has.
         self.command_started_at.is_some()
-            && prompt
-                .is_none_or(|(line, complete)| !complete || self.grid[line].command_start)
+            && prompt.is_none_or(|(line, complete)| {
+                !complete || self.grid[line].command_start()
+            })
     }
 
     pub fn command_output_text(&self, output: &CommandOutput) -> Option<String> {

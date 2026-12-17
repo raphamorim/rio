@@ -136,7 +136,7 @@ bitflags! {
         const SEMANTIC_INPUT   = 1 << 1;
  /// Cell carries hyperlink metadata. Lookup via extras_id.
         const HYPERLINK        = 1 << 2;
- /// Cell carries multi-codepoint grapheme cluster. Lookup via extras_id.
+ /// Cell carries zero-width marks, stored in its row's `marks`.
         const GRAPHEME         = 1 << 3;
         const SEMANTIC_PROMPT  = 1 << 4;
     }
@@ -205,18 +205,14 @@ pub type ExtrasId = u16;
 /// Storage for the rare per-cell data that used to live inside `CellExtra`.
 /// Allocated only for cells that need it; pooled in a `Vec` on the grid.
 ///
-/// TODO: move extras out of the cell into a map keyed by cell position
-/// and drop the 16-bit `extras_id`. Only 2 `CellFlags` bits (5 and 6) are
-/// left; this would free 16 bits of the cell for new fields. Hyperlinks
-/// keep `HYPERLINK` as the lookup flag, graphemes can use `content_tag`
-/// value 3 (freeing `GRAPHEME`; `ContentTag::from_bits` must stop reading 3
-/// as `BgRgb`), and glyph bindings need no flag since only registration
-/// block codepoints can have one (the version itself stays in the map). The map
-/// must follow every cell move (scroll, eviction, insert/delete chars,
-/// erase, reflow, alt screen), and `Row` has to stay 5 words.
+/// Zero-width marks are not here: they live in the row's `marks`,
+/// keyed by column and gated by `CellFlags::GRAPHEME`.
+///
+/// TODO: move hyperlinks and glyph bindings out of the cell into a map
+/// keyed by cell position as well and drop the 16-bit `extras_id`,
+/// freeing 16 bits of the cell for new fields.
 #[derive(Default, Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Extras {
-    pub zerowidth: Vec<char>,
     pub hyperlink: Option<Hyperlink>,
     /// The Glyph Protocol registration this block codepoint was printed
     /// with, as its registry version (spec §6.3). The cell draws that
@@ -227,7 +223,7 @@ pub struct Extras {
 impl Extras {
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.zerowidth.is_empty() && self.hyperlink.is_none() && self.glyph.is_none()
+        self.hyperlink.is_none() && self.glyph.is_none()
     }
 }
 
@@ -281,7 +277,7 @@ impl Square {
     /// The cell's base character only.
     ///
     /// This is **not** the cell's full text: combining marks, ZWJ joiners and
-    /// variation selectors live in [`Extras::zerowidth`], so reading only this
+    /// variation selectors live in the row's `marks`, so reading only this
     /// silently drops them. Use `Grid::cell_text` when you want the text.
     #[inline]
     pub fn c(self) -> char {
@@ -544,7 +540,7 @@ impl Square {
 
     #[inline]
     pub fn has_grapheme(self) -> bool {
-        self.contains_cell_flag(CellFlags::GRAPHEME)
+        self.contains_cell_flag(CellFlags::GRAPHEME) && !self.is_bg_only()
     }
 
     #[inline]
@@ -573,6 +569,7 @@ impl GridSquare for Square {
             && self.style_id() == DEFAULT_STYLE_ID
             && self.extras_id().is_none()
             && !self.contains_cell_flag(CellFlags::WRAPLINE)
+            && !self.contains_cell_flag(CellFlags::GRAPHEME)
             && matches!(self.wide(), Wide::Narrow)
     }
 
@@ -608,7 +605,7 @@ impl LineLength for Row<Square> {
         }
 
         for (index, cell) in self[..].iter().rev().enumerate() {
-            if cell.c() != '\0' || cell.has_extras() {
+            if cell.c() != '\0' || cell.has_extras() || cell.has_grapheme() {
                 length = Column(self.len() - index);
                 break;
             }

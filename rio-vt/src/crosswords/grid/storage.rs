@@ -276,7 +276,7 @@ impl<T> Storage<T> {
     /// swap than going through slice::swap.
     ///
     /// `Row<T>` is currently 5 usizes wide: `inner: Vec<T>` (3 usize) +
-    /// `occ: usize` (1) + `kitty_virtual_placeholder: bool` (1 with padding).
+    /// `marks` (1) + `occ: u16` and the flag bytes (1 with padding).
     /// The hand-rolled qword loop has to copy that many slots — bumping
     /// the field count requires bumping the loop bound below.
     pub fn swap(&mut self, a: Line, b: Line) {

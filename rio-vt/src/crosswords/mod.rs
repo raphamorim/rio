@@ -2182,16 +2182,13 @@ impl<U: EventListener> Crosswords<U> {
     /// the cursor (legacy zero-width semantics: `saturating_sub`
     /// column math, so a mark at column 0 targets column 0).
     /// `true` when `c` was stored on the cell; `false` when it was
-    /// dropped (no base, the cell is at its mark cap, or the extras
-    /// table is full), so callers can skip width changes that would
-    /// describe a codepoint the cell does not hold.
+    /// dropped (no base, or the cell is at its mark cap), so callers
+    /// can skip width changes that would describe a codepoint the cell
+    /// does not hold.
     fn attach_to_prev_cell(&mut self, c: char) -> bool {
         /// Most combining marks one cell keeps; later ones are dropped.
-        /// Every attach clones the cell's extras and re-interns them,
-        /// so an unbounded run (`e` U+0301 `ESC[65535b`) costs
-        /// quadratic time and keeps every intermediate slot alive
-        /// until the next sweep. No script stacks anywhere near this
-        /// many marks on one base.
+        /// Bounds the memory one cell can hold (`e` U+0301 `ESC[65535b`).
+        /// No script stacks anywhere near this many marks on one base.
         const MAX_ZEROWIDTH_PER_CELL: usize = 64;
 
         let mut column = self.grid.cursor.pos.col;
@@ -2204,49 +2201,26 @@ impl<U: EventListener> Crosswords<U> {
             column.0 = column.saturating_sub(1);
         }
 
-        // A bg-only cell reuses the extras-id bits for its color
-        // channel: reading them as an id would clone an unrelated
-        // slot onto this cell, and writing one back would corrupt
-        // the color. A combining mark with no base character has
-        // nothing to attach to, so drop it.
+        // A bg-only cell has no base character to attach to.
         if !matches!(
             self.grid[row][column].content_tag(),
             crate::crosswords::square::ContentTag::Codepoint
         ) {
             return false;
         }
-        // Copy-on-write: slots are interned and shared; every
-        // cell written under one OSC 8 template references the
-        // same slot, so pushing into it in place would attach the
-        // mark to the whole hyperlink span. Clone, extend, and
-        // re-intern instead; the marked cell gets its own
-        // (marks + hyperlink) slot and its neighbors keep theirs.
-        let existing = self.grid[row][column]
-            .extras_id()
-            .and_then(|id| self.grid.extras_table.get(id));
-        if existing.is_some_and(|extras| extras.zerowidth.len() >= MAX_ZEROWIDTH_PER_CELL)
-        {
+        let fresh = !self.grid[row][column].has_grapheme();
+        let line = &mut self.grid[row];
+        if !fresh && line.marks.get(column.0).len() >= MAX_ZEROWIDTH_PER_CELL {
             return false;
         }
-        let mut extras = existing.cloned().unwrap_or_default();
-        extras.zerowidth.push(c);
-        let id = self.grid.alloc_extras(extras);
-        if id != 0 {
-            let cell = &mut self.grid[row][column];
-            cell.set_extras_id(Some(id));
-            cell.insert_cell_flag(CellFlags::GRAPHEME);
-            self.grid[row].has_extras = true;
-            // The attach mutated an already-painted cell and the input
-            // paths return without touching the write-path damage
-            // bookkeeping: record it here or the renderer never
-            // repaints the row (stale glyphs until a full redraw).
-            self.damage.damage_line(row.0 as usize);
-            return true;
-        }
-        // id == 0: slot space exhausted. Keep the cell's existing
-        // extras (hyperlink, earlier marks) rather than erasing
-        // them; only the new mark is lost.
-        false
+        line.marks.push(column.0, c, fresh);
+        line[column].insert_cell_flag(CellFlags::GRAPHEME);
+        // The attach mutated an already-painted cell and the input
+        // paths return without touching the write-path damage
+        // bookkeeping: record it here or the renderer never
+        // repaints the row (stale glyphs until a full redraw).
+        self.damage.damage_line(row.0 as usize);
+        true
     }
 
     /// Mode-2027 cluster continuation. `true` means `c` was consumed:
@@ -2290,14 +2264,12 @@ impl<U: EventListener> Crosswords<U> {
         let mut prev = class_of(base);
         let mut state = start_state(prev);
         let mut last_cp = base;
-        if let Some(id) = cell.extras_id() {
-            if let Some(extras) = self.grid.extras_table.get(id) {
-                for &attached in &extras.zerowidth {
-                    let class = class_of(attached);
-                    let _ = is_break_lut(prev, class, &mut state);
-                    prev = class;
-                    last_cp = attached;
-                }
+        if cell.has_grapheme() {
+            for &attached in self.grid[row].marks.get(base_col) {
+                let class = class_of(attached);
+                let _ = is_break_lut(prev, class, &mut state);
+                prev = class;
+                last_cp = attached;
             }
         }
         if is_break_lut(prev, class_of(c), &mut state) {
@@ -2413,7 +2385,9 @@ impl<U: EventListener> Crosswords<U> {
         // U+10EEEE, so the check is still needed.
         if cp == crate::ansi::kitty_virtual::PLACEHOLDER as u32 {
             let row = self.grid.cursor.pos.row;
-            self.grid[row].kitty_virtual_placeholder = true;
+            self.grid[row].flags.insert(
+                crate::crosswords::grid::row::RowFlags::KITTY_VIRTUAL_PLACEHOLDER,
+            );
         }
 
         // A one-column grid can never hold a wide pair, and the wrap-for-room
@@ -2682,8 +2656,8 @@ impl<U: EventListener> Crosswords<U> {
             // (screen.c): turn
             // the trailing cell into a `LeadingSpacer` (signals "wide char
             // continues on next line"), wrap, and re-place the wide base
-            // on the new row, preserving the original cell's style and
-            // any extras (zerowidth combining chars attached before VS16).
+            // on the new row, preserving the original cell's style,
+            // extras and marks (combining chars attached before VS16).
             if !self.mode.contains(Mode::LINE_WRAP) {
                 return;
             }
@@ -2692,6 +2666,11 @@ impl<U: EventListener> Crosswords<U> {
             // it with a fresh `Square` and would otherwise lose the
             // codepoint, style, and extras_id we want to move.
             let base_snapshot = self.grid[row][Column(base_col)];
+            let base_marks = if base_snapshot.has_grapheme() {
+                self.grid[row].marks.remove(base_col)
+            } else {
+                Default::default()
+            };
 
             self.grid.cursor.pos.col = Column(base_col);
             self.grid.cursor.should_wrap = false;
@@ -2704,6 +2683,7 @@ impl<U: EventListener> Crosswords<U> {
             let mut moved = base_snapshot;
             moved.set_wide(Wide::Wide);
             self.grid[new_row][Column(0)] = moved;
+            self.grid[new_row].marks.set(0, base_marks);
             // IndexMut doesn't maintain the row hints; without them,
             // reclaim would sweep this cell's live slots.
             if moved.extras_id().is_some() {
@@ -2924,14 +2904,9 @@ impl<U: EventListener> Crosswords<U> {
     }
 
     /// Insert (overwriting) every extras id referenced by `row`'s
-    /// cells into `extras`. Overwrite semantics are deliberate — when
-    /// Live slots are immutable under interning (writers copy-on-
-    // write into fresh ids), so an overwrite here only ever swaps
-    // which immutable content a row's ids resolve to.
-    /// zerowidth combining codepoint appended to an existing cell),
-    /// the cell's row is marked dirty by the surrounding `IndexMut`
-    /// write, so any other rows referencing the same id pick up the
-    /// fresh data on this row's refresh.
+    /// cells into `extras`. Live slots are immutable under interning
+    /// (writers copy-on-write into fresh ids), so an overwrite here only
+    /// ever swaps which immutable content a row's ids resolve to.
     fn refresh_row_extras(
         &self,
         row: &Row<Square>,
@@ -3344,7 +3319,7 @@ impl<U: EventListener> Crosswords<U> {
             }
 
             let c = cell.c();
-            let has_extras = cell.has_extras();
+            let has_extras = cell.has_extras() || cell.has_grapheme();
 
             // Buffer blank cells. They only get emitted as real spaces if a
             // non-blank cell follows (on this row or a wrap continuation).
@@ -3359,12 +3334,8 @@ impl<U: EventListener> Crosswords<U> {
             *blank_cells = 0;
 
             text.push(c);
-            if let Some(extras_id) = cell.extras_id_checked() {
-                if let Some(extras) = self.grid.extras_table.get(extras_id) {
-                    for c in &extras.zerowidth {
-                        text.push(*c);
-                    }
-                }
+            if cell.has_grapheme() {
+                text.extend(grid_line.marks.get(column.0));
             }
             had_content = true;
         }
@@ -4349,7 +4320,9 @@ impl<U: EventListener> Handler for Crosswords<U> {
                     self.grid[row].semantic_prompt = SemanticPrompt::None;
                 }
                 if let Some((prompt, _)) = self.prompt_start_at_or_above(row) {
-                    self.grid[prompt].command_start = true;
+                    self.grid[prompt]
+                        .flags
+                        .insert(crate::crosswords::grid::row::RowFlags::COMMAND_START);
                 }
             }
             SemanticMark::CommandEnd => {
@@ -4518,7 +4491,9 @@ impl<U: EventListener> Handler for Crosswords<U> {
         // skip the U+10EEEE scan on rows that don't have any.
         if c == crate::ansi::kitty_virtual::PLACEHOLDER {
             let line = self.grid.cursor.pos.row;
-            self.grid[line].kitty_virtual_placeholder = true;
+            self.grid[line].flags.insert(
+                crate::crosswords::grid::row::RowFlags::KITTY_VIRTUAL_PLACEHOLDER,
+            );
         }
 
         // A one-column grid can never hold a wide pair, and the
@@ -8369,7 +8344,7 @@ mod tests {
                     "row {i}: ends in fill without the fill_tail hint: {context}"
                 );
             }
-            let occ = row.occ.min(row.inner.len());
+            let occ = row.occ().min(row.inner.len());
             let tail = &row.inner[occ..];
             let Some(first) = tail.first() else { continue };
             let split = tail.iter().position(|c| c != first).unwrap_or(tail.len());
@@ -8435,7 +8410,7 @@ mod tests {
             let (mut cw, mut parser) = small_term(10);
             parser.advance(&mut cw, input);
             assert_eq!(
-                cw.grid[Line(0)].occ,
+                cw.grid[Line(0)].occ(),
                 *occ,
                 "{}",
                 String::from_utf8_lossy(input).escape_debug()
@@ -8562,7 +8537,7 @@ mod tests {
         let reflow = !cw.mode.contains(Mode::ALT_SCREEN);
         let lines = cw.grid.screen_lines();
         let fast_eligible = cw.grid.raw.rows().all(|row| {
-            row.occ <= columns
+            row.occ() <= columns
                 || row.inner.get(columns..).is_none_or(|tail| {
                     tail.iter().all(|c| GridSquare::is_empty(c) || c.is_fill())
                 })
@@ -8767,12 +8742,12 @@ mod tests {
                         (
                             kept.has_styles,
                             kept.has_extras,
-                            kept.kitty_virtual_placeholder
+                            kept.kitty_virtual_placeholder()
                         ),
                         (
                             fresh.has_styles,
                             fresh.has_extras,
-                            fresh.kitty_virtual_placeholder
+                            fresh.kitty_virtual_placeholder()
                         ),
                         "row {y} flags: {}",
                         context()
@@ -9591,7 +9566,7 @@ mod tests {
             extras.hyperlink.as_ref().unwrap().uri(),
             "https://example.com"
         );
-        assert_eq!(extras.zerowidth, vec!['\u{301}']);
+        assert_eq!(cw.grid.marks_at(Pos::new(Line(0), Column(0))), ['\u{301}']);
     }
 
     #[cfg(feature = "graphics")]
@@ -12082,8 +12057,7 @@ mod tests {
         assert_eq!(cw.grid.cursor.pos.col, Column(2));
         assert!(!cw.grid.cursor.should_wrap);
         // VS16 still attached as combining mark to the base cell.
-        let extras_id = cw.grid[row][Column(0)].extras_id();
-        assert!(extras_id.is_some());
+        assert_eq!(cw.grid.marks_at(Pos::new(row, Column(0))), &['\u{FE0F}']);
     }
 
     #[test]
@@ -12365,11 +12339,7 @@ mod tests {
     }
 
     fn extras_of(cw: &Crosswords<VoidListener>, line: i32, col: usize) -> Vec<char> {
-        cw.grid[Line(line)][Column(col)]
-            .extras_id()
-            .and_then(|id| cw.grid.extras_table.get(id))
-            .map(|e| e.zerowidth.clone())
-            .unwrap_or_default()
+        cw.grid.marks_at(Pos::new(Line(line), Column(col))).to_vec()
     }
 
     /// ZWJ emoji occupy one two-cell slot under mode 2027 (GB11),
@@ -12676,11 +12646,10 @@ mod tests {
                     (0..COLS)
                         .map(|c| {
                             let sq = cw.grid[Line(r as i32)][Column(c)];
-                            let zw = sq
-                                .extras_id()
-                                .and_then(|id| cw.grid.extras_table.get(id))
-                                .map(|e| e.zerowidth.clone())
-                                .unwrap_or_default();
+                            let zw = cw
+                                .grid
+                                .marks_at(Pos::new(Line(r as i32), Column(c)))
+                                .to_vec();
                             (sq.c(), sq.wide() as u8, zw)
                         })
                         .collect()
@@ -12995,8 +12964,10 @@ mod tests {
         let cell = cw.grid[Line(0)][Column(0)];
         assert_eq!(cell.c(), '\u{261D}');
         assert_eq!(cell.wide(), Wide::Wide);
-        let extras = cw.grid.extras_table.get(cell.extras_id().unwrap()).unwrap();
-        assert_eq!(extras.zerowidth, vec!['\u{1F3FB}']);
+        assert_eq!(
+            cw.grid.marks_at(Pos::new(Line(0), Column(0))),
+            &['\u{1F3FB}']
+        );
         assert_eq!(cw.grid.cursor.pos.col, col_after_modifier);
     }
 
@@ -13051,20 +13022,32 @@ mod tests {
     /// space stops being a per-occurrence budget.
     #[test]
     fn extras_intern_by_content() {
+        let mut cw = new_term(10, 2);
+        let extras = |glyph| crate::crosswords::square::Extras {
+            glyph: Some(glyph),
+            ..Default::default()
+        };
+        let a = cw.grid.alloc_extras(extras(1));
+        let b = cw.grid.alloc_extras(extras(1));
+        assert_eq!(a, b);
+        let c = cw.grid.alloc_extras(extras(2));
+        assert_ne!(a, c);
+    }
+
+    /// Combining marks are stored per cell on the row and take no
+    /// extras slot.
+    #[test]
+    fn combining_marks_live_on_the_row() {
         use crate::performer::handler::Handler;
         let mut cw = new_term(10, 2);
-        cw.input('e');
-        cw.input('\u{301}');
-        cw.input('e');
-        cw.input('\u{301}');
-        let a = cw.grid[Line(0)][Column(0)].extras_id().unwrap();
-        let b = cw.grid[Line(0)][Column(1)].extras_id().unwrap();
-        assert_eq!(a, b);
-        // Different content gets its own slot.
-        cw.input('e');
-        cw.input('\u{302}');
-        let c = cw.grid[Line(0)][Column(2)].extras_id().unwrap();
-        assert_ne!(a, c);
+        for c in ['e', '\u{301}', 'e', '\u{301}', 'e', '\u{302}'] {
+            cw.input(c);
+        }
+        for (col, mark) in [(0, '\u{301}'), (1, '\u{301}'), (2, '\u{302}')] {
+            let pos = Pos::new(Line(0), Column(col));
+            assert_eq!(cw.grid.marks_at(pos), &[mark]);
+            assert!(cw.grid[pos].extras_id().is_none());
+        }
     }
 
     /// A run of combining marks on one base stops growing the cell at
@@ -13077,15 +13060,13 @@ mod tests {
         for _ in 0..4096 {
             cw.input('\u{301}');
         }
-        let id = cw.grid[Line(0)][Column(0)].extras_id().unwrap();
-        let marks = cw.grid.extras_table.get(id).unwrap().zerowidth.len();
+        let marks = cw.grid.marks_at(Pos::new(Line(0), Column(0))).len();
         assert_eq!(marks, 64);
         // Nothing spilled into the next cell and the cursor stayed put.
         assert_eq!(cw.grid.cursor.pos.col, Column(1));
         assert_eq!(cw.grid[Line(0)][Column(1)].c(), '\0');
-        // One interned slot per intermediate length at most, so the
-        // final slot's id is bounded by the cap, not by the run.
-        assert!(id <= 64, "slot id {id}");
+        // Marks live on the row, not in the extras table.
+        assert!(cw.grid[Line(0)][Column(0)].extras_id().is_none());
     }
 
     /// A width-bearing continuation that the capped cell drops must not
@@ -13101,8 +13082,7 @@ mod tests {
         cw.input('\u{1F3FB}');
         assert_eq!(cw.grid[Line(0)][Column(0)].wide(), Wide::Narrow);
         assert_eq!(cw.grid.cursor.pos.col, Column(1));
-        let id = cw.grid[Line(0)][Column(0)].extras_id().unwrap();
-        assert_eq!(cw.grid.extras_table.get(id).unwrap().zerowidth.len(), 64);
+        assert_eq!(cw.grid.marks_at(Pos::new(Line(0), Column(0))).len(), 64);
     }
 
     /// A combining mark typed inside an OSC 8 hyperlink must attach to
@@ -13123,15 +13103,14 @@ mod tests {
         // The marked cell carries mark + hyperlink.
         let a_id = cw.grid[Line(0)][Column(0)].extras_id().unwrap();
         let a = cw.grid.extras_table.get(a_id).unwrap();
-        assert_eq!(a.zerowidth, vec!['\u{301}']);
+        assert_eq!(cw.grid.marks_at(Pos::new(Line(0), Column(0))), &['\u{301}']);
         assert_eq!(a.hyperlink.as_ref(), Some(&link));
 
-        // Its neighbor keeps the pristine hyperlink-only slot.
+        // Its neighbor keeps the hyperlink and no mark.
         let b_id = cw.grid[Line(0)][Column(1)].extras_id().unwrap();
         let b = cw.grid.extras_table.get(b_id).unwrap();
-        assert!(b.zerowidth.is_empty());
+        assert!(cw.grid.marks_at(Pos::new(Line(0), Column(1))).is_empty());
         assert_eq!(b.hyperlink.as_ref(), Some(&link));
-        assert_ne!(a_id, b_id);
     }
 
     /// The interning lookup must be purged when slots are swept, or a
@@ -13140,14 +13119,14 @@ mod tests {
     fn reclaim_purges_interning_lookup() {
         use crate::performer::handler::Handler;
         let mut cw = new_term(10, 2);
+        let content = crate::crosswords::square::Extras {
+            glyph: Some(7),
+            ..Default::default()
+        };
+        let id = cw.grid.alloc_extras(content.clone());
         cw.input('e');
-        cw.input('\u{301}');
-        let content = cw
-            .grid
-            .extras_table
-            .get(cw.grid[Line(0)][Column(0)].extras_id().unwrap())
-            .unwrap()
-            .clone();
+        cw.grid[Line(0)][Column(0)].set_extras_id(Some(id));
+        cw.grid[Line(0)].has_extras = true;
         // Drop the only reference and sweep.
         cw.clear_screen(ClearMode::All);
         cw.grid.reclaim_extras();
@@ -13415,7 +13394,6 @@ mod tests {
         // Each cell of the placement carries U+10EEEE + the right fg
         // RGB + the right two diacritics (zerowidth). The third
         // diacritic encodes image_id_high.
-        let extras = cw.grid.extras_table.clone();
         let _ = columns;
         for (row, &row_diac) in DIACRITICS.iter().enumerate().take(rows as usize) {
             for (col, &col_diac) in DIACRITICS.iter().enumerate().take(cols as usize) {
@@ -13435,11 +13413,7 @@ mod tests {
                     }
                     other => panic!("expected RGB fg at ({row},{col}), got {other:?}"),
                 }
-                let zw = sq
-                    .extras_id()
-                    .and_then(|id| extras.get(id))
-                    .map(|e| e.zerowidth.as_slice())
-                    .unwrap_or(&[]);
+                let zw = cw.grid.marks_at(Pos::new(Line(row as i32), Column(col)));
                 assert_eq!(
                     zw.len(),
                     3,
@@ -13459,7 +13433,7 @@ mod tests {
         // have it set; other rows must not.
         for row in 0..(rows as i32) {
             assert!(
-                cw.grid[Line(row)].kitty_virtual_placeholder,
+                cw.grid[Line(row)].kitty_virtual_placeholder(),
                 "row {row} should have kitty_virtual_placeholder = true",
             );
         }
@@ -13467,7 +13441,7 @@ mod tests {
         let past = rows as i32;
         if past < cw.grid.screen_lines() as i32 {
             assert!(
-                !cw.grid[Line(past)].kitty_virtual_placeholder,
+                !cw.grid[Line(past)].kitty_virtual_placeholder(),
                 "row {past} (no placeholders) must not have the flag set",
             );
         }
@@ -13537,15 +13511,10 @@ mod tests {
         );
 
         // Placeholder cells landed with both diacritics.
-        let extras = cw.grid.extras_table.clone();
         for row in 0..rows {
             let sq = cw.grid[Line(row as i32)][Column(0)];
             assert_eq!(sq.c(), PLACEHOLDER);
-            let zw = sq
-                .extras_id()
-                .and_then(|id| extras.get(id))
-                .map(|e| e.zerowidth.as_slice())
-                .unwrap_or(&[]);
+            let zw = cw.grid.marks_at(Pos::new(Line(row as i32), Column(0)));
             assert_eq!(zw, &[DIACRITICS[row], DIACRITICS[0]]);
         }
 
@@ -14759,11 +14728,11 @@ mod tests {
                 let mut row_text = String::new();
                 for col in 0..COLS {
                     let cell = cw.grid[Line(line)][Column(col)];
-                    let marks: String = cell
-                        .extras_id()
-                        .and_then(|id| cw.grid.extras_table.get(id))
-                        .map(|e| e.zerowidth.iter().collect())
-                        .unwrap_or_default();
+                    let marks: String = cw
+                        .grid
+                        .marks_at(Pos::new(Line(line), Column(col)))
+                        .iter()
+                        .collect();
                     row_text.push_str(&format!(
                         "[{}{}:{:?}:{:?}]",
                         cell.c().escape_unicode(),
@@ -14924,12 +14893,8 @@ mod tests {
             let flag = cw.grid[Line(0)][Column(0)];
             assert_eq!(flag.c(), '\u{1F1E7}');
             assert_eq!(
-                cw.grid
-                    .extras_table
-                    .get(flag.extras_id().unwrap())
-                    .unwrap()
-                    .zerowidth,
-                vec!['\u{1F1F7}']
+                cw.grid.marks_at(Pos::new(Line(0), Column(0))),
+                &['\u{1F1F7}']
             );
             assert_eq!(flag.wide(), crate::crosswords::square::Wide::Wide);
             assert_eq!(cw.grid[Line(0)][Column(2)].c(), 'o');
@@ -14948,14 +14913,7 @@ mod tests {
             let b = cw.grid[Line(0)][Column(1)];
             assert_eq!(b.c(), 'b');
             assert_eq!(b.wide(), crate::crosswords::square::Wide::Wide);
-            assert_eq!(
-                cw.grid
-                    .extras_table
-                    .get(b.extras_id().unwrap())
-                    .unwrap()
-                    .zerowidth,
-                vec!['\u{93E}']
-            );
+            assert_eq!(cw.grid.marks_at(Pos::new(Line(0), Column(1))), &['\u{93E}']);
             assert_eq!(cw.grid[Line(0)][Column(3)].c(), 'c');
             assert_eq!(cw.grid[Line(0)][Column(4)].c(), 'd');
         }

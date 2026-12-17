@@ -2,6 +2,7 @@
 // https://github.com/alacritty/alacritty/blob/e35e5ad14fce8456afdd89f2b392b9924bb27471/alacritty_terminal/src/grid/mod.rs
 // which is licensed under Apache 2.0 license.
 
+pub mod marks;
 pub mod resize;
 pub mod row;
 pub mod storage;
@@ -704,6 +705,10 @@ impl<T> Grid<T> {
 }
 
 use crate::crosswords::square::Square;
+
+#[cfg(target_pointer_width = "64")]
+const _: () =
+    assert!(std::mem::size_of::<Row<Square>>() == 5 * std::mem::size_of::<usize>());
 use crate::crosswords::style::{Style, StyleId, DEFAULT_STYLE_ID};
 
 impl Grid<Square> {
@@ -711,18 +716,24 @@ impl Grid<Square> {
     /// zero-width marks (combining accents, ZWJ joiners, variation selectors).
     ///
     /// Prefer this over [`Square::c`], which returns the base character alone
-    /// and so drops the marks. Reading the marks by hand also needs a guard
-    /// that is easy to miss: a background-only cell reuses the extras-id bits
-    /// for its color, so `extras_id()` on one yields a colour channel rather
-    /// than an id.
+    /// and so drops the marks.
     pub fn cell_text(&self, pos: Pos) -> impl Iterator<Item = char> + '_ {
         let square = self[pos];
-        let marks = square
-            .extras_id_checked()
-            .and_then(|id| self.extras_table.get(id))
-            .map(|extras| extras.zerowidth.as_slice())
-            .unwrap_or(&[]);
+        let marks = if square.has_grapheme() {
+            self[pos.row].marks.get(pos.col.0)
+        } else {
+            &[]
+        };
         std::iter::once(square.c()).chain(marks.iter().copied())
+    }
+
+    /// The zero-width marks attached to the cell at `pos`.
+    pub fn marks_at(&self, pos: Pos) -> &[char] {
+        if self[pos].has_grapheme() {
+            self[pos.row].marks.get(pos.col.0)
+        } else {
+            &[]
+        }
     }
 
     /// Free extras slots no longer referenced by any cell.

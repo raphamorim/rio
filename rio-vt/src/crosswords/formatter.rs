@@ -127,6 +127,9 @@ impl<U: EventListener> Crosswords<U> {
                 }
                 let c = square.c();
                 out.push(if c == '\0' { ' ' } else { c });
+                if square.has_grapheme() {
+                    out.extend(self.grid[Line(line)].marks.get(col));
+                }
                 col += if square.is_wide() { 2 } else { 1 };
             }
             if line < last_row {
@@ -404,6 +407,24 @@ mod tests {
             text.contains("\x1b[?25h"),
             "snapshot should show cursor: {text:?}"
         );
+    }
+
+    #[test]
+    fn vt_keeps_zero_width_marks() {
+        let mut a = term(10, 2);
+        feed(&mut a, "e\u{301}\u{4E2D}\u{302}x".as_bytes());
+        let vt = a.format(FormatOptions::vt());
+        assert!(vt.contains("e\u{301}\u{4E2D}\u{302}x"), "{vt:?}");
+
+        let mut b = term(10, 2);
+        feed(&mut b, vt.as_bytes());
+        for col in 0..4 {
+            let pos = crate::crosswords::pos::Pos::new(Line(0), Column(col));
+            assert_eq!(
+                a.grid.cell_text(pos).collect::<String>(),
+                b.grid.cell_text(pos).collect::<String>()
+            );
+        }
     }
 
     #[test]

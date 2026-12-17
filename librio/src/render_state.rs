@@ -530,24 +530,20 @@ impl RenderState {
         self.scroll
     }
 
-    /// The codepoints attached to a square's grapheme cluster
+    /// The codepoints attached to the cell's grapheme cluster
     /// (combining marks, or a full mode-2027 cluster tail) when it
-    /// carries any. Bg-only squares reuse the extras-id bits for
-    /// color and never report a cluster.
-    pub fn cluster_of(&self, square: &Square) -> Option<&[char]> {
-        if !square.has_grapheme()
-            || !matches!(
-                square.content_tag(),
-                rio_vt::crosswords::square::ContentTag::Codepoint
-            )
-        {
+    /// carries any.
+    pub fn cluster_of(&self, line: usize, column: usize) -> Option<&[char]> {
+        let row = self.rows.get(line)?;
+        let square = row.inner.get(column)?;
+        if !square.has_grapheme() {
             return None;
         }
-        let extras = square.extras_id().and_then(|eid| self.extras.get(&eid))?;
-        if extras.zerowidth.is_empty() {
+        let marks = row.marks.get(column);
+        if marks.is_empty() {
             None
         } else {
-            Some(&extras.zerowidth)
+            Some(marks)
         }
     }
 
@@ -555,7 +551,7 @@ impl RenderState {
     /// codepoints), or `None` for cells with no attachments.
     pub fn cell_cluster_text(&self, line: usize, column: usize) -> Option<String> {
         let square = self.square(line, column)?;
-        let cluster = self.cluster_of(square)?;
+        let cluster = self.cluster_of(line, column)?;
         let mut text = String::with_capacity(4 * (1 + cluster.len()));
         text.push(square.c());
         text.extend(cluster.iter());
@@ -807,7 +803,7 @@ impl RenderState {
         };
 
         for (line, row) in self.rows.iter().enumerate() {
-            if !row.kitty_virtual_placeholder {
+            if !row.kitty_virtual_placeholder() {
                 continue;
             }
             let mut run: Option<(IncompletePlacement, usize)> = None;
@@ -820,11 +816,11 @@ impl RenderState {
                 }
 
                 let style = self.style_at(line, col, square);
-                let combining: &[char] = square
-                    .extras_id()
-                    .and_then(|eid| self.extras.get(&eid))
-                    .map(|extras| extras.zerowidth.as_slice())
-                    .unwrap_or(&[]);
+                let combining: &[char] = if square.has_grapheme() {
+                    row.marks.get(col)
+                } else {
+                    &[]
+                };
                 let mut cell = IncompletePlacement::from_cell(
                     style.fg,
                     style.underline_color,
@@ -1018,6 +1014,9 @@ impl RenderState {
             // as spaces so scrollback text doesn't accumulate NULs.
             let c = if square.is_bg_only() { ' ' } else { square.c() };
             text.push(if c == '\0' { ' ' } else { c });
+            if square.has_grapheme() {
+                text.extend(row.marks.get(column));
+            }
         }
         text.trim_end().to_string()
     }
