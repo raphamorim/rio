@@ -306,6 +306,9 @@ pub trait Handler {
     /// Load data from clipboard.
     fn clipboard_load(&mut self, _: u8, _: &str) {}
 
+    /// A kitty clipboard read request, after a paste-event notification.
+    fn clipboard_read(&mut self, _: crate::event::ClipboardMimeRead) {}
+
     /// Run the decaln routine.
     fn decaln(&mut self) {}
 
@@ -1173,6 +1176,12 @@ impl<U: Handler> Perform for Performer<'_, U> {
                 Some(osc::ClipboardOp::Store { kind, payload }) => {
                     self.handler.clipboard_store(kind, payload)
                 }
+                None => unhandled(params),
+            },
+
+            // Kitty clipboard protocol: a read request after a paste event.
+            b"5522" => match osc::parse_clipboard_read(params) {
+                Some(read) => self.handler.clipboard_read(read),
                 None => unhandled(params),
             },
 

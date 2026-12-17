@@ -71,6 +71,7 @@ impl PrivateMode {
             2004 => Self::Named(NamedPrivateMode::BracketedPaste),
             2026 => Self::Named(NamedPrivateMode::SyncUpdate),
             2027 => Self::Named(NamedPrivateMode::GraphemeCluster),
+            5522 => Self::Named(NamedPrivateMode::PasteEvents),
             _ => Self::Unknown(mode),
         }
     }
@@ -128,6 +129,9 @@ pub enum NamedPrivateMode {
     BracketedPaste = 2004,
     /// The mode is handled automatically by [`Processor`].
     SyncUpdate = 2026,
+    /// Announce paste events through the kitty clipboard protocol
+    /// (`OSC 5522`) instead of bracketed paste. Queryable via DECRQM.
+    PasteEvents = 5522,
     /// Grapheme cluster processing (contour's terminal-unicode-core).
     ///
     /// When set, incoming text is segmented into UAX #29 extended

@@ -183,6 +183,23 @@ impl ScrollDamage {
     }
 }
 
+/// A clipboard read request in the kitty clipboard protocol (`OSC 5522`),
+/// which a program sends after a paste-event notification.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClipboardMimeRead {
+    /// The MIME types asked for, in the order asked.
+    pub mime_types: Vec<String>,
+    /// The single-use password the terminal sent with the paste event, as
+    /// base64 on the wire.
+    pub password: Option<String>,
+    /// A human-friendly name for the request, base64 on the wire.
+    pub name: Option<String>,
+    /// The request's id, to echo in the reply, base64 on the wire.
+    pub id: Option<String>,
+    /// The request is for the primary selection.
+    pub primary: bool,
+}
+
 #[derive(Clone)]
 pub enum RioEvent {
     PrepareRender(u64),
@@ -300,6 +317,10 @@ pub enum RioEvent {
         Arc<dyn Fn(&str) -> String + Sync + Send + 'static>,
     ),
 
+    /// A program asked for clipboard data by MIME type, after the terminal
+    /// announced a paste event in the kitty clipboard protocol (`OSC 5522`).
+    ClipboardMimeRead(usize, ClipboardMimeRead),
+
     /// Request to write the RGB value of a color to the PTY.
     ///
     /// `route_id` identifies the panel that emitted the request so
@@ -400,6 +421,9 @@ impl Debug for RioEvent {
             }
             RioEvent::ClipboardLoad(route_id, ty, _) => {
                 write!(f, "ClipboardLoad(route={route_id}, {ty:?})")
+            }
+            RioEvent::ClipboardMimeRead(route_id, read) => {
+                write!(f, "ClipboardMimeRead(route={route_id}, {read:?})")
             }
             RioEvent::TextAreaSizeRequest(route_id, _) => {
                 write!(f, "TextAreaSizeRequest(route={route_id})")
