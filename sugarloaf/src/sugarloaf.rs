@@ -1139,10 +1139,18 @@ impl Sugarloaf<'_> {
             _ => return,
         };
 
-        let frame = match ctx.surface.get_current_texture() {
+        #[cfg(target_os = "windows")]
+        let (surface_frame, retry_resize) = ctx.acquire_surface_frame();
+        #[cfg(not(target_os = "windows"))]
+        let surface_frame = ctx.surface.get_current_texture();
+        let frame = match surface_frame {
             wgpu::CurrentSurfaceTexture::Success(frame)
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
             _ => {
+                #[cfg(target_os = "windows")]
+                if retry_resize {
+                    self.renderer.frame_dropped = true;
+                }
                 self.reset();
                 return;
             }
