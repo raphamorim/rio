@@ -261,7 +261,7 @@ impl HintState {
         //
         // Spans are found by comparing the hyperlink itself, not the
         // cell's `extras_id`: extras slots are interned by content, so
-        // a cell that also carries combining marks holds a different
+        // a cell that also carries a glyph binding holds a different
         // slot than its neighbors while belonging to the same link.
         // `Hyperlink` is an `Arc` around (id, uri); the comparison is
         // content equality, matching the OSC 8 `id=` semantics.
