@@ -89,6 +89,11 @@ impl<U: EventListener> Crosswords<U> {
         let mut out = String::new();
         // Reset, clear, home so the snapshot renders on a fresh client.
         out.push_str("\x1b[0m\x1b[2J\x1b[H");
+        if self.mode.contains(super::Mode::GRAPHEME_CLUSTER) {
+            out.push_str("\x1b[?2027h");
+        } else {
+            out.push_str("\x1b[?2027l");
+        }
         // The style currently in effect on the client. Starts as the default
         // (matching the `\x1b[0m` above); we emit an SGR only when it changes.
         let mut current = Style::default();
@@ -176,7 +181,9 @@ impl<U: EventListener> Crosswords<U> {
         (0..cols).rev().find(|&col| {
             let square = &row[Column(col)];
             let c = square.c();
-            (c != ' ' && c != '\0') || self.grid.style_of(square).renders_on_blank()
+            (c != ' ' && c != '\0')
+                || square.has_grapheme()
+                || self.grid.style_of(square).renders_on_blank()
         })
     }
 }
@@ -424,6 +431,33 @@ mod tests {
                 a.grid.cell_text(pos).collect::<String>(),
                 b.grid.cell_text(pos).collect::<String>()
             );
+        }
+    }
+
+    #[test]
+    fn vt_keeps_marks_on_trailing_blank() {
+        let mut t = term(10, 2);
+        feed(&mut t, "a \u{301}".as_bytes());
+        let vt = t.format(FormatOptions::vt());
+        assert!(vt.contains("a \u{301}"), "{vt:?}");
+    }
+
+    #[test]
+    fn vt_carries_grapheme_cluster_mode() {
+        let mut a = term(10, 2);
+        feed(&mut a, "\x1b[?2027l\u{2764}\u{FE0F}x".as_bytes());
+        let vt = a.format(FormatOptions::vt());
+
+        let mut b = term(10, 2);
+        feed(&mut b, vt.as_bytes());
+        for col in 0..3 {
+            let pos = crate::crosswords::pos::Pos::new(Line(0), Column(col));
+            assert_eq!(
+                a.grid.cell_text(pos).collect::<String>(),
+                b.grid.cell_text(pos).collect::<String>(),
+                "col {col}"
+            );
+            assert_eq!(a.grid[pos].wide(), b.grid[pos].wide(), "col {col}");
         }
     }
 
