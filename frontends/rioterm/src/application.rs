@@ -267,6 +267,49 @@ impl Application<'_> {
         }
     }
 
+    fn open_service_tab(&mut self, event_loop: &ActiveEventLoop, directory: String) {
+        #[cfg(target_os = "macos")]
+        if self.config.navigation.is_native() {
+            let mut tab_id = None;
+            for route in self.router.routes.values() {
+                if tab_id.is_none() {
+                    tab_id = Some(route.window.winit_window.tabbing_identifier());
+                }
+                if route.window.is_focused {
+                    tab_id = Some(route.window.winit_window.tabbing_identifier());
+                    break;
+                }
+            }
+
+            let config = rio_backend::config::Config {
+                working_dir: Some(directory),
+                ..self.config.clone()
+            };
+            self.router.create_native_tab(
+                event_loop,
+                self.event_proxy.clone(),
+                &config,
+                tab_id.as_deref(),
+                None,
+            );
+            return;
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        let _ = event_loop;
+
+        let route_id = self
+            .router
+            .get_focused_route()
+            .or_else(|| self.router.routes.keys().next().copied());
+        if let Some(route_id) = route_id {
+            if let Some(route) = self.router.routes.get_mut(&route_id) {
+                route.window.screen.create_tab_with_working_dir(directory);
+                route.window.winit_window.focus_window();
+            }
+        }
+    }
+
     pub fn run(
         &mut self,
         event_loop: EventLoop<EventPayload>,
@@ -474,13 +517,23 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
             .or_else(|| event_loop.system_theme());
         update_colors_based_on_theme(&mut self.config, theme);
 
-        self.router.create_window(
-            event_loop,
-            self.event_proxy.clone(),
-            &self.config,
-            None,
-            self.app_id.as_deref(),
-        );
+        // A service or file-open launch handles window creation itself; do
+        // not leave an extra window in the home directory behind it.
+        #[cfg(target_os = "macos")]
+        let create_initial_window =
+            cause != StartCause::Init || event_loop.is_default_launch();
+        #[cfg(not(target_os = "macos"))]
+        let create_initial_window = true;
+
+        if create_initial_window {
+            self.router.create_window(
+                event_loop,
+                self.event_proxy.clone(),
+                &self.config,
+                None,
+                self.app_id.as_deref(),
+            );
+        }
 
         if cause == StartCause::Init {
             self.setup_quake_hotkey();
@@ -1352,6 +1405,31 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn open_service(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        new_window: bool,
+        directories: Vec<String>,
+    ) {
+        for directory in directories {
+            if new_window || self.router.routes.is_empty() {
+                let config = rio_backend::config::Config {
+                    working_dir: Some(directory),
+                    ..self.config.clone()
+                };
+                self.router.create_window(
+                    event_loop,
+                    self.event_proxy.clone(),
+                    &config,
+                    None,
+                    self.app_id.as_deref(),
+                );
+            } else {
+                self.open_service_tab(event_loop, directory);
+            }
         }
     }
 

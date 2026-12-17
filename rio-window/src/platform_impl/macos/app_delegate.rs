@@ -16,9 +16,10 @@ use objc2::runtime::AnyObject;
 use objc2::{declare_class, msg_send_id, mutability, ClassType, DeclaredClass};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
+    NSFilenamesPboardType, NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardTypeString,
 };
 use objc2_foundation::{
-    MainThreadMarker, NSArray, NSObject, NSObjectProtocol, NSSize, NSURL,
+    MainThreadMarker, NSArray, NSNumber, NSObject, NSObjectProtocol, NSSize, NSString, NSURL,
 };
 
 use super::event_handler::EventHandler;
@@ -67,6 +68,10 @@ pub(super) struct State {
     stop_on_redraw: Cell<bool>,
     /// Whether `applicationDidFinishLaunching:` has been run or not.
     is_launched: Cell<bool>,
+    /// Whether this launch was a normal launch (not a service request or file open).
+    is_default_launch: Cell<bool>,
+    /// Service requests received before the event loop can handle them.
+    pending_services: RefCell<VecDeque<(bool, Vec<String>)>>,
     /// Whether an `EventLoop` is currently running.
     is_running: Cell<bool>,
     /// Whether the user has requested the event loop to exit.
@@ -192,9 +197,12 @@ declare_class!(
  // NOTE: This will, globally, only be run once, no matter how many
  // `EventLoop`s the user creates.
         #[method(applicationDidFinishLaunching:)]
-        fn did_finish_launching(&self, _sender: Option<&AnyObject>) {
+        fn did_finish_launching(&self, sender: Option<&AnyObject>) {
             trace_scope!("applicationDidFinishLaunching:");
             self.ivars().is_launched.set(true);
+            self.ivars()
+                .is_default_launch
+                .set(notification_is_default_launch(sender));
 
             let mtm = MainThreadMarker::from(self);
             let app = NSApplication::sharedApplication(mtm);
@@ -242,6 +250,8 @@ declare_class!(
 
         #[method(applicationWillFinishLaunching:)]
         fn will_finish_launching(&self, _sender: Option<&AnyObject>) {
+            self.register_services_provider();
+
             use objc::runtime::Object;
             use objc::{msg_send};
             use objc::sel;
@@ -405,6 +415,26 @@ declare_class!(
                 self.dispatch_open_configuration();
             }
         }
+
+        #[method(openTab:userData:error:)]
+        fn open_tab(
+            &self,
+            pasteboard: &NSPasteboard,
+            _user_data: Option<&NSString>,
+            _error: Option<&mut *mut NSString>,
+        ) {
+            self.handle_service_request(pasteboard, false);
+        }
+
+        #[method(openWindow:userData:error:)]
+        fn open_window(
+            &self,
+            pasteboard: &NSPasteboard,
+            _user_data: Option<&NSString>,
+            _error: Option<&mut *mut NSString>,
+        ) {
+            self.handle_service_request(pasteboard, true);
+        }
     }
 );
 
@@ -415,12 +445,14 @@ impl ApplicationDelegate {
         default_menu: bool,
         activate_ignoring_other_apps: bool,
     ) -> Retained<Self> {
-        let this = mtm.alloc().set_ivars(State {
+        let state = State {
             activation_policy: Policy(activation_policy),
             default_menu,
             activate_ignoring_other_apps,
+            is_default_launch: Cell::new(true),
             ..Default::default()
-        });
+        };
+        let this = mtm.alloc().set_ivars(state);
 
         // let this: Retained<Self> = unsafe { msg_send_id![super(this), init] };
 
@@ -463,6 +495,40 @@ impl ApplicationDelegate {
 
     pub fn set_confirm_before_quit(&self, confirmation: bool) {
         self.ivars().set_confirm_before_quit.set(confirmation)
+    }
+
+    pub fn is_default_launch(&self) -> bool {
+        self.ivars().is_default_launch.get()
+    }
+
+    fn register_services_provider(&self) {
+        let mtm = MainThreadMarker::from(self);
+        let app = NSApplication::sharedApplication(mtm);
+        let this: &AnyObject = unsafe { &*(self as *const Self as *const AnyObject) };
+        unsafe { app.setServicesProvider(Some(this)) };
+    }
+
+    fn handle_service_request(&self, pasteboard: &NSPasteboard, new_window: bool) {
+        let directories = service_directories_from_pasteboard(pasteboard);
+        if directories.is_empty() {
+            log::warn!("Rio service request had no usable file or directory");
+            return;
+        }
+
+        if self.is_launched()
+            && self.is_running()
+            && self.ivars().event_handler.ready()
+        {
+            self.handle_event(Event::OpenService {
+                new_window,
+                directories,
+            });
+        } else {
+            self.ivars()
+                .pending_services
+                .borrow_mut()
+                .push_back((new_window, directories));
+        }
     }
 
     /// If `pump_events` is called to progress the event loop then we
@@ -780,6 +846,14 @@ impl ApplicationDelegate {
             });
         }
 
+        let services = mem::take(&mut *self.ivars().pending_services.borrow_mut());
+        for (new_window, directories) in services {
+            self.handle_event(Event::OpenService {
+                new_window,
+                directories,
+            });
+        }
+
         self.handle_event(Event::AboutToWait);
 
         if self.exiting() {
@@ -818,6 +892,120 @@ pub(crate) enum QueuedEvent {
 
 #[derive(Debug)]
 pub(crate) struct HandlePendingUserEvents;
+
+fn notification_is_default_launch(notification: Option<&AnyObject>) -> bool {
+    use objc::runtime::Object;
+    use objc::{msg_send, sel, sel_impl};
+    let Some(notification) = notification else {
+        return true;
+    };
+    unsafe {
+        let notification = notification as *const AnyObject as *mut Object;
+        let user_info: *mut Object = msg_send![notification, userInfo];
+        if user_info.is_null() {
+            return true;
+        }
+        let key = str_to_nsstring("NSApplicationLaunchIsDefaultLaunchKey");
+        let value: *mut Object = msg_send![user_info, objectForKey: key];
+        if value.is_null() {
+            return true;
+        }
+        let number: &NSNumber = &*(value as *const NSNumber);
+        number.boolValue()
+    }
+}
+
+fn service_paths_from_pasteboard(pasteboard: &NSPasteboard) -> Vec<String> {
+    let mut paths = Vec::new();
+
+    if let Some(plist) = pasteboard.propertyListForType(unsafe { NSFilenamesPboardType }) {
+        let filenames: Retained<NSArray<NSString>> = unsafe { Retained::cast(plist) };
+        for filename in filenames.iter() {
+            paths.push(filename.to_string());
+        }
+    }
+
+    if paths.is_empty() {
+        if let Some(url_string) = unsafe { pasteboard.stringForType(NSPasteboardTypeFileURL) }
+        {
+            paths.push(url_string.to_string());
+        }
+    }
+
+    if paths.is_empty() {
+        if let Some(text) = unsafe { pasteboard.stringForType(NSPasteboardTypeString) } {
+            for line in text.to_string().lines() {
+                let line = line.trim();
+                if !line.is_empty() {
+                    paths.push(line.to_string());
+                }
+            }
+        }
+    }
+
+    paths
+}
+
+fn normalize_service_path(raw: &str) -> Option<std::path::PathBuf> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+
+    if raw.starts_with("file://") {
+        let ns_url_string = NSString::from_str(raw);
+        let url = unsafe { NSURL::URLWithString(&ns_url_string) }?;
+        let path = unsafe { url.path() }?;
+        return Some(std::path::PathBuf::from(path.to_string()));
+    }
+
+    if raw == "~" {
+        return std::env::var_os("HOME").map(std::path::PathBuf::from);
+    }
+    if let Some(rest) = raw.strip_prefix("~/") {
+        if let Some(home) = std::env::var_os("HOME") {
+            return Some(std::path::PathBuf::from(home).join(rest));
+        }
+    }
+
+    Some(std::path::PathBuf::from(raw))
+}
+
+fn service_directories_from_pasteboard(pasteboard: &NSPasteboard) -> Vec<String> {
+    let mut directories: Vec<String> = Vec::new();
+
+    for raw in service_paths_from_pasteboard(pasteboard) {
+        let Some(path) = normalize_service_path(&raw) else {
+            continue;
+        };
+        let path = if path.is_absolute() {
+            path
+        } else {
+            match std::env::current_dir() {
+                Ok(cwd) => cwd.join(path),
+                Err(_) => path,
+            }
+        };
+
+        let directory = if path.is_dir() {
+            path
+        } else {
+            match path.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+                _ => continue,
+            }
+        };
+
+        let Ok(directory) = directory.into_os_string().into_string() else {
+            continue;
+        };
+        if !directories.contains(&directory) {
+            directories.push(directory);
+        }
+    }
+
+    directories
+}
 
 fn str_to_nsstring(str: &str) -> *mut objc::runtime::Object {
     unsafe {
