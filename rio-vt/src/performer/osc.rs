@@ -891,6 +891,54 @@ pub(super) fn parse_clipboard<'a>(params: &[&'a [u8]]) -> Option<ClipboardOp<'a>
     })
 }
 
+/// OSC 5522: a kitty clipboard read request,
+/// `type=read[:loc=primary][:pw=...][:name=...];<base64 mime list>`.
+/// The longest MIME list a read request may carry, decoded.
+const MAX_MIME_LIST: usize = 4096;
+
+/// OSC 5522: a kitty clipboard read request,
+/// `type=read[:loc=primary][:pw=...][:name=...][:id=...];<base64 mime list>`,
+/// see <https://sw.kovidgoyal.net/kitty/clipboard/> and
+/// <https://rockorager.dev/misc/bracketed-paste-mime/>.
+/// The MIME list is decoded and split on whitespace; a malformed request is
+/// ignored, as the kitty clipboard protocol says.
+pub(super) fn parse_clipboard_read(
+    params: &[&[u8]],
+) -> Option<crate::event::ClipboardMimeRead> {
+    let meta = params.get(1)?;
+    let list = params.get(2)?;
+    let mut kind = None;
+    let mut read = crate::event::ClipboardMimeRead::default();
+    for field in meta.split(|b| *b == b':') {
+        let Some(at) = field.iter().position(|b| *b == b'=') else {
+            continue;
+        };
+        let (key, value) = (&field[..at], &field[at + 1..]);
+        match key {
+            b"type" => kind = Some(value),
+            b"pw" => read.password = Some(String::from_utf8_lossy(value).into_owned()),
+            b"name" => read.name = Some(String::from_utf8_lossy(value).into_owned()),
+            b"id" => read.id = Some(String::from_utf8_lossy(value).into_owned()),
+            b"loc" => read.primary = value == b"primary",
+            _ => {}
+        }
+    }
+    if kind != Some(b"read") {
+        return None;
+    }
+    // Base64 grows by 4/3, so this bounds the decode before it runs.
+    if list.len() > MAX_MIME_LIST.div_ceil(3) * 4 {
+        return None;
+    }
+    let decoded = crate::simd_base64::decode(list)?;
+    if decoded.len() > MAX_MIME_LIST {
+        return None;
+    }
+    let text = std::str::from_utf8(&decoded).ok()?;
+    read.mime_types = text.split_ascii_whitespace().map(str::to_owned).collect();
+    (!read.mime_types.is_empty()).then_some(read)
+}
+
 /// OSC 104: reset palette colors. Empty/omitted parameter list means "all".
 pub(super) fn parse_palette_reset(params: &[&[u8]]) -> PaletteReset {
     if params.len() == 1 || params[1].is_empty() {
@@ -914,6 +962,35 @@ mod tests {
             Some(ProgramStatusRequest::Report(report)) => report,
             other => panic!("expected a report for {body:?}, got {other:?}"),
         }
+    }
+
+    fn read(meta: &str, list: &str) -> Option<crate::event::ClipboardMimeRead> {
+        let params: Vec<&[u8]> = vec![b"5522", meta.as_bytes(), list.as_bytes()];
+        parse_clipboard_read(&params)
+    }
+
+    #[test]
+    fn clipboard_read_names_its_types_and_metadata() {
+        let r = read(
+            "type=read:loc=primary:pw=c2VjcmV0:name=UGFzdGUgZXZlbnQ=:id=abc",
+            "aW1hZ2UvcG5nIHRleHQvcGxhaW4=",
+        )
+        .expect("a read");
+        assert_eq!(r.mime_types, ["image/png", "text/plain"]);
+        assert_eq!(r.password.as_deref(), Some("c2VjcmV0"));
+        assert_eq!(r.name.as_deref(), Some("UGFzdGUgZXZlbnQ="));
+        assert_eq!(r.id.as_deref(), Some("abc"));
+        assert!(r.primary);
+    }
+
+    #[test]
+    fn a_malformed_clipboard_read_is_ignored() {
+        assert!(read("type=write", "dGV4dA==").is_none(), "not a read");
+        assert!(read("type=read", "!!!").is_none(), "not base64");
+        assert!(read("type=read", "").is_none(), "no types");
+        assert!(read("type=read", "ICA=").is_none(), "only whitespace");
+        let long = "A".repeat(9000);
+        assert!(read("type=read", &long).is_none(), "over the cap");
     }
 
     #[test]
