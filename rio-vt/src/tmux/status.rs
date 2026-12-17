@@ -1,24 +1,25 @@
 //! tmux's status line.
 //!
-//! tmux draws no status line for a control client, but subscriptions report
-//! what it would have drawn, and report it again whenever that changes. The
-//! line is `status-format`, so it holds whatever the user set up, in tmux's
-//! own style markup. This reads that markup, leaving the frontend coloured
-//! text to draw.
+//! tmux draws no status line for a control client, but will expand the format
+//! it would have drawn. That holds whatever the user set up, in tmux's own
+//! style markup. This reads that markup, leaving the frontend coloured text
+//! to draw.
+//!
+//! Expanding the line runs the shell commands in it, so it's asked for when
+//! tmux would redraw it for a terminal: every `status-interval`, and when
+//! the session changes. Subscriptions (`refresh-client -B`) look like the
+//! better fit but aren't: tmux expands those every second to see whether
+//! they changed, and so runs the commands every second too.
 //!
 //! The window list is left out: the tabs already show those windows.
 
-/// Names the subscription for the line itself.
-pub const LINE_SUBSCRIPTION: &str = "rio-status-line";
-/// Names the subscription for what surrounds it: see [`StatusBar::parse`].
-pub const BAR_SUBSCRIPTION: &str = "rio-status-bar";
+use std::time::Duration;
 
-/// Ask tmux to keep us up to date. tmux older than 3.2 refuses, and such a
-/// session goes without a status line.
-pub const SUBSCRIBE: [&str; 2] = [
-    "refresh-client -B 'rio-status-line::#{T:status-format[0]}'",
-    "refresh-client -B 'rio-status-bar::#{status} #{status-position} #{E:status-style}'",
-];
+/// Asks for what surrounds the line: see [`StatusBar::parse`].
+pub const STATUS_BAR: &str = "display-message -p \
+    '#{status} #{status-position} #{status-interval} #{E:status-style}'";
+/// Asks for the line itself.
+pub const STATUS_LINE: &str = "display-message -p '#{T:status-format[0]}'";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum StatusColor {
@@ -100,19 +101,27 @@ fn parse_color(name: &str, default: StatusColor) -> Option<StatusColor> {
     }
 }
 
-/// What surrounds the line, from `<status> <status-position> <status-style>`.
+/// What surrounds the line, from `<status> <status-position>
+/// <status-interval> <status-style>`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StatusBar {
     pub visible: bool,
     pub top: bool,
+    /// How often to bring the line up to date, unless that's never.
+    pub interval: Option<Duration>,
     pub style: StatusStyle,
 }
 
 impl StatusBar {
     pub fn parse(value: &str) -> StatusBar {
-        let mut fields = value.splitn(3, ' ');
+        let mut fields = value.splitn(4, ' ');
         let visible = fields.next().is_some_and(|status| status != "off");
         let top = fields.next() == Some("top");
+        let interval = fields
+            .next()
+            .and_then(|seconds| seconds.parse().ok())
+            .filter(|seconds| *seconds != 0)
+            .map(Duration::from_secs);
         let mut style = StatusStyle::default();
         if let Some(tokens) = fields.next() {
             style.apply(tokens, &StatusStyle::default());
@@ -120,6 +129,7 @@ impl StatusBar {
         StatusBar {
             visible,
             top,
+            interval,
             style,
         }
     }
@@ -248,7 +258,7 @@ mod tests {
         #[pop-default]#[norange default]";
 
     fn green_bar() -> StatusBar {
-        StatusBar::parse("on bottom bg=green,fg=black")
+        StatusBar::parse("on bottom 15 bg=green,fg=black")
     }
 
     fn texts(runs: &[StatusRun]) -> Vec<&str> {
@@ -263,9 +273,13 @@ mod tests {
         assert_eq!(bar.style.bg, StatusColor::Indexed(2));
         assert_eq!(bar.style.fg, StatusColor::Indexed(0));
 
-        assert!(StatusBar::parse("2 top default").top);
-        assert!(StatusBar::parse("2 top default").visible);
-        assert!(!StatusBar::parse("off bottom default").visible);
+        assert_eq!(bar.interval, Some(Duration::from_secs(15)));
+
+        let bar = StatusBar::parse("2 top 0 default");
+        assert!(bar.top);
+        assert!(bar.visible);
+        assert_eq!(bar.interval, None);
+        assert!(!StatusBar::parse("off bottom 15 default").visible);
     }
 
     #[test]

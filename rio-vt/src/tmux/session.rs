@@ -6,16 +6,14 @@ use super::layout::LayoutNode;
 use super::prompt::quote;
 use super::protocol::{id_of, parse_line, Notification};
 use super::replies::forwards_reply;
-use super::status::{
-    StatusBar, TmuxStatus, BAR_SUBSCRIPTION, LINE_SUBSCRIPTION, SUBSCRIBE,
-};
+use super::status::{StatusBar, TmuxStatus, STATUS_BAR, STATUS_LINE};
 use super::{send_keys_commands, PaneSink, TmuxSnapshot, TmuxWindow};
 use crate::crosswords::grid::Dimensions;
 use crate::crosswords::Crosswords;
 use crate::event::sync::FairMutex;
 use crate::event::{EventListener, RioEvent, WindowId};
 use crate::performer::handler::Processor;
-use crate::time::Instant;
+use crate::time::{Duration, Instant};
 use rustc_hash::FxHashMap;
 use std::collections::VecDeque;
 use std::fmt::Write;
@@ -30,6 +28,10 @@ const LIST_WINDOWS: &str = "list-windows -F '#{window_id} #{window_layout} \
 const PANE_STATE_FORMAT: &str = "#{alternate_on},#{cursor_x},#{cursor_y},#{cursor_flag},\
                                  #{mouse_standard_flag},#{mouse_button_flag},\
                                  #{mouse_all_flag},#{mouse_sgr_flag}";
+
+/// Shortest time between two requests for the status line. Each runs the
+/// shell commands in it, and some sessions change all the time.
+const STATUS_GAP: Duration = Duration::from_secs(1);
 
 /// Scrollback lines to request when a pane appears.
 const CAPTURE_HISTORY_LINES: usize = 5000;
@@ -68,6 +70,8 @@ enum Expect {
     PaneCapture(u32),
     KeyOptions,
     KeyBindings,
+    StatusBar,
+    StatusLine,
     /// Everything up to this marker answers a binding. Its commands reply
     /// with a block each, stopping early if one fails, so unlike every other
     /// command there's no telling how many replies it gets.
@@ -201,6 +205,13 @@ pub struct ControlSession {
     status_bar: Option<StatusBar>,
     status_line: Option<String>,
     status_dirty: bool,
+    /// When to ask for the status line next.
+    status_due: Option<Instant>,
+    status_asked: Option<Instant>,
+    /// A request for the status line is in flight.
+    status_pending: bool,
+    /// The session changed during that request, perhaps too late for it.
+    status_stale: bool,
 }
 
 impl ControlSession {
@@ -384,7 +395,7 @@ impl ControlSession {
     }
 
     /// The status line, if it changed since the last call. On its own
-    /// rather than in the snapshot since it can change every second, and
+    /// rather than in the snapshot since it can change often, and
     /// a snapshot is a lot of work for the frontend. Follows the snapshots
     /// so that the frontend has a session to put it on.
     pub fn take_status(&mut self) -> Option<TmuxStatus> {
@@ -395,6 +406,45 @@ impl ControlSession {
         let line = self.status_line.as_ref()?;
         self.status_dirty = false;
         Some(TmuxStatus::parse(bar, line))
+    }
+
+    /// When to call [`Self::refresh_status`] next.
+    pub fn status_deadline(&self) -> Option<Instant> {
+        self.status_due
+    }
+
+    /// Ask for the status line if it's time to.
+    pub fn refresh_status(&mut self, now: Instant) {
+        if self.status_due.is_some_and(|due| due <= now) {
+            self.status_due = None;
+            self.status_asked = Some(now);
+            self.status_pending = true;
+            self.send(STATUS_BAR, Expect::StatusBar);
+        }
+    }
+
+    /// Something the status line may show has changed.
+    fn status_changed(&mut self) {
+        if !self.synced {
+            return;
+        }
+        if self.status_pending {
+            self.status_stale = true;
+            return;
+        }
+        let now = Instant::now();
+        let soonest = self.status_asked.map_or(now, |at| now.max(at + STATUS_GAP));
+        self.status_due = Some(self.status_due.map_or(soonest, |due| due.min(soonest)));
+    }
+
+    /// A request for the status line is over, successful or not.
+    fn status_answered(&mut self) {
+        self.status_pending = false;
+        let interval = self.status_bar.and_then(|bar| bar.interval);
+        self.status_due = interval.map(|interval| Instant::now() + interval);
+        if std::mem::take(&mut self.status_stale) {
+            self.status_changed();
+        }
     }
 
     /// The earliest synchronized update deadline among the panes.
@@ -497,32 +547,27 @@ impl ControlSession {
                 }
                 self.prune_panes();
                 self.dirty = true;
+                self.status_changed();
             }
             Notification::WindowRenamed { window, name } => {
                 if let Some(window) = self.window_mut(window) {
                     window.name = name;
                     self.dirty = true;
+                    self.status_changed();
                 }
             }
             Notification::WindowPaneChanged { window, pane } => {
                 if let Some(window) = self.window_mut(window) {
                     window.active_pane = Some(pane);
                     self.dirty = true;
+                    self.status_changed();
                 }
             }
             Notification::SessionWindowChanged { session, window } => {
                 if self.session_id.is_none_or(|id| id == session) {
                     self.active_window = Some(window);
                     self.dirty = true;
-                }
-            }
-            Notification::SubscriptionChanged { name, value } => {
-                if name == LINE_SUBSCRIPTION {
-                    self.status_line = Some(value);
-                    self.status_dirty = true;
-                } else if name == BAR_SUBSCRIPTION {
-                    self.status_bar = Some(StatusBar::parse(&value));
-                    self.status_dirty = true;
+                    self.status_changed();
                 }
             }
             Notification::Exit(reason) => return Some(EndReason::Exit(reason)),
@@ -562,10 +607,8 @@ impl ControlSession {
                     self.apply_window_list(&block.lines);
                     if first {
                         self.request_keys();
-                        for command in SUBSCRIBE {
-                            self.command(command);
-                        }
                     }
+                    self.status_changed();
                 }
             }
             Some(Expect::KeyOptions) => {
@@ -585,6 +628,33 @@ impl ControlSession {
                         .parse_bindings(lines.iter().map(|line| line.as_ref()));
                     self.dirty = true;
                 }
+            }
+            Some(Expect::StatusBar) => {
+                let line = block.lines.first().filter(|_| success);
+                let bar = line.map(|l| StatusBar::parse(&String::from_utf8_lossy(l)));
+                if bar.is_some() && bar != self.status_bar {
+                    self.status_bar = bar;
+                    self.status_dirty = true;
+                }
+                // Nobody sees a hidden line, so don't run its commands.
+                if bar.is_some_and(|bar| bar.visible) {
+                    self.send(STATUS_LINE, Expect::StatusLine);
+                } else {
+                    self.status_answered();
+                }
+            }
+            Some(Expect::StatusLine) => {
+                let first = self.status_line.is_none();
+                let line = block.lines.first().filter(|_| success);
+                let line = line.map(|l| String::from_utf8_lossy(l).into_owned());
+                if line.is_some() && line != self.status_line {
+                    self.status_line = line;
+                    self.status_dirty = true;
+                }
+                // tmux doesn't wait for the commands in the line, and has
+                // no output of theirs yet to show for the first request.
+                self.status_stale |= first;
+                self.status_answered();
             }
             Some(Expect::PaneState(id)) => match block.lines.first() {
                 Some(line) if success => {
@@ -611,6 +681,7 @@ impl ControlSession {
                 }
             }
             Some(Expect::PromptEnd(_)) => {
+                self.status_changed();
                 let lines = std::mem::take(&mut self.prompt_reply_lines);
                 if !lines.is_empty() {
                     let lines: Vec<_> = lines
@@ -633,7 +704,9 @@ impl ControlSession {
                     self.dirty = true;
                 }
             }
-            Some(Expect::Nothing | Expect::BindingEnd(_)) | None => (),
+            // Bindings can do anything, like turn the status line off.
+            Some(Expect::BindingEnd(_)) => self.status_changed(),
+            Some(Expect::Nothing) | None => (),
         }
     }
 
@@ -873,10 +946,6 @@ mod tests {
         %begin 1793790355 264 1\r\n\
         bind-key -T prefix c new-window\r\n\
         %end 1793790355 264 1\r\n\
-        %begin 1793790355 265 1\r\n\
-        %end 1793790355 265 1\r\n\
-        %begin 1793790355 266 1\r\n\
-        %end 1793790355 266 1\r\n\
         %layout-change @0 a87d,100x30,0,0,0 a87d,100x30,0,0,0 *\r\n\
         %window-pane-changed @0 %1\r\n\
         %layout-change @0 6b8b,100x30,0,0{50x30,0,0,0,49x30,51,0,1} \
@@ -941,66 +1010,103 @@ mod tests {
         );
     }
 
+    /// Ask for the status line as if it were due, and answer.
+    fn refresh_status(session: &mut ControlSession, bar: &str, line: &str) {
+        let due = session.status_deadline().unwrap();
+        session.refresh_status(due);
+        assert_eq!(sent(session), [STATUS_BAR]);
+        feed(
+            session,
+            format!("%begin 5 1 1\r\n{bar}\r\n%end 5 1 1\r\n").as_bytes(),
+        );
+        assert_eq!(sent(session), [STATUS_LINE]);
+        feed(
+            session,
+            format!("%begin 5 2 1\r\n{line}\r\n%end 5 2 1\r\n").as_bytes(),
+        );
+    }
+
+    fn until_status(session: &ControlSession) -> Duration {
+        let due = session.status_deadline().unwrap();
+        due.saturating_duration_since(Instant::now())
+    }
+
     #[test]
-    fn the_status_line_takes_both_subscriptions() {
+    fn the_status_line_is_asked_for_at_its_interval() {
         let mut session = synced_session();
         session.take_snapshot();
+        assert_eq!(until_status(&session), Duration::ZERO);
 
-        feed(
-            &mut session,
-            b"%subscription-changed rio-status-line $0 - - - : [s] : x\r\n",
-        );
-        assert_eq!(session.take_status(), None);
-
-        feed(
-            &mut session,
-            b"%subscription-changed rio-status-bar $0 - - - : on top fg=red\r\n",
-        );
+        refresh_status(&mut session, "on top 15 fg=red", "[s]");
         let status = session.take_status().unwrap();
         assert!(status.bar.top);
-        assert_eq!(status.left[0].text, "[s] : x");
-        assert_eq!(session.take_status(), None);
+        assert_eq!(status.left[0].text, "[s]");
 
+        // Once more for the output of its commands, then at the interval.
+        assert!(until_status(&session) <= STATUS_GAP);
+        refresh_status(&mut session, "on top 15 fg=red", "[s] 1");
+        assert_eq!(session.take_status().unwrap().left[0].text, "[s] 1");
+        assert!(until_status(&session) > Duration::from_secs(10));
+
+        // The same again is nothing to redraw for.
+        refresh_status(&mut session, "on top 15 fg=red", "[s] 1");
+        assert_eq!(session.take_status(), None);
+    }
+
+    #[test]
+    fn the_status_line_follows_changes_to_the_session() {
+        let mut session = synced_session();
+        session.take_snapshot();
+        refresh_status(&mut session, "on bottom 0 default", "bash");
+        refresh_status(&mut session, "on bottom 0 default", "bash");
+        assert_eq!(session.status_deadline(), None);
+
+        let asked = session.status_asked.unwrap();
+        for _ in 0..3 {
+            feed(&mut session, b"%window-renamed @0 vim\r\n");
+        }
+        assert_eq!(session.status_deadline(), Some(asked + STATUS_GAP));
+    }
+
+    #[test]
+    fn a_change_during_a_status_request_gets_another() {
+        let mut session = synced_session();
+        refresh_status(&mut session, "on bottom 0 default", "bash");
+        let due = session.status_deadline().unwrap();
+        session.refresh_status(due);
+        feed(&mut session, b"%window-renamed @0 vim\r\n");
+        assert_eq!(session.status_deadline(), None);
         feed(
             &mut session,
-            b"%subscription-changed rio-status-line $0 - - - : later\r\n",
+            b"%begin 5 1 1\r\non bottom 0 default\r\n%end 5 1 1\r\n\
+              %begin 5 2 1\r\nbash\r\n%end 5 2 1\r\n",
         );
-        assert_eq!(session.take_status().unwrap().left[0].text, "later");
+        assert!(session.status_deadline().is_some());
+    }
+
+    #[test]
+    fn a_hidden_status_line_is_not_expanded() {
+        let mut session = synced_session();
+        session.take_commands();
+        let due = session.status_deadline().unwrap();
+        session.refresh_status(due);
+        assert_eq!(sent(&mut session), [STATUS_BAR]);
+        feed(
+            &mut session,
+            b"%begin 5 1 1\r\noff bottom 15 default\r\n%end 5 1 1\r\n",
+        );
+        assert!(session.take_commands().is_empty());
+        assert!(until_status(&session) > Duration::from_secs(10));
     }
 
     #[test]
     fn the_status_line_waits_for_the_session_to_reach_the_frontend() {
         let mut session = synced_session();
-        feed(
-            &mut session,
-            b"%subscription-changed rio-status-bar $0 - - - : on bottom default\r\n\
-              %subscription-changed rio-status-line $0 - - - : text\r\n",
-        );
+        refresh_status(&mut session, "on bottom 15 default", "text");
         assert_eq!(session.take_status(), None);
         session.take_snapshot();
         assert!(session.take_status().is_some());
-    }
-
-    #[test]
-    fn a_status_line_change_needs_no_snapshot() {
-        let mut session = synced_session();
-        session.take_snapshot();
-        feed(
-            &mut session,
-            b"%subscription-changed rio-status-line $0 - - - : text\r\n",
-        );
         assert!(session.take_snapshot().is_none());
-    }
-
-    #[test]
-    fn other_subscriptions_are_ignored() {
-        let mut session = synced_session();
-        session.take_snapshot();
-        feed(
-            &mut session,
-            b"%subscription-changed someone-else $0 - - - : text\r\n",
-        );
-        assert_eq!(session.take_status(), None);
     }
 
     #[test]
@@ -1197,9 +1303,7 @@ mod tests {
         feed(
             &mut session,
             b"%begin 2 3 1\r\nC-b None 500\r\n%end 2 3 1\r\n\
-              %begin 2 4 1\r\n%end 2 4 1\r\n\
-              %begin 2 5 1\r\n%end 2 5 1\r\n\
-              %begin 2 6 1\r\n%end 2 6 1\r\n",
+              %begin 2 4 1\r\n%end 2 4 1\r\n",
         );
         session
     }
@@ -1476,10 +1580,7 @@ mod tests {
     #[test]
     fn keys_are_requested_once_the_windows_are_known() {
         let mut session = session_with_key_requests();
-        assert_eq!(
-            sent(&mut session),
-            [KEY_OPTIONS, LIST_PREFIX_KEYS, SUBSCRIBE[0], SUBSCRIBE[1]]
-        );
+        assert_eq!(sent(&mut session), [KEY_OPTIONS, LIST_PREFIX_KEYS]);
     }
 
     #[test]

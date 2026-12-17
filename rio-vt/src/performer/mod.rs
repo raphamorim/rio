@@ -141,7 +141,7 @@ pub struct State {
     parser: handler::Processor,
     /// Deadline of the terminal's active synchronized update, refreshed
     /// whenever the terminal lock is held.
-    sync_deadline: Option<Instant>,
+    deadline: Option<Instant>,
     /// Set while the PTY carries a tmux control mode stream, in which case
     /// bytes go here instead of to `parser`.
     tmux: Option<ControlSession>,
@@ -331,7 +331,7 @@ where
         // extract all accumulated damage when it locks the terminal.
         if processed > 0 {
             if let Some(ref mut term) = terminal {
-                state.sync_deadline = Self::next_sync_deadline(state, term);
+                state.deadline = Self::next_deadline(state, term);
                 let held = term.synchronized_output();
                 let hold_ended = held_before == Some(true) && !held;
                 if hold_ended || (!held && term.peek_damage_event().is_some()) {
@@ -398,13 +398,18 @@ where
         }
     }
 
-    /// The soonest deadline among the terminal and any tmux panes.
-    fn next_sync_deadline(state: &State, terminal: &Crosswords<U>) -> Option<Instant> {
-        let panes = state.tmux.as_ref().and_then(ControlSession::sync_deadline);
-        match (terminal.sync_update_deadline(), panes) {
-            (Some(terminal), Some(panes)) => Some(terminal.min(panes)),
-            (terminal, panes) => terminal.or(panes),
-        }
+    /// The soonest deadline among the terminal, any tmux panes, and the
+    /// tmux status line.
+    fn next_deadline(state: &State, terminal: &Crosswords<U>) -> Option<Instant> {
+        let tmux = state.tmux.as_ref();
+        [
+            terminal.sync_update_deadline(),
+            tmux.and_then(ControlSession::sync_deadline),
+            tmux.and_then(ControlSession::status_deadline),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     /// Drain the channel.
@@ -540,9 +545,9 @@ where
         let mut last_interest = Ready::readable();
 
         loop {
-            // Wakeup the event loop when a synchronized update timeout was reached.
+            // Wakeup the event loop when a deadline was reached.
             let timeout = state
-                .sync_deadline
+                .deadline
                 .map(|deadline| deadline.saturating_duration_since(Instant::now()));
 
             events.clear();
@@ -553,9 +558,9 @@ where
                 }
             }
 
-            // Handle synchronized update timeout.
+            // Handle synchronized update timeouts and the tmux status line.
             if state
-                .sync_deadline
+                .deadline
                 .is_some_and(|deadline| deadline <= Instant::now())
             {
                 let mut terminal = self.terminal.lock();
@@ -565,11 +570,14 @@ where
                 }
                 if let Some(session) = &mut state.tmux {
                     session.expire_sync(Instant::now());
+                    session.refresh_status(Instant::now());
                 }
-                state.sync_deadline = Self::next_sync_deadline(state, &terminal);
+                self.flush_tmux(state);
+                state.deadline = Self::next_deadline(state, &terminal);
             }
 
-            if events.is_empty() && self.receiver.peek().is_none() {
+            if events.is_empty() && self.receiver.peek().is_none() && !state.needs_write()
+            {
                 continue;
             }
 
