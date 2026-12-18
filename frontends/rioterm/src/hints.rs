@@ -4,8 +4,60 @@ use rio_backend::crosswords::pos::{Column, Line, Pos};
 use rio_backend::crosswords::square::Wide;
 use rio_backend::crosswords::Crosswords;
 use rio_backend::event::EventListener;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+
+/// A hint regex compiled at most once per process, keyed by pattern
+/// (hint rules reach the frontend through independent Rc chains, so
+/// the pattern string is the only shared identity). A pattern that
+/// fails to compile is warned about once and cached as `Failed`.
+/// Entries are never evicted; growth is bounded by the patterns in
+/// the config, which a reload may extend but never shrink.
+enum CachedHintRegex {
+    Compiled(Rc<onig::Regex>),
+    Failed,
+}
+
+thread_local! {
+    static HINT_REGEX_CACHE: RefCell<HashMap<String, CachedHintRegex>> =
+        RefCell::new(HashMap::new());
+}
+
+/// Compiled regex for a hint pattern, from the cache when possible.
+/// `None` if the pattern has failed to compile before (warned once).
+pub(crate) fn cached_hint_regex(pattern: &str) -> Option<Rc<onig::Regex>> {
+    HINT_REGEX_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(entry) = cache.get(pattern) {
+            return match entry {
+                CachedHintRegex::Compiled(regex) => Some(Rc::clone(regex)),
+                CachedHintRegex::Failed => None, // warned on first failure
+            };
+        }
+
+        let entry = match onig::Regex::new(pattern) {
+            Ok(regex) => CachedHintRegex::Compiled(Rc::new(regex)),
+            Err(err) => {
+                let snippet: String = pattern.chars().take(80).collect();
+                log::warn!(
+                    "failed to compile hints regex; skipping rule (error {}: {:?}, pattern: {:?})",
+                    err.code(),
+                    err.description(),
+                    snippet
+                );
+                CachedHintRegex::Failed
+            }
+        };
+        let regex = match &entry {
+            CachedHintRegex::Compiled(regex) => Some(Rc::clone(regex)),
+            CachedHintRegex::Failed => None,
+        };
+        cache.insert(pattern.to_string(), entry);
+        regex
+    })
+}
 
 /// State for hint selection mode
 pub struct HintState {
@@ -88,7 +140,7 @@ impl HintState {
 
         // Find regex matches if regex is specified
         if let Some(regex_pattern) = &hint.regex {
-            if let Ok(regex) = onig::Regex::new(regex_pattern) {
+            if let Some(regex) = cached_hint_regex(regex_pattern) {
                 self.find_regex_matches(term, &regex, hint.clone());
             }
         }
@@ -712,6 +764,34 @@ pub fn resolve_path_for_opening(text: &str, cwd: Option<&Path>) -> Option<PathBu
 mod tests {
     use super::*;
     use rio_backend::config::hints::{HintAction, HintInternalAction};
+
+    /// Cache entry count, for tests asserting the compile-once contract.
+    #[cfg(test)]
+    fn hint_regex_cache_len() -> usize {
+        HINT_REGEX_CACHE.with(|cache| cache.borrow().len())
+    }
+
+    #[test]
+    fn test_cached_hint_regex_compiles_valid_pattern_once() {
+        let before = hint_regex_cache_len();
+        let first = cached_hint_regex("(?:https?://)[\\w.-]+");
+        assert!(first.is_some());
+        let second = cached_hint_regex("(?:https?://)[\\w.-]+");
+        assert!(second.is_some());
+        // One pattern, one cache entry — the second call hit the cache.
+        assert_eq!(hint_regex_cache_len(), before + 1);
+    }
+
+    #[test]
+    fn test_cached_hint_regex_returns_none_for_invalid_pattern() {
+        // Bad pattern (Rust-regex style \u{...} escape, invalid in oniguruma)
+        // returns None and keeps returning None: the failure is cached.
+        let bad = r"[^\u{0000}-\u{001F}]+";
+        let before = hint_regex_cache_len();
+        assert!(cached_hint_regex(bad).is_none());
+        assert!(cached_hint_regex(bad).is_none());
+        assert_eq!(hint_regex_cache_len(), before + 1);
+    }
 
     #[test]
     fn regex_hints_keep_columns_after_marks() {
