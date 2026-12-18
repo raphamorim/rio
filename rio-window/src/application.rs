@@ -228,6 +228,15 @@ pub trait ApplicationHandler<T: 'static = ()> {
         let _ = (event_loop, urls);
     }
 
+    fn open_service(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        new_window: bool,
+        directories: Vec<String>,
+    ) {
+        let _ = (event_loop, new_window, directories);
+    }
+
     fn open_config(&mut self, event_loop: &ActiveEventLoop) {
         let _ = event_loop;
     }

@@ -112,6 +112,11 @@ pub enum Event<T: 'static> {
         urls: Vec<String>,
     },
 
+    OpenService {
+        new_window: bool,
+        directories: Vec<String>,
+    },
+
     OpenConfig,
     HookEvent(KeyEvent, Modifiers),
 }
@@ -131,6 +136,13 @@ impl<T> Event<T> {
             Resumed => Ok(Resumed),
             MemoryWarning => Ok(MemoryWarning),
             Opened { urls } => Ok(Opened { urls }),
+            OpenService {
+                new_window,
+                directories,
+            } => Ok(OpenService {
+                new_window,
+                directories,
+            }),
             OpenConfig => Ok(OpenConfig),
             HookEvent(hook, modifiers) => Ok(HookEvent(hook, modifiers)),
         }
