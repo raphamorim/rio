@@ -1138,6 +1138,14 @@ pub fn cell_bg<P: GridPalette>(
             // treat as explicit.
             let has_default_bg =
                 !inverse && matches!(style.bg, AnsiColor::Named(NamedColor::Background));
+            // A tmux pane's style, unless the program set its own.
+            let pane_bg = term_colors
+                .pane_background
+                .filter(|_| term_colors[NamedColor::Background as usize].is_none());
+            if let (true, Some(color)) = (has_default_bg, pane_bg) {
+                let [r, g, b, _] = normalized_to_u8(color);
+                return [r, g, b, explicit_bg_alpha];
+            }
             if has_default_bg {
                 // Skip painting → the translucent clear (or opaque
                 // global bg, for non-transparent windows) shows

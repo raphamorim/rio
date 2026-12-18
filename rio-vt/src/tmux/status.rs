@@ -101,6 +101,46 @@ fn parse_color(name: &str, default: StatusColor) -> Option<StatusColor> {
     }
 }
 
+/// A style as tmux writes one, such as `bg=red,bold`, over `base`.
+pub fn parse_style(text: &str, base: StatusStyle) -> StatusStyle {
+    let mut style = base;
+    style.apply(text, &base);
+    style
+}
+
+/// Asks for the styles of every pane in the session.
+pub const PANE_STYLES: &str =
+    "list-panes -s -F '#{pane_id} #{window-style}|#{window-active-style}'";
+
+/// The default colours of a pane, from `window-style` and, while it's the
+/// active pane, `window-active-style` on top. Set with `select-pane -P`, or
+/// `set -p` for one pane.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PaneStyle {
+    pub inactive: StatusStyle,
+    pub active: StatusStyle,
+}
+
+impl PaneStyle {
+    /// Read a line of [`PANE_STYLES`].
+    pub fn parse(line: &str) -> Option<(u32, PaneStyle)> {
+        let (pane, styles) = line.split_once(' ')?;
+        let pane = pane.strip_prefix('%')?.parse().ok()?;
+        let (inactive, active) = styles.split_once('|')?;
+        let inactive = parse_style(inactive, StatusStyle::default());
+        let active = parse_style(active, inactive);
+        Some((pane, PaneStyle { inactive, active }))
+    }
+
+    pub fn get(&self, active: bool) -> StatusStyle {
+        if active {
+            self.active
+        } else {
+            self.inactive
+        }
+    }
+}
+
 /// What surrounds the line, from `<status> <status-position>
 /// <status-interval> <status-style>`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -375,6 +415,23 @@ mod tests {
             parse_color("brightred", StatusColor::Default),
             Some(StatusColor::Indexed(9))
         );
+    }
+
+    #[test]
+    fn pane_styles_layer_the_active_style_on_top() {
+        let (pane, style) = PaneStyle::parse("%3 bg=red,fg=yellow|fg=blue").unwrap();
+        assert_eq!(pane, 3);
+        assert_eq!(style.inactive.bg, StatusColor::Indexed(1));
+        assert_eq!(style.active.bg, StatusColor::Indexed(1));
+        assert_eq!(style.active.fg, StatusColor::Indexed(4));
+
+        let (_, style) = PaneStyle::parse("%0 default|default").unwrap();
+        assert_eq!(style, PaneStyle::default());
+        let (_, style) = PaneStyle::parse("%0 default|bg=#102030").unwrap();
+        assert_eq!(style.inactive, StatusStyle::default());
+        assert_eq!(style.active.bg, StatusColor::Rgb(0x10, 0x20, 0x30));
+
+        assert_eq!(PaneStyle::parse("garbage"), None);
     }
 
     #[test]

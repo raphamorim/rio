@@ -26,6 +26,9 @@ pub mod status;
 use crate::time::Instant;
 use keys::TmuxKeys;
 use layout::LayoutNode;
+use prompt::TmuxCompletions;
+use rustc_hash::FxHashMap;
+use status::PaneStyle;
 use std::sync::Arc;
 
 /// Longest run of `send-keys` bytes per command. tmux has no hard limit, but
@@ -52,6 +55,9 @@ pub struct TmuxSnapshot {
     pub prompt_formats: Option<(u64, Vec<String>)>,
     /// What came of the commands of a prompt, for the user to read.
     pub prompt_reply: Option<String>,
+    /// By pane. A pane missing here has the default style.
+    pub pane_styles: FxHashMap<u32, PaneStyle>,
+    pub completions: Arc<TmuxCompletions>,
 }
 
 /// Destination for one pane's output. Implemented by

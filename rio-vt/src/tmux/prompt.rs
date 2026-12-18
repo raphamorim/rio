@@ -140,6 +140,11 @@ impl TmuxPrompt {
         self.inputs.get(self.answered).map_or("", String::as_str)
     }
 
+    /// Whether the current answer is commands to run, as at `Ctrl-b :`.
+    pub fn takes_commands(&self) -> bool {
+        self.kind == PromptKind::Text && self.template == DEFAULT_TEMPLATE
+    }
+
     /// The commands of a confirmation.
     pub fn commands(&self) -> &str {
         &self.template
@@ -177,6 +182,115 @@ impl TmuxPrompt {
 
 /// What a `command-prompt` with no template runs: the answer, as commands.
 const DEFAULT_TEMPLATE: &str = "%1";
+
+/// Asks for the commands tmux has, for [`TmuxCompletions::set_commands`].
+pub const LIST_COMMANDS: &str =
+    "list-commands -F '#{command_list_name} #{command_list_alias}'";
+/// Ask for options of each kind, for [`TmuxCompletions::add_options`].
+pub const LIST_OPTIONS: [&str; 3] =
+    ["show-options -s", "show-options -g", "show-options -gw"];
+
+/// The commands whose first argument is an option.
+const OPTION_COMMANDS: [&str; 8] = [
+    "set-option",
+    "set",
+    "set-window-option",
+    "setw",
+    "show-options",
+    "show",
+    "show-window-options",
+    "showw",
+];
+
+/// What can be typed at the command prompt, as tmux reports it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TmuxCompletions {
+    commands: Vec<String>,
+    options: Vec<String>,
+}
+
+impl TmuxCompletions {
+    /// Take the names and aliases from lines of [`LIST_COMMANDS`].
+    pub fn set_commands<'a>(&mut self, lines: impl IntoIterator<Item = &'a str>) {
+        self.commands = lines
+            .into_iter()
+            .flat_map(str::split_whitespace)
+            .map(str::to_string)
+            .collect();
+        self.commands.sort();
+        self.commands.dedup();
+    }
+
+    /// Add the names from lines of a [`LIST_OPTIONS`] command. Array options
+    /// show up once per item, as `name[0]`.
+    pub fn add_options<'a>(&mut self, lines: impl IntoIterator<Item = &'a str>) {
+        for line in lines {
+            let name = line.split_whitespace().next().unwrap_or_default();
+            let name = name.split('[').next().unwrap_or_default();
+            if !name.is_empty() {
+                self.options.push(name.to_string());
+            }
+        }
+        self.options.sort();
+        self.options.dedup();
+    }
+
+    /// What the last word of `line` could be: where that word starts, and
+    /// the candidates. A command name to start a command, or an option name
+    /// as a command like `set` expects one.
+    pub fn complete(&self, line: &str) -> (usize, Vec<&str>) {
+        let start = line
+            .rfind(|c: char| c.is_whitespace() || c == ';')
+            .map_or(0, |at| at + 1);
+        let word = &line[start..];
+
+        // Just the command being typed, of those `;` separates.
+        let mut words: Vec<&str> = line[..start]
+            .split(|c: char| c.is_whitespace())
+            .filter(|word| !word.is_empty())
+            .collect();
+        let command_start = line[..start].trim_end().ends_with(';');
+        if command_start {
+            words.clear();
+        } else if let Some(end) = words.iter().rposition(|word| word.ends_with(';')) {
+            words.drain(..=end);
+        }
+
+        let candidates = match words.split_first() {
+            None => &self.commands,
+            Some((command, args))
+                if OPTION_COMMANDS.contains(command)
+                    && !word.starts_with('-')
+                    && only_flags(args) =>
+            {
+                &self.options
+            }
+            _ => return (start, Vec::new()),
+        };
+        let matches = candidates
+            .iter()
+            .map(String::as_str)
+            .filter(|candidate| candidate.starts_with(word) && *candidate != word)
+            .collect();
+        (start, matches)
+    }
+}
+
+/// Whether `args` are flags so far, so the next one is the option. `-t`
+/// takes a value, which may come next.
+fn only_flags(args: &[&str]) -> bool {
+    let mut value_next = false;
+    for arg in args {
+        if std::mem::take(&mut value_next) {
+            continue;
+        }
+        match arg.strip_prefix('-') {
+            Some(flags) => value_next = flags.ends_with('t'),
+            None => return false,
+        }
+    }
+    !value_next
+}
 
 fn template_or_default(template: String) -> String {
     if template.is_empty() {
@@ -407,5 +521,86 @@ mod tests {
         assert_eq!(quote("#W"), "'#W'");
         assert_eq!(quote("it's"), r"'it'\''s'");
         assert_eq!(quote("a\nb"), "'a b'");
+    }
+
+    fn completions() -> TmuxCompletions {
+        let mut completions = TmuxCompletions::default();
+        completions.set_commands([
+            "select-pane selectp",
+            "select-window selectw",
+            "set-option set",
+            "split-window splitw",
+            "new-window neww",
+        ]);
+        completions.add_options([
+            "status on",
+            "status-format[0] x",
+            "status-format[1] y",
+        ]);
+        completions.add_options(["window-style default", "window-active-style default"]);
+        completions
+    }
+
+    #[test]
+    fn the_first_word_completes_to_a_command() {
+        let completions = completions();
+        assert_eq!(
+            completions.complete("sel"),
+            (
+                0,
+                vec!["select-pane", "select-window", "selectp", "selectw"]
+            )
+        );
+        assert_eq!(
+            completions.complete("neww ; spl"),
+            (7, vec!["split-window", "splitw"])
+        );
+        assert_eq!(
+            completions.complete("neww;spl"),
+            (5, vec!["split-window", "splitw"])
+        );
+        assert_eq!(
+            completions.complete("neww \\; spl").1,
+            ["split-window", "splitw"]
+        );
+    }
+
+    #[test]
+    fn options_follow_set_and_its_flags() {
+        let completions = completions();
+        assert_eq!(
+            completions.complete("set -g stat"),
+            (7, vec!["status", "status-format"])
+        );
+        assert_eq!(
+            completions.complete("set -p -t %1 win").1,
+            ["window-active-style", "window-style"]
+        );
+        assert_eq!(completions.complete("set -t ").1.len(), 0);
+        assert_eq!(completions.complete("set -g status o").1.len(), 0);
+        assert_eq!(completions.complete("set -").1.len(), 0);
+        assert_eq!(completions.complete("neww stat").1.len(), 0);
+    }
+
+    #[test]
+    fn a_whole_word_is_not_its_own_completion() {
+        let completions = completions();
+        assert_eq!(completions.complete("set").1, ["set-option"]);
+        assert_eq!(completions.complete("set ").1.len(), 4);
+    }
+
+    #[test]
+    fn only_the_command_prompt_takes_commands() {
+        assert!(TmuxPrompt::parse("command-prompt")
+            .unwrap()
+            .takes_commands());
+        assert!(
+            !TmuxPrompt::parse(r##"command-prompt -I "#W" "rename-window '%%'""##)
+                .unwrap()
+                .takes_commands()
+        );
+        assert!(!TmuxPrompt::parse("confirm-before kill-pane")
+            .unwrap()
+            .takes_commands());
     }
 }

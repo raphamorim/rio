@@ -1023,8 +1023,11 @@ impl Screen<'_> {
         match press {
             KeyPress::Unsupported(command) => self.tmux_binding_unsupported(command),
             KeyPress::Prompt(prompt) => {
-                if let Some((id, formats)) =
-                    self.renderer.command_palette.open_tmux_prompt(*prompt)
+                let completions = self.context_manager.tmux_completions();
+                if let Some((id, formats)) = self
+                    .renderer
+                    .command_palette
+                    .open_tmux_prompt(*prompt, completions)
                 {
                     self.context_manager.tmux_expand_prompt(id, formats);
                 }
@@ -1083,6 +1086,15 @@ impl Screen<'_> {
                 let mut query = std::mem::take(&mut palette.query);
                 query.pop();
                 palette.set_query(query);
+            }
+            (Key::Named(NamedKey::Tab), PromptKind::Text) => {
+                palette.complete_tmux_prompt(!self.modifiers.state().shift_key());
+            }
+            (Key::Named(NamedKey::ArrowUp), PromptKind::Text) => {
+                palette.tmux_history(true);
+            }
+            (Key::Named(NamedKey::ArrowDown), PromptKind::Text) => {
+                palette.tmux_history(false);
             }
             (_, PromptKind::Text) => {
                 if let Some(text) = key.text.as_ref() {
@@ -1887,6 +1899,20 @@ impl Screen<'_> {
         self.clear_selection();
         self.context_manager
             .tmux_update(host_route, snapshot, &mut self.sugarloaf);
+        let renderer = &self.renderer;
+        self.context_manager
+            .tmux_apply_pane_styles(host_route, snapshot, |style| {
+                let resolve = |color| match color {
+                    rio_backend::tmux::status::StatusColor::Default => None,
+                    other => Some(renderer.tmux_color(other)),
+                };
+                let (fg, bg) = (resolve(style.fg), resolve(style.bg));
+                if style.reverse {
+                    (bg, fg)
+                } else {
+                    (fg, bg)
+                }
+            });
         if let Some((id, formats)) = &snapshot.prompt_formats {
             self.renderer.command_palette.set_tmux_formats(*id, formats);
         }

@@ -4,9 +4,12 @@
 use super::keys::{TmuxKeys, KEY_OPTIONS, LIST_PREFIX_KEYS};
 use super::layout::LayoutNode;
 use super::prompt::quote;
+use super::prompt::{TmuxCompletions, LIST_COMMANDS, LIST_OPTIONS};
 use super::protocol::{id_of, parse_line, Notification};
 use super::replies::forwards_reply;
-use super::status::{StatusBar, TmuxStatus, STATUS_BAR, STATUS_LINE};
+use super::status::{
+    PaneStyle, StatusBar, TmuxStatus, PANE_STYLES, STATUS_BAR, STATUS_LINE,
+};
 use super::{send_keys_commands, PaneSink, TmuxSnapshot, TmuxWindow};
 use crate::crosswords::grid::Dimensions;
 use crate::crosswords::Crosswords;
@@ -72,6 +75,9 @@ enum Expect {
     KeyBindings,
     StatusBar,
     StatusLine,
+    PaneStyles,
+    CommandNames,
+    OptionNames,
     /// Everything up to this marker answers a binding. Its commands reply
     /// with a block each, stopping early if one fails, so unlike every other
     /// command there's no telling how many replies it gets.
@@ -212,6 +218,8 @@ pub struct ControlSession {
     status_pending: bool,
     /// The session changed during that request, perhaps too late for it.
     status_stale: bool,
+    pane_styles: FxHashMap<u32, PaneStyle>,
+    completions: Arc<TmuxCompletions>,
 }
 
 impl ControlSession {
@@ -391,6 +399,8 @@ impl ControlSession {
             keys: Arc::clone(&self.keys),
             prompt_formats: self.prompt_formats.take(),
             prompt_reply: self.prompt_reply.take(),
+            pane_styles: self.pane_styles.clone(),
+            completions: Arc::clone(&self.completions),
         })
     }
 
@@ -420,6 +430,8 @@ impl ControlSession {
             self.status_asked = Some(now);
             self.status_pending = true;
             self.send(STATUS_BAR, Expect::StatusBar);
+            // Pane styles change as quietly as the line, and no more often.
+            self.send(PANE_STYLES, Expect::PaneStyles);
         }
     }
 
@@ -607,6 +619,10 @@ impl ControlSession {
                     self.apply_window_list(&block.lines);
                     if first {
                         self.request_keys();
+                        self.send(LIST_COMMANDS, Expect::CommandNames);
+                        for command in LIST_OPTIONS {
+                            self.send(command, Expect::OptionNames);
+                        }
                     }
                     self.status_changed();
                 }
@@ -655,6 +671,39 @@ impl ControlSession {
                 // no output of theirs yet to show for the first request.
                 self.status_stale |= first;
                 self.status_answered();
+            }
+            Some(Expect::PaneStyles) => {
+                if success {
+                    let styles: FxHashMap<u32, PaneStyle> = block
+                        .lines
+                        .iter()
+                        .filter_map(|line| {
+                            PaneStyle::parse(&String::from_utf8_lossy(line))
+                        })
+                        .filter(|(_, style)| *style != PaneStyle::default())
+                        .collect();
+                    if styles != self.pane_styles {
+                        self.pane_styles = styles;
+                        self.dirty = true;
+                    }
+                }
+            }
+            Some(expect @ (Expect::CommandNames | Expect::OptionNames)) => {
+                if success {
+                    let lines: Vec<_> = block
+                        .lines
+                        .iter()
+                        .map(|line| String::from_utf8_lossy(line))
+                        .collect();
+                    let lines = lines.iter().map(|line| line.as_ref());
+                    let completions = Arc::make_mut(&mut self.completions);
+                    if expect == Expect::CommandNames {
+                        completions.set_commands(lines);
+                    } else {
+                        completions.add_options(lines);
+                    }
+                    self.dirty = true;
+                }
             }
             Some(Expect::PaneState(id)) => match block.lines.first() {
                 Some(line) if success => {
@@ -771,6 +820,8 @@ impl ControlSession {
         };
         window.layout = layout;
         self.dirty = true;
+        // A new pane, such as from a split, has a style to fetch.
+        self.status_changed();
         self.resize_panes();
         self.prune_panes();
     }
@@ -946,6 +997,10 @@ mod tests {
         %begin 1793790355 264 1\r\n\
         bind-key -T prefix c new-window\r\n\
         %end 1793790355 264 1\r\n\
+        %begin 1793790355 265 1\r\n%end 1793790355 265 1\r\n\
+        %begin 1793790355 266 1\r\n%end 1793790355 266 1\r\n\
+        %begin 1793790355 267 1\r\n%end 1793790355 267 1\r\n\
+        %begin 1793790355 268 1\r\n%end 1793790355 268 1\r\n\
         %layout-change @0 a87d,100x30,0,0,0 a87d,100x30,0,0,0 *\r\n\
         %window-pane-changed @0 %1\r\n\
         %layout-change @0 6b8b,100x30,0,0{50x30,0,0,0,49x30,51,0,1} \
@@ -1014,7 +1069,7 @@ mod tests {
     fn refresh_status(session: &mut ControlSession, bar: &str, line: &str) {
         let due = session.status_deadline().unwrap();
         session.refresh_status(due);
-        assert_eq!(sent(session), [STATUS_BAR]);
+        assert_eq!(sent(session), [STATUS_BAR, PANE_STYLES]);
         feed(
             session,
             format!("%begin 5 1 1\r\n{bar}\r\n%end 5 1 1\r\n").as_bytes(),
@@ -1022,7 +1077,11 @@ mod tests {
         assert_eq!(sent(session), [STATUS_LINE]);
         feed(
             session,
-            format!("%begin 5 2 1\r\n{line}\r\n%end 5 2 1\r\n").as_bytes(),
+            format!(
+                "%begin 5 2 1\r\n%0 default|default\r\n%end 5 2 1\r\n\
+                 %begin 5 3 1\r\n{line}\r\n%end 5 3 1\r\n"
+            )
+            .as_bytes(),
         );
     }
 
@@ -1079,7 +1138,8 @@ mod tests {
         feed(
             &mut session,
             b"%begin 5 1 1\r\non bottom 0 default\r\n%end 5 1 1\r\n\
-              %begin 5 2 1\r\nbash\r\n%end 5 2 1\r\n",
+              %begin 5 2 1\r\n%end 5 2 1\r\n\
+              %begin 5 3 1\r\nbash\r\n%end 5 3 1\r\n",
         );
         assert!(session.status_deadline().is_some());
     }
@@ -1090,13 +1150,44 @@ mod tests {
         session.take_commands();
         let due = session.status_deadline().unwrap();
         session.refresh_status(due);
-        assert_eq!(sent(&mut session), [STATUS_BAR]);
+        assert_eq!(sent(&mut session), [STATUS_BAR, PANE_STYLES]);
         feed(
             &mut session,
-            b"%begin 5 1 1\r\noff bottom 15 default\r\n%end 5 1 1\r\n",
+            b"%begin 5 1 1\r\noff bottom 15 default\r\n%end 5 1 1\r\n\
+              %begin 5 2 1\r\n%end 5 2 1\r\n",
         );
         assert!(session.take_commands().is_empty());
         assert!(until_status(&session) > Duration::from_secs(10));
+    }
+
+    #[test]
+    fn pane_styles_reach_the_frontend() {
+        let mut session = synced_session();
+        session.take_snapshot();
+        session.take_commands();
+        let due = session.status_deadline().unwrap();
+        session.refresh_status(due);
+        feed(
+            &mut session,
+            b"%begin 5 1 1\r\noff bottom 0 default\r\n%end 5 1 1\r\n\
+              %begin 5 2 1\r\n%0 bg=red|default\r\n%1 default|default\r\n\
+              %end 5 2 1\r\n",
+        );
+        let snapshot = session.take_snapshot().unwrap();
+        assert_eq!(snapshot.pane_styles.len(), 1);
+        assert_eq!(
+            snapshot.pane_styles[&0].active.bg,
+            super::super::status::StatusColor::Indexed(1)
+        );
+    }
+
+    #[test]
+    fn completions_come_with_the_session() {
+        let mut session = synced_session();
+        let completions = session.take_snapshot().unwrap().completions;
+        assert_eq!(completions.complete("spl").1, ["split-window", "splitw"]);
+        assert_eq!(completions.complete("set -g stat").1, ["status"]);
+        assert_eq!(completions.complete("set -g win").1, ["window-style"]);
     }
 
     #[test]
@@ -1303,7 +1394,11 @@ mod tests {
         feed(
             &mut session,
             b"%begin 2 3 1\r\nC-b None 500\r\n%end 2 3 1\r\n\
-              %begin 2 4 1\r\n%end 2 4 1\r\n",
+              %begin 2 4 1\r\n%end 2 4 1\r\n\
+              %begin 2 5 1\r\nsplit-window splitw\r\n%end 2 5 1\r\n\
+              %begin 2 6 1\r\nset-clipboard external\r\n%end 2 6 1\r\n\
+              %begin 2 7 1\r\nstatus on\r\n%end 2 7 1\r\n\
+              %begin 2 8 1\r\nwindow-style default\r\n%end 2 8 1\r\n",
         );
         session
     }
@@ -1580,7 +1675,17 @@ mod tests {
     #[test]
     fn keys_are_requested_once_the_windows_are_known() {
         let mut session = session_with_key_requests();
-        assert_eq!(sent(&mut session), [KEY_OPTIONS, LIST_PREFIX_KEYS]);
+        assert_eq!(
+            sent(&mut session),
+            [
+                KEY_OPTIONS,
+                LIST_PREFIX_KEYS,
+                LIST_COMMANDS,
+                LIST_OPTIONS[0],
+                LIST_OPTIONS[1],
+                LIST_OPTIONS[2]
+            ]
+        );
     }
 
     #[test]

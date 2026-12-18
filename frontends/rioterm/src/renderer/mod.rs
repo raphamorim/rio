@@ -297,6 +297,21 @@ impl Renderer {
         self.search.set_active_search(active_search);
     }
 
+    /// A colour from a tmux style. Its `Default` has no colour of its own,
+    /// so it comes out as the configured foreground.
+    pub fn tmux_color(&self, color: StatusColor) -> ColorArray {
+        match color {
+            StatusColor::Default => self.named_colors.foreground,
+            StatusColor::Indexed(index) => self.colors[index as usize],
+            StatusColor::Rgb(red, green, blue) => [
+                red as f32 / 255.0,
+                green as f32 / 255.0,
+                blue as f32 / 255.0,
+                1.0,
+            ],
+        }
+    }
+
     #[inline]
     pub(crate) fn compute_color(
         &self,
@@ -420,7 +435,9 @@ impl Renderer {
     // Get the RGB value for a color index.
     #[inline]
     pub fn color(&self, color: usize, term_colors: &TermColors) -> ColorArray {
-        term_colors[color].unwrap_or(self.colors[color])
+        term_colors
+            .with_pane_defaults(color)
+            .unwrap_or(self.colors[color])
     }
 
     /// Whether a click on the currently highlighted hint would actually
@@ -791,13 +808,7 @@ impl Renderer {
                 |color, foreground| match color {
                     StatusColor::Default if foreground => self.named_colors.foreground,
                     StatusColor::Default => self.named_colors.background.0,
-                    StatusColor::Indexed(index) => self.colors[index as usize],
-                    StatusColor::Rgb(red, green, blue) => [
-                        red as f32 / 255.0,
-                        green as f32 / 255.0,
-                        blue as f32 / 255.0,
-                        1.0,
-                    ],
+                    other => self.tmux_color(other),
                 },
             );
         }

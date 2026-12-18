@@ -39,11 +39,35 @@ pub const DIM_FACTOR: f32 = 0.66;
 /// (i.e. print '\e[m').
 
 #[derive(Copy, Debug, Clone, PartialEq)]
-pub struct TermColors([Option<ColorArray>; COUNT]);
+pub struct TermColors {
+    colors: [Option<ColorArray>; COUNT],
+    /// Default colours from outside the terminal, which the program's own
+    /// choices override: a tmux pane's style.
+    pub pane_foreground: Option<ColorArray>,
+    pub pane_background: Option<ColorArray>,
+}
 
 impl Default for TermColors {
     fn default() -> Self {
-        Self([None; COUNT])
+        Self {
+            colors: [None; COUNT],
+            pane_foreground: None,
+            pane_background: None,
+        }
+    }
+}
+
+impl TermColors {
+    /// The colour at `index`, falling back to the pane's default colours.
+    #[inline]
+    pub fn with_pane_defaults(&self, index: usize) -> Option<ColorArray> {
+        self.colors[index].or(if index == NamedColor::Foreground as usize {
+            self.pane_foreground
+        } else if index == NamedColor::Background as usize {
+            self.pane_background
+        } else {
+            None
+        })
     }
 }
 
@@ -52,14 +76,14 @@ impl Index<usize> for TermColors {
 
     #[inline]
     fn index(&self, index: usize) -> &Self::Output {
-        &self.0[index]
+        &self.colors[index]
     }
 }
 
 impl IndexMut<usize> for TermColors {
     #[inline]
     fn index_mut(&mut self, index: usize) -> &mut Self::Output {
-        &mut self.0[index]
+        &mut self.colors[index]
     }
 }
 
@@ -68,14 +92,14 @@ impl Index<NamedColor> for TermColors {
 
     #[inline]
     fn index(&self, index: NamedColor) -> &Self::Output {
-        &self.0[index as usize]
+        &self.colors[index as usize]
     }
 }
 
 impl IndexMut<NamedColor> for TermColors {
     #[inline]
     fn index_mut(&mut self, index: NamedColor) -> &mut Self::Output {
-        &mut self.0[index as usize]
+        &mut self.colors[index as usize]
     }
 }
 

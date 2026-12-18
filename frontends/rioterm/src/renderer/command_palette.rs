@@ -6,8 +6,36 @@
 use crate::renderer::scrollbar;
 use rio_backend::sugarloaf::text::DrawOpts;
 use rio_backend::sugarloaf::Sugarloaf;
-use rio_backend::tmux::prompt::{PromptKind, TmuxPrompt};
+use rio_backend::tmux::prompt::{PromptKind, TmuxCompletions, TmuxPrompt};
+use std::sync::Arc;
 use std::time::Instant;
+
+/// Commands kept for the tmux command prompt's history.
+const TMUX_HISTORY_LIMIT: usize = 100;
+
+/// Tab going through the candidates for a word of the tmux command prompt.
+struct TmuxCompletion {
+    /// Where the word starts in the query.
+    start: usize,
+    matches: Vec<String>,
+    index: usize,
+}
+
+/// The longest start all of `words` share.
+fn common_prefix(words: &[String]) -> &str {
+    let Some(first) = words.first() else {
+        return "";
+    };
+    let mut end = first.len();
+    for word in &words[1..] {
+        end = first
+            .char_indices()
+            .zip(word.chars())
+            .find(|((_, a), b)| a != b)
+            .map_or(end.min(word.len()), |((at, _), _)| at.min(end));
+    }
+    &first[..end]
+}
 
 /// Convert `[f32; 4]` colour to `[u8; 4]` for the `Text` API (the
 /// vertex shader premultiplies, so pass non-premul RGBA).
@@ -458,6 +486,14 @@ pub struct CommandPalette {
     window_height: f32,
     /// Id of the latest prompt, to match up the formats tmux expands for it.
     tmux_prompt_id: u64,
+    tmux_completions: Arc<TmuxCompletions>,
+    tmux_completion: Option<TmuxCompletion>,
+    /// Commands run at the tmux command prompt, oldest first.
+    tmux_history: Vec<String>,
+    /// The command of the history being shown, if one is.
+    tmux_history_index: Option<usize>,
+    /// What was typed before going through the history.
+    tmux_history_draft: String,
 }
 
 impl Default for CommandPalette {
@@ -473,6 +509,11 @@ impl Default for CommandPalette {
             last_scroll_time: None,
             window_height: 0.0,
             tmux_prompt_id: 0,
+            tmux_completions: Arc::default(),
+            tmux_completion: None,
+            tmux_history: Vec::new(),
+            tmux_history_index: None,
+            tmux_history_draft: String::new(),
         }
     }
 }
@@ -519,8 +560,15 @@ impl CommandPalette {
 
     /// Ask a question from tmux. Returns what tmux needs to expand for it,
     /// under the id to hand to [`Self::set_tmux_formats`].
-    pub fn open_tmux_prompt(&mut self, prompt: TmuxPrompt) -> Option<(u64, Vec<String>)> {
+    pub fn open_tmux_prompt(
+        &mut self,
+        prompt: TmuxPrompt,
+        completions: Arc<TmuxCompletions>,
+    ) -> Option<(u64, Vec<String>)> {
         self.set_enabled(true);
+        self.tmux_completions = completions;
+        self.tmux_completion = None;
+        self.tmux_history_index = None;
         self.tmux_prompt_id += 1;
         let formats = prompt.formats();
         self.query = prompt.input().to_owned();
@@ -557,6 +605,17 @@ impl CommandPalette {
         let PaletteMode::TmuxPrompt(prompt) = &mut self.mode else {
             return None;
         };
+        let line = self.query.trim();
+        if prompt.takes_commands() && !line.is_empty() {
+            if self.tmux_history.last().map(String::as_str) != Some(line) {
+                self.tmux_history.push(line.to_owned());
+            }
+            if self.tmux_history.len() > TMUX_HISTORY_LIMIT {
+                self.tmux_history.remove(0);
+            }
+        }
+        self.tmux_history_index = None;
+        self.tmux_completion = None;
         let commands = prompt.answer(&self.query);
         self.query = prompt.input().to_owned();
         self.caret_blink_start = Instant::now();
@@ -586,7 +645,105 @@ impl CommandPalette {
         true
     }
 
+    /// Whether the tmux prompt being asked takes commands.
+    fn tmux_takes_commands(&self) -> bool {
+        self.tmux_prompt().is_some_and(TmuxPrompt::takes_commands)
+    }
+
+    /// Complete the last word at the tmux command prompt: all of it if
+    /// only one thing fits, else as far as the candidates agree, and from
+    /// there through the candidates themselves. `forward` is Tab rather
+    /// than Shift-Tab.
+    pub fn complete_tmux_prompt(&mut self, forward: bool) {
+        if !self.tmux_takes_commands() {
+            return;
+        }
+        self.caret_blink_start = Instant::now();
+        if let Some(completion) = &mut self.tmux_completion {
+            let count = completion.matches.len();
+            completion.index = if forward {
+                (completion.index + 1) % count
+            } else {
+                (completion.index + count - 1) % count
+            };
+            self.query.truncate(completion.start);
+            self.query.push_str(&completion.matches[completion.index]);
+            return;
+        }
+
+        let (start, matches) = self.tmux_completions.complete(&self.query);
+        let matches: Vec<String> = matches.into_iter().map(str::to_owned).collect();
+        let typed = self.query.len() - start;
+        match matches.as_slice() {
+            [] => {}
+            [only] => {
+                self.query.truncate(start);
+                self.query.push_str(only);
+                self.query.push(' ');
+            }
+            _ => {
+                let common = common_prefix(&matches);
+                self.query.truncate(start);
+                if common.len() > typed {
+                    self.query.push_str(common);
+                    return;
+                }
+                let index = if forward { 0 } else { matches.len() - 1 };
+                self.query.push_str(&matches[index]);
+                self.tmux_completion = Some(TmuxCompletion {
+                    start,
+                    matches,
+                    index,
+                });
+            }
+        }
+    }
+
+    /// Go back (`older`) or forward through the commands run at the tmux
+    /// command prompt. Past the newest is what was being typed.
+    pub fn tmux_history(&mut self, older: bool) {
+        if !self.tmux_takes_commands() || self.tmux_history.is_empty() {
+            return;
+        }
+        let newest = self.tmux_history.len() - 1;
+        let index = match (self.tmux_history_index, older) {
+            (None, false) => return,
+            (None, true) => {
+                self.tmux_history_draft = self.query.clone();
+                Some(newest)
+            }
+            (Some(index), true) => Some(index.saturating_sub(1)),
+            (Some(index), false) if index < newest => Some(index + 1),
+            (Some(_), false) => None,
+        };
+        self.tmux_history_index = index;
+        self.query = match index {
+            Some(index) => self.tmux_history[index].clone(),
+            None => self.tmux_history_draft.clone(),
+        };
+        self.tmux_completion = None;
+        self.caret_blink_start = Instant::now();
+    }
+
+    /// The candidates to list under the tmux command prompt, and which of
+    /// them Tab has put in.
+    fn tmux_candidates(&self) -> (Vec<String>, Option<usize>) {
+        if !self.tmux_takes_commands() {
+            return (Vec::new(), None);
+        }
+        if let Some(completion) = &self.tmux_completion {
+            return (completion.matches.clone(), Some(completion.index));
+        }
+        let (start, matches) = self.tmux_completions.complete(&self.query);
+        if start == self.query.len() {
+            return (Vec::new(), None);
+        }
+        (matches.into_iter().map(str::to_owned).collect(), None)
+    }
+
     pub fn set_query(&mut self, query: String) {
+        self.tmux_completion = None;
+        self.tmux_history_index = None;
         self.query = query;
         self.selected_index = 0;
         self.scroll_offset = 0;
@@ -683,8 +840,15 @@ impl CommandPalette {
         let px = (window_width / scale_factor - PALETTE_WIDTH) / 2.0;
         if matches!(self.mode, PaletteMode::TmuxPrompt(_)) {
             let h = PALETTE_PADDING * 2.0 + INPUT_HEIGHT;
+            // Centred on the input alone, so candidates don't move it.
             let py = ((self.window_height - h) / 2.0).max(0.0);
-            return (px, py, PALETTE_WIDTH, h);
+            let rows = self.tmux_candidates().0.len().min(MAX_VISIBLE_RESULTS);
+            let list = if rows == 0 {
+                0.0
+            } else {
+                SEPARATOR_HEIGHT + RESULTS_MARGIN_TOP + RESULT_ITEM_HEIGHT * rows as f32
+            };
+            return (px, py, PALETTE_WIDTH, h + list);
         }
         let py = PALETTE_MARGIN_TOP;
         let h = PALETTE_PADDING
@@ -810,6 +974,74 @@ impl CommandPalette {
         }
     }
 
+    /// What the word being typed at the tmux command prompt could be.
+    fn render_tmux_candidates(
+        &self,
+        sugarloaf: &mut Sugarloaf,
+        input_x: f32,
+        input_y: f32,
+        input_width: f32,
+    ) {
+        let (candidates, selected) = self.tmux_candidates();
+        if candidates.is_empty() {
+            return;
+        }
+        let sep_y = input_y + INPUT_HEIGHT;
+        sugarloaf.rect(
+            None,
+            input_x,
+            sep_y,
+            input_width,
+            SEPARATOR_HEIGHT,
+            SEPARATOR_COLOR,
+            DEPTH_ELEMENT,
+            ORDER,
+        );
+
+        let first =
+            selected.map_or(0, |index| (index + 1).saturating_sub(MAX_VISIBLE_RESULTS));
+        let results_y = sep_y + SEPARATOR_HEIGHT + RESULTS_MARGIN_TOP;
+        for (row, (index, candidate)) in candidates
+            .iter()
+            .enumerate()
+            .skip(first)
+            .take(MAX_VISIBLE_RESULTS)
+            .enumerate()
+        {
+            let item_y = results_y + RESULT_ITEM_HEIGHT * row as f32;
+            let is_selected = selected == Some(index);
+            if is_selected {
+                sugarloaf.rounded_rect(
+                    None,
+                    input_x,
+                    item_y,
+                    input_width,
+                    RESULT_ITEM_HEIGHT,
+                    SELECTED_BG_COLOR,
+                    DEPTH_ELEMENT,
+                    4.0,
+                    ORDER,
+                );
+            }
+            let opts = DrawOpts {
+                font_size: RESULT_FONT_SIZE,
+                color: color_u8(if is_selected {
+                    TEXT_COLOR
+                } else {
+                    [0.55, 0.55, 0.55, 1.0]
+                }),
+                ..DrawOpts::default()
+            };
+            let text_y = item_y + (RESULT_ITEM_HEIGHT - RESULT_FONT_SIZE) / 2.0;
+            sugarloaf.text_mut().draw(
+                input_x + INPUT_PADDING_X,
+                text_y,
+                candidate,
+                &opts,
+            );
+        }
+    }
+
     pub fn render(&mut self, sugarloaf: &mut Sugarloaf, dimensions: (f32, f32, f32)) {
         if !self.enabled {
             // Immediate mode: not drawing == not visible.
@@ -853,6 +1085,7 @@ impl CommandPalette {
 
         if let PaletteMode::TmuxPrompt(prompt) = &self.mode {
             self.render_tmux_prompt(sugarloaf, prompt, input_x, input_y, input_width);
+            self.render_tmux_candidates(sugarloaf, input_x, input_y, input_width);
             return;
         }
 
@@ -1060,6 +1293,120 @@ impl CommandPalette {
 mod tests {
     use super::*;
 
+    impl CommandPalette {
+        fn open_plain(&mut self, prompt: TmuxPrompt) -> Option<(u64, Vec<String>)> {
+            let mut completions = TmuxCompletions::default();
+            completions.set_commands([
+                "select-pane selectp",
+                "select-window selectw",
+                "set-option set",
+                "new-window neww",
+            ]);
+            completions.add_options(["status on", "status-style x", "window-style x"]);
+            self.open_tmux_prompt(prompt, Arc::new(completions))
+        }
+
+        fn type_text(&mut self, text: &str) {
+            self.append_query(text);
+        }
+    }
+
+    #[test]
+    fn tab_completes_as_far_as_the_candidates_agree() {
+        let mut palette = CommandPalette::new();
+        palette.open_plain(tmux_prompt("command-prompt"));
+        palette.type_text("sel");
+        assert_eq!(palette.tmux_candidates().0.len(), 4);
+        palette.complete_tmux_prompt(true);
+        assert_eq!(palette.query, "select");
+        palette.complete_tmux_prompt(true);
+        assert_eq!(palette.query, "select-pane");
+        assert_eq!(palette.tmux_candidates().1, Some(0));
+        palette.complete_tmux_prompt(true);
+        assert_eq!(palette.query, "select-window");
+        palette.complete_tmux_prompt(false);
+        assert_eq!(palette.query, "select-pane");
+
+        // Typing ends the cycle, and a single candidate is taken whole.
+        palette.type_text(" ; new-w");
+        palette.complete_tmux_prompt(true);
+        assert_eq!(palette.query, "select-pane ; new-window ");
+    }
+
+    #[test]
+    fn tab_completes_options_after_set() {
+        let mut palette = CommandPalette::new();
+        palette.open_plain(tmux_prompt("command-prompt"));
+        palette.type_text("set -g win");
+        palette.complete_tmux_prompt(true);
+        assert_eq!(palette.query, "set -g window-style ");
+        palette.type_text("bg=red");
+        palette.complete_tmux_prompt(true);
+        assert_eq!(palette.query, "set -g window-style bg=red");
+        assert!(palette.tmux_candidates().0.is_empty());
+    }
+
+    #[test]
+    fn nothing_is_listed_until_a_word_is_started() {
+        let mut palette = CommandPalette::new();
+        palette.open_plain(tmux_prompt("command-prompt"));
+        assert!(palette.tmux_candidates().0.is_empty());
+        palette.type_text("s");
+        assert!(!palette.tmux_candidates().0.is_empty());
+    }
+
+    #[test]
+    fn other_prompts_have_no_completion_or_history() {
+        let mut palette = CommandPalette::new();
+        palette.open_plain(tmux_prompt("command-prompt"));
+        palette.type_text("neww");
+        palette.answer_tmux_prompt();
+        palette.open_plain(tmux_prompt(
+            r##"command-prompt -I "#W" "rename-window '%%'""##,
+        ));
+        palette.set_query(String::from("se"));
+        palette.complete_tmux_prompt(true);
+        palette.tmux_history(true);
+        assert_eq!(palette.query, "se");
+        assert!(palette.tmux_candidates().0.is_empty());
+    }
+
+    #[test]
+    fn history_goes_back_and_returns_to_what_was_typed() {
+        let mut palette = CommandPalette::new();
+        for command in ["neww", "selectp -U", "selectp -U", ""] {
+            palette.open_plain(tmux_prompt("command-prompt"));
+            palette.type_text(command);
+            palette.answer_tmux_prompt();
+        }
+        palette.open_plain(tmux_prompt("command-prompt"));
+        palette.type_text("dra");
+        palette.tmux_history(true);
+        assert_eq!(palette.query, "selectp -U");
+        palette.tmux_history(true);
+        assert_eq!(palette.query, "neww");
+        palette.tmux_history(true);
+        assert_eq!(palette.query, "neww");
+        palette.tmux_history(false);
+        palette.tmux_history(false);
+        assert_eq!(palette.query, "dra");
+        palette.tmux_history(false);
+        assert_eq!(palette.query, "dra");
+    }
+
+    #[test]
+    fn common_prefixes() {
+        let words =
+            |list: &[&str]| list.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            common_prefix(&words(&["select-pane", "select-window"])),
+            "select-"
+        );
+        assert_eq!(common_prefix(&words(&["ab", "a"])), "a");
+        assert_eq!(common_prefix(&words(&["é1", "é2"])), "é");
+        assert_eq!(common_prefix(&[]), "");
+    }
+
     fn tmux_prompt(command: &str) -> TmuxPrompt {
         TmuxPrompt::parse(command).unwrap()
     }
@@ -1067,7 +1414,7 @@ mod tests {
     #[test]
     fn a_tmux_prompt_starts_with_its_input_and_has_no_rows() {
         let mut palette = CommandPalette::new();
-        let asked = palette.open_tmux_prompt(tmux_prompt(
+        let asked = palette.open_plain(tmux_prompt(
             r#"command-prompt -I "main" "rename-window '%%'""#,
         ));
         assert_eq!(asked, None);
@@ -1079,7 +1426,7 @@ mod tests {
     #[test]
     fn a_tmux_prompt_answers_with_its_commands_and_closes() {
         let mut palette = CommandPalette::new();
-        palette.open_tmux_prompt(tmux_prompt("command-prompt"));
+        palette.open_plain(tmux_prompt("command-prompt"));
         palette.append_query("neww");
         assert_eq!(palette.answer_tmux_prompt().as_deref(), Some("neww"));
         assert!(!palette.is_enabled());
@@ -1089,7 +1436,7 @@ mod tests {
     #[test]
     fn a_tmux_prompt_stays_open_between_questions() {
         let mut palette = CommandPalette::new();
-        palette.open_tmux_prompt(tmux_prompt(
+        palette.open_plain(tmux_prompt(
             r#"command-prompt -p "a,b" -I "1,2" "run %1 %2""#,
         ));
         assert_eq!(palette.answer_tmux_prompt(), None);
@@ -1102,7 +1449,7 @@ mod tests {
     fn expanded_formats_fill_an_untouched_input() {
         let mut palette = CommandPalette::new();
         let (id, formats) = palette
-            .open_tmux_prompt(tmux_prompt(r##"command-prompt -I "#W" "run '%%'""##))
+            .open_plain(tmux_prompt(r##"command-prompt -I "#W" "run '%%'""##))
             .unwrap();
         assert_eq!(formats, ["(run)", "#W"]);
         palette.set_tmux_formats(id, &["(run)".into(), "logs".into()]);
@@ -1113,7 +1460,7 @@ mod tests {
     fn expanded_formats_leave_typed_text_alone() {
         let mut palette = CommandPalette::new();
         let (id, _) = palette
-            .open_tmux_prompt(tmux_prompt(r##"command-prompt -I "#W" "run '%%'""##))
+            .open_plain(tmux_prompt(r##"command-prompt -I "#W" "run '%%'""##))
             .unwrap();
         palette.append_query("x");
         palette.set_tmux_formats(id, &["(run)".into(), "logs".into()]);
@@ -1124,9 +1471,9 @@ mod tests {
     fn expanded_formats_for_an_old_prompt_are_dropped() {
         let mut palette = CommandPalette::new();
         let (id, _) = palette
-            .open_tmux_prompt(tmux_prompt(r##"command-prompt -I "#W" "run '%%'""##))
+            .open_plain(tmux_prompt(r##"command-prompt -I "#W" "run '%%'""##))
             .unwrap();
-        palette.open_tmux_prompt(tmux_prompt(r##"command-prompt -I "#S" "go '%%'""##));
+        palette.open_plain(tmux_prompt(r##"command-prompt -I "#S" "go '%%'""##));
         palette.set_tmux_formats(id, &["(run)".into(), "logs".into()]);
         assert_eq!(palette.query, "#S");
     }
@@ -1134,7 +1481,7 @@ mod tests {
     #[test]
     fn confirmations_take_no_text() {
         let mut palette = CommandPalette::new();
-        palette.open_tmux_prompt(tmux_prompt("confirm-before kill-pane"));
+        palette.open_plain(tmux_prompt("confirm-before kill-pane"));
         assert!(!palette.append_query("y"));
         assert_eq!(palette.query, "");
     }
@@ -1142,7 +1489,7 @@ mod tests {
     #[test]
     fn a_tmux_prompt_sits_in_the_middle_of_the_window() {
         let mut palette = CommandPalette::new();
-        palette.open_tmux_prompt(tmux_prompt("command-prompt"));
+        palette.open_plain(tmux_prompt("command-prompt"));
         palette.window_height = 600.0;
         let (_, y, _, height) = palette.palette_rect(1000.0, 1.0);
         assert_eq!(y + height / 2.0, 300.0);
@@ -1151,7 +1498,7 @@ mod tests {
     #[test]
     fn the_command_list_goes_back_to_normal_after_a_tmux_prompt() {
         let mut palette = CommandPalette::new();
-        palette.open_tmux_prompt(tmux_prompt("command-prompt"));
+        palette.open_plain(tmux_prompt("command-prompt"));
         palette.set_enabled(false);
         palette.set_enabled(true);
         assert!(palette.tmux_prompt().is_none());

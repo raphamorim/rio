@@ -23,8 +23,9 @@ use rio_backend::crosswords::Crosswords;
 use rio_backend::event::{EventListener, TerminalDamage, WindowId};
 use rio_backend::sugarloaf::Sugarloaf;
 use rio_backend::tmux::keys::{unsupported_command, KeyPress, PrefixState, TmuxKeys};
+use rio_backend::tmux::prompt::TmuxCompletions;
 use rio_backend::tmux::session::TerminalSink;
-use rio_backend::tmux::status::TmuxStatus;
+use rio_backend::tmux::status::{StatusStyle, TmuxStatus};
 use rio_backend::tmux::{TmuxSnapshot, TmuxWindow};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -43,6 +44,7 @@ pub struct TmuxTakeover<T: EventListener> {
     keys: Arc<TmuxKeys>,
     prefix: PrefixState,
     status: Option<Arc<TmuxStatus>>,
+    completions: Arc<TmuxCompletions>,
 }
 
 /// What a tmux tab's panes are built from.
@@ -214,6 +216,7 @@ impl<T: EventListener + Clone + Send + 'static> ContextManager<T> {
                 keys: Arc::clone(&snapshot.keys),
                 prefix: PrefixState::default(),
                 status: None,
+                completions: Arc::default(),
             });
         }
 
@@ -237,6 +240,7 @@ impl<T: EventListener + Clone + Send + 'static> ContextManager<T> {
         };
         takeover.active_window = snapshot.active_window;
         takeover.keys = Arc::clone(&snapshot.keys);
+        takeover.completions = Arc::clone(&snapshot.completions);
 
         let factory = PaneFactory {
             event_proxy: &self.event_proxy,
@@ -348,6 +352,50 @@ impl<T: EventListener + Clone + Send + 'static> ContextManager<T> {
         };
         self.sync_current_route();
         self.keep_only_active_context_visible(sugarloaf);
+    }
+
+    /// What can be typed at the command prompt of the current tab's session.
+    pub fn tmux_completions(&self) -> Arc<TmuxCompletions> {
+        self.focused_takeover()
+            .map(|takeover| Arc::clone(&takeover.completions))
+            .unwrap_or_default()
+    }
+
+    /// Give the panes of the session on `host_route` the default colours
+    /// of their tmux styles, which `colors` turns into colours.
+    pub fn tmux_apply_pane_styles(
+        &mut self,
+        host_route: usize,
+        snapshot: &TmuxSnapshot,
+        colors: impl Fn(StatusStyle) -> (Option<[f32; 4]>, Option<[f32; 4]>),
+    ) {
+        for grid in self.contexts.iter_mut() {
+            let Some(state) = grid.tmux.as_ref().filter(|s| s.host_route == host_route)
+            else {
+                continue;
+            };
+            let active_pane = state.active_pane;
+            for item in grid.contexts_mut().values_mut() {
+                let context = item.context_mut();
+                let Some(pane) = context.messenger.tmux_pane() else {
+                    continue;
+                };
+                let style = snapshot
+                    .pane_styles
+                    .get(&pane)
+                    .map(|style| style.get(active_pane == Some(pane)))
+                    .unwrap_or_default();
+                let (foreground, background) = colors(style);
+                let mut terminal = context.terminal.lock();
+                if terminal.colors.pane_foreground != foreground
+                    || terminal.colors.pane_background != background
+                {
+                    terminal.colors.pane_foreground = foreground;
+                    terminal.colors.pane_background = background;
+                    terminal.mark_fully_damaged();
+                }
+            }
+        }
     }
 
     /// Take in a new status line for the session on `host_route`.
