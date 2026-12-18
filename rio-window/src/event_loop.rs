@@ -659,9 +659,10 @@ pub(crate) fn dispatch_event_for_app<T: 'static, A: ApplicationHandler<T>>(
         Event::LoopExiting => app.exiting(event_loop),
         Event::MemoryWarning => app.memory_warning(event_loop),
         Event::Opened { urls } => app.open_urls(event_loop, urls),
-        Event::OpenService { new_window, directories } => {
-            app.open_service(event_loop, new_window, directories)
-        }
+        Event::OpenService {
+            new_window,
+            directories,
+        } => app.open_service(event_loop, new_window, directories),
         Event::HookEvent(hook, modifiers) => {
             app.hook_event(event_loop, &hook, &modifiers)
         }

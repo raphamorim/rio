@@ -136,7 +136,13 @@ impl<T> Event<T> {
             Resumed => Ok(Resumed),
             MemoryWarning => Ok(MemoryWarning),
             Opened { urls } => Ok(Opened { urls }),
-            OpenService { new_window, directories } => Ok(OpenService { new_window, directories }),
+            OpenService {
+                new_window,
+                directories,
+            } => Ok(OpenService {
+                new_window,
+                directories,
+            }),
             OpenConfig => Ok(OpenConfig),
             HookEvent(hook, modifiers) => Ok(HookEvent(hook, modifiers)),
         }

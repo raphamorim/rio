@@ -531,7 +531,8 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
         // other reason. In that case no service request will arrive, so
         // defer the window and create it if no request is handled soon.
         #[cfg(target_os = "macos")]
-        let non_default_launch = cause == StartCause::Init && !event_loop.is_default_launch();
+        let non_default_launch =
+            cause == StartCause::Init && !event_loop.is_default_launch();
         #[cfg(target_os = "macos")]
         if non_default_launch {
             self.deferred_initial_window_deadline =
@@ -2652,7 +2653,8 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                     );
                 } else {
                     self.deferred_initial_window_deadline = Some(deadline);
-                    next_wake = Some(next_wake.map_or(deadline, |wake| wake.min(deadline)));
+                    next_wake =
+                        Some(next_wake.map_or(deadline, |wake| wake.min(deadline)));
                 }
             }
         }

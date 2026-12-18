@@ -19,7 +19,8 @@ use objc2_app_kit::{
     NSFilenamesPboardType, NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardTypeString,
 };
 use objc2_foundation::{
-    MainThreadMarker, NSArray, NSNumber, NSObject, NSObjectProtocol, NSSize, NSString, NSURL,
+    MainThreadMarker, NSArray, NSNumber, NSObject, NSObjectProtocol, NSSize, NSString,
+    NSURL,
 };
 
 use super::event_handler::EventHandler;
@@ -515,10 +516,7 @@ impl ApplicationDelegate {
             return;
         }
 
-        if self.is_launched()
-            && self.is_running()
-            && self.ivars().event_handler.ready()
-        {
+        if self.is_launched() && self.is_running() && self.ivars().event_handler.ready() {
             self.handle_event(Event::OpenService {
                 new_window,
                 directories,
@@ -918,7 +916,8 @@ fn notification_is_default_launch(notification: Option<&AnyObject>) -> bool {
 fn service_paths_from_pasteboard(pasteboard: &NSPasteboard) -> Vec<String> {
     let mut paths = Vec::new();
 
-    if let Some(plist) = pasteboard.propertyListForType(unsafe { NSFilenamesPboardType }) {
+    if let Some(plist) = pasteboard.propertyListForType(unsafe { NSFilenamesPboardType })
+    {
         let filenames: Retained<NSArray<NSString>> = unsafe { Retained::cast(plist) };
         for filename in filenames.iter() {
             paths.push(filename.to_string());
@@ -926,7 +925,8 @@ fn service_paths_from_pasteboard(pasteboard: &NSPasteboard) -> Vec<String> {
     }
 
     if paths.is_empty() {
-        if let Some(url_string) = unsafe { pasteboard.stringForType(NSPasteboardTypeFileURL) }
+        if let Some(url_string) =
+            unsafe { pasteboard.stringForType(NSPasteboardTypeFileURL) }
         {
             paths.push(url_string.to_string());
         }
