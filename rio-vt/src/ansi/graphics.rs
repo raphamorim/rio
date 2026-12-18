@@ -1081,13 +1081,16 @@ impl Graphics {
         predicate: impl Fn(&u32, &StoredImage) -> bool,
     ) {
         let mut released = Vec::new();
+        let mut freed_bytes = 0;
         self.kitty_images.retain(|id, img| {
             let delete = predicate(id, img);
             if delete {
+                freed_bytes += img.data.pixels.len();
                 released.push((*id, img.transmission_time));
             }
             !delete
         });
+        self.total_bytes = self.total_bytes.saturating_sub(freed_bytes);
         if !released.is_empty() {
             self.kitty_graphics_dirty = true;
         }
@@ -1948,6 +1951,34 @@ fn test_kitty_eviction_cancels_pending_upload_of_evicted_image() {
         .lock()
         .contains(&rio_graphics::kitty_image_key(1)));
     assert!(!graphics.kitty_texture_contents.contains_key(&1));
+}
+
+#[test]
+fn test_kitty_delete_returns_bytes_to_budget() {
+    use rio_graphics::ColorType;
+    let mut graphics = Graphics::default();
+    let image = |id: u32, len: usize| GraphicData {
+        id: GraphicId::new(id as u64),
+        width: 1,
+        height: 1,
+        color_type: ColorType::Rgba,
+        pixels: vec![0u8; len],
+        is_opaque: true,
+        resize: None,
+        display_width: None,
+        display_height: None,
+        transmit_time: crate::time::Instant::now(),
+    };
+    graphics.store_kitty_image(1, None, image(1, 100));
+    graphics.store_kitty_image(2, None, image(2, 400));
+    assert_eq!(graphics.total_bytes, 500);
+
+    // d=I frees the image data, so its bytes must leave the budget;
+    // otherwise later uploads evict live images early.
+    graphics.delete_kitty_images(|id, _| *id == 2);
+    assert_eq!(graphics.total_bytes, 100);
+    graphics.delete_kitty_images(|id, _| *id == 1);
+    assert_eq!(graphics.total_bytes, 0);
 }
 
 #[test]
