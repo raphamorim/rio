@@ -35,7 +35,13 @@ const PANE_STATE_FORMAT: &str = "#{alternate_on},#{cursor_x},#{cursor_y},#{curso
 /// Shortest time between two requests for the status line. Each runs the
 /// shell commands in it, and some sessions change all the time.
 const STATUS_GAP: Duration = Duration::from_secs(1);
-/// The same after a focus change, which the user is waiting to see. Just
+/// Has tmux report when the path of the pane with the focus changes, which
+/// it checks every second. Only the path: tmux would run the `#()` commands
+/// of the whole line that often too. An error before tmux 3.2, where the
+/// path waits for the next refresh.
+const WATCH_PATH: &str = "refresh-client -B 'rio-path::#{pane_current_path}'";
+const PATH_SUBSCRIPTION: &str = "rio-path";
+/// The same gap after a focus change, which the user is waiting to see. Just
 /// enough to not ask for every pane on the way to another.
 const FOCUS_GAP: Duration = Duration::from_millis(100);
 
@@ -221,7 +227,7 @@ pub struct ControlSession {
     status_pending: bool,
     /// The session changed during that request, perhaps too late for it.
     status_stale: bool,
-    /// The focus moved since the last request.
+    /// The focus, or the path of its pane, moved since the last request.
     status_focus: bool,
     pane_styles: FxHashMap<u32, PaneStyle>,
     completions: Arc<TmuxCompletions>,
@@ -455,7 +461,8 @@ impl ControlSession {
         self.ask_status_after(STATUS_GAP);
     }
 
-    /// Another window or pane has the focus, so the line is about that now.
+    /// Another window, pane or path has the focus, so the line is about that
+    /// now.
     fn focus_changed(&mut self) {
         if !self.synced {
             return;
@@ -610,6 +617,11 @@ impl ControlSession {
                     self.focus_changed();
                 }
             }
+            // Like a change of focus, the `#()` commands start over.
+            Notification::SubscriptionChanged(name) if name == PATH_SUBSCRIPTION => {
+                self.focus_changed()
+            }
+            Notification::SubscriptionChanged(_) => (),
             Notification::Exit(reason) => return Some(EndReason::Exit(reason)),
             Notification::Other => (),
         }
@@ -651,6 +663,7 @@ impl ControlSession {
                         for command in LIST_OPTIONS {
                             self.send(command, Expect::OptionNames);
                         }
+                        self.send(WATCH_PATH, Expect::Nothing);
                     }
                     self.status_changed();
                 }
@@ -1029,6 +1042,7 @@ mod tests {
         %begin 1793790355 266 1\r\n%end 1793790355 266 1\r\n\
         %begin 1793790355 267 1\r\n%end 1793790355 267 1\r\n\
         %begin 1793790355 268 1\r\n%end 1793790355 268 1\r\n\
+        %begin 1793790355 269 1\r\n%end 1793790355 269 1\r\n\
         %layout-change @0 a87d,100x30,0,0,0 a87d,100x30,0,0,0 *\r\n\
         %window-pane-changed @0 %1\r\n\
         %layout-change @0 6b8b,100x30,0,0{50x30,0,0,0,49x30,51,0,1} \
@@ -1160,6 +1174,7 @@ mod tests {
         for change in [
             &b"%window-pane-changed @0 %0\r\n"[..],
             &b"%session-window-changed $0 @1\r\n"[..],
+            &b"%subscription-changed rio-path $0 - - - : /tmp\r\n"[..],
         ] {
             let mut session = synced_session();
             session.take_snapshot();
@@ -1470,7 +1485,8 @@ mod tests {
               %begin 2 5 1\r\nsplit-window splitw\r\n%end 2 5 1\r\n\
               %begin 2 6 1\r\nset-clipboard external\r\n%end 2 6 1\r\n\
               %begin 2 7 1\r\nstatus on\r\n%end 2 7 1\r\n\
-              %begin 2 8 1\r\nwindow-style default\r\n%end 2 8 1\r\n",
+              %begin 2 8 1\r\nwindow-style default\r\n%end 2 8 1\r\n\
+              %begin 2 9 1\r\n%end 2 9 1\r\n",
         );
         session
     }
@@ -1755,7 +1771,8 @@ mod tests {
                 LIST_COMMANDS,
                 LIST_OPTIONS[0],
                 LIST_OPTIONS[1],
-                LIST_OPTIONS[2]
+                LIST_OPTIONS[2],
+                WATCH_PATH
             ]
         );
     }

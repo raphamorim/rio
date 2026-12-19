@@ -36,6 +36,8 @@ pub enum Notification {
         session: u32,
         window: u32,
     },
+    /// The value of a `refresh-client -B` subscription, by its name.
+    SubscriptionChanged(String),
     Exit(Option<String>),
     /// A well-formed notification nothing here acts on.
     Other,
@@ -130,6 +132,11 @@ pub fn parse_line(line: &[u8]) -> Option<Notification> {
                 window: id_of(window, b'@')?,
             }
         }
+        // `%subscription-changed <name> $<session> ... : <value>`
+        b"%subscription-changed" => {
+            let (name, _) = split_word(rest);
+            Notification::SubscriptionChanged(String::from_utf8_lossy(name).into_owned())
+        }
         b"%exit" => Notification::Exit(
             (!rest.is_empty()).then(|| String::from_utf8_lossy(rest).into_owned()),
         ),
@@ -214,6 +221,14 @@ mod tests {
         assert_eq!(
             parse_line(b"%error 1793790360 276 1"),
             Some(Notification::Error { number: 276 })
+        );
+    }
+
+    #[test]
+    fn subscriptions_are_known_by_name() {
+        assert_eq!(
+            parse_line(b"%subscription-changed rio-path $1 - - - : /home/me/a dir"),
+            Some(Notification::SubscriptionChanged(String::from("rio-path")))
         );
     }
 
