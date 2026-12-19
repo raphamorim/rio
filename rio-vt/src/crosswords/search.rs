@@ -332,7 +332,8 @@ impl<T: event::EventListener> Crosswords<T> {
         let mut cell = iter.square();
         self.skip_fullwidth(&mut iter, &mut cell, regex.direction);
         let mut cell_chars: Vec<char> = Vec::with_capacity(4);
-        self.cell_search_chars(cell, regex.direction, &mut cell_chars);
+        let current = *cell;
+        self.cell_search_chars(&current, iter.pos(), regex.direction, &mut cell_chars);
         let mut char_idx = 0;
         let mut last_wrapped = iter.square().wrapline();
 
@@ -445,7 +446,13 @@ impl<T: event::EventListener> Crosswords<T> {
 
             self.skip_fullwidth(&mut iter, &mut cell, regex.direction);
 
-            self.cell_search_chars(cell, regex.direction, &mut cell_chars);
+            let current = *cell;
+            self.cell_search_chars(
+                &current,
+                iter.pos(),
+                regex.direction,
+                &mut cell_chars,
+            );
             char_idx = 0;
             let wrapped = iter.square().wrapline();
 
@@ -488,6 +495,7 @@ impl<T: event::EventListener> Crosswords<T> {
     fn cell_search_chars(
         &self,
         cell: &Square,
+        pos: Pos,
         direction: Direction,
         out: &mut Vec<char>,
     ) {
@@ -501,11 +509,12 @@ impl<T: event::EventListener> Crosswords<T> {
         }
         out.push(cell.c());
         if cell.has_grapheme() {
-            if let Some(id) = cell.extras_id() {
-                if let Some(extras) = self.grid.extras_table.get(id) {
-                    out.extend(extras.zerowidth.iter().copied());
-                }
-            }
+            let (row, col) = match self.grid[pos].wide() {
+                Wide::Spacer if pos.col.0 > 0 => (pos.row, pos.col.0 - 1),
+                Wide::LeadingSpacer => (pos.row + 1, 0),
+                _ => (pos.row, pos.col.0),
+            };
+            out.extend_from_slice(self.grid[row].marks.get(col));
         }
         if direction == Direction::Left {
             out.reverse();
@@ -1513,6 +1522,26 @@ mod tests {
             term.regex_search_right(&mut regex, start, end),
             Some(Pos::new(Line(0), Column(1))..=Pos::new(Line(0), Column(2)))
         );
+    }
+
+    #[test]
+    fn search_marks_on_wrapped_wide_char() {
+        use crate::performer::handler::Handler;
+        let window_id = crate::event::WindowId::from(0);
+        let size = CrosswordsSize::new(4, 3);
+        let mut term =
+            Crosswords::new(size, CursorShape::Block, VoidListener {}, window_id, 0, 0);
+        for c in "xxx\u{4E2D}\u{301}y".chars() {
+            term.input(c);
+        }
+        assert_eq!(term.grid[Line(0)][Column(3)].wide(), Wide::LeadingSpacer);
+
+        let expected = Some(Pos::new(Line(0), Column(3))..=Pos::new(Line(1), Column(2)));
+        let mut regex = RegexSearch::new("\u{4E2D}\u{301}y").unwrap();
+        let start = Pos::new(Line(0), Column(0));
+        let end = Pos::new(Line(1), Column(3));
+        assert_eq!(term.regex_search_right(&mut regex, start, end), expected);
+        assert_eq!(term.regex_search_left(&mut regex, end, start), expected);
     }
 
     #[test]

@@ -163,7 +163,12 @@ impl RenderableContent {
                     .set_terminal_damage(TerminalDamage::Full);
             }
             self.pending_update.reset();
-            self.frame_damage = TerminalDamage::Noop;
+            if !matches!(
+                self.frame_damage,
+                TerminalDamage::Scroll(_) | TerminalDamage::Full
+            ) {
+                self.frame_damage = TerminalDamage::Noop;
+            }
             self.kitty_graphics_dirty = false;
             return false;
         }
@@ -191,14 +196,38 @@ impl RenderableContent {
             }
         };
 
+        // Overlays painted into rows would move with them.
+        let damage = match damage {
+            TerminalDamage::Scroll(_) if self.paints_over_rows(terminal) => {
+                TerminalDamage::Full
+            }
+            damage => damage,
+        };
+
         terminal.reset_damage();
 
-        terminal.snapshot_visible(
+        let rotation = terminal.snapshot_visible(
             &damage,
             &mut self.visible_rows,
             &mut self.row_styles,
             &mut self.extras,
         );
+        let damage = match (rotation, damage) {
+            (Some(rotation), _) => {
+                self.shaped_cursor = self.shaped_cursor.and_then(|(row, col)| {
+                    let row = row as usize;
+                    if !(rotation.start..rotation.end).contains(&row) {
+                        return Some((row as u16, col));
+                    }
+                    let moved = row as i64 - rotation.delta as i64;
+                    ((rotation.start as i64..rotation.end as i64).contains(&moved))
+                        .then_some((moved as u16, col))
+                });
+                TerminalDamage::Scroll(rotation)
+            }
+            (None, TerminalDamage::Scroll(_)) => TerminalDamage::Partial,
+            (None, damage) => damage,
+        };
         self.term_colors = terminal.colors;
         self.display_offset = terminal.display_offset();
         self.columns = terminal.columns();
@@ -232,8 +261,24 @@ impl RenderableContent {
         } else {
             self.kitty_graphics_dirty = false;
         }
-        self.frame_damage = damage;
+        // An undrawn frame's rotation is still owed to the renderer.
+        self.frame_damage =
+            PendingUpdate::merge_terminal_damages(self.frame_damage, damage);
         true
+    }
+
+    fn paints_over_rows<U: EventListener>(&self, terminal: &Crosswords<U>) -> bool {
+        let lines = terminal.screen_lines() as i32;
+        let on_screen = |range: &SelectionRange, offset: usize| {
+            let top = -(offset as i32);
+            range.start.row.0 < top + lines && range.end.row.0 >= top
+        };
+        self.selection_range.as_ref().is_some_and(|range| {
+            on_screen(range, self.display_offset)
+                || on_screen(range, terminal.display_offset())
+        }) || self.hint_labels.is_some()
+            || self.highlighted_hint.is_some()
+            || self.hint_matches.as_ref().is_some_and(|m| !m.is_empty())
     }
 
     /// Mark the rows a change of the cursor cell reshapes: the row the
@@ -311,14 +356,15 @@ impl PendingUpdate {
     }
 
     /// Merge two terminal damage hints into one. Strict ordering by
-    /// "amount of work needed": Full > Partial > CursorOnly > Noop.
+    /// "amount of work needed": Full > Scroll > Partial > CursorOnly > Noop.
     pub fn merge_terminal_damages(
         existing: TerminalDamage,
         new: TerminalDamage,
     ) -> TerminalDamage {
         use TerminalDamage::*;
         match (existing, new) {
-            (Full, _) | (_, Full) => Full,
+            (Full, _) | (_, Full) | (Scroll(_), Scroll(_)) => Full,
+            (Scroll(scroll), _) | (_, Scroll(scroll)) => Scroll(scroll),
             (Partial, _) | (_, Partial) => Partial,
             (CursorOnly, _) | (_, CursorOnly) => CursorOnly,
             (Noop, Noop) => Noop,
@@ -476,9 +522,12 @@ mod pipeline_tests {
                 }
                 return;
             }
+            if let TerminalDamage::Scroll(scroll) = damage {
+                scroll.rotate(&mut self.painted);
+            }
             match damage {
                 TerminalDamage::Full => unreachable!(),
-                TerminalDamage::Partial => {
+                TerminalDamage::Partial | TerminalDamage::Scroll(_) => {
                     for (y, (painted, row)) in
                         self.painted.iter_mut().zip(visible_rows).enumerate()
                     {
@@ -592,6 +641,89 @@ mod pipeline_tests {
         );
     }
 
+    #[test]
+    fn a_log_line_rebuilds_the_new_row_and_the_row_the_cursor_left() {
+        let mut term = new_term();
+        let mut frame = Frame::new();
+        let mut parser = Processor::default();
+        for i in 0..ROWS * 2 {
+            parser.advance(&mut term, format!("line {i}\r\n").as_bytes());
+        }
+        frame.consume(&mut term, &mut None);
+        for i in 0..20 {
+            parser.advance(&mut term, format!("\r\nlog {i}").as_bytes());
+            assert!(matches!(
+                term.peek_damage_event(),
+                Some(TerminalDamage::Scroll(_))
+            ));
+            frame.consume(&mut term, &mut None);
+            assert_eq!(frame.copied, 1, "only the new row is copied");
+            assert_eq!(frame.rebuilt, vec![ROWS - 2, ROWS - 1]);
+            assert_eq!(frame.painted, grid_text(&term));
+        }
+
+        use rio_backend::crosswords::pos::Pos;
+        use rio_backend::selection::SelectionRange;
+        let range = |line| {
+            SelectionRange::new(
+                Pos::new(Line(line), Column(0)),
+                Pos::new(Line(line), Column(3)),
+                false,
+            )
+        };
+        frame.content.selection_range = Some(range(-(ROWS as i32) - 5));
+        parser.advance(&mut term, b"\r\noff screen");
+        frame.consume(&mut term, &mut None);
+        assert_eq!(frame.rebuilt, vec![ROWS - 2, ROWS - 1]);
+        assert_eq!(frame.painted, grid_text(&term));
+
+        frame.content.selection_range = Some(range(2));
+        parser.advance(&mut term, b"\r\nmore");
+        frame.consume(&mut term, &mut None);
+        assert_eq!(frame.rebuilt.len(), ROWS);
+        assert_eq!(frame.painted, grid_text(&term));
+    }
+
+    #[test]
+    fn output_under_a_scrolled_viewport_rebuilds_only_what_slides_in() {
+        use rio_backend::crosswords::grid::Scroll;
+        let mut term = Crosswords::new(
+            CrosswordsSize::new(COLS, ROWS),
+            CursorShape::Block,
+            VoidListener,
+            WindowId::from(0),
+            0,
+            30,
+        );
+        let mut frame = Frame::new();
+        let mut parser = Processor::default();
+        for i in 0..ROWS + 5 {
+            parser.advance(&mut term, format!("line {i}\r\n").as_bytes());
+        }
+        term.scroll_display(Scroll::Delta(3));
+        frame.consume(&mut term, &mut None);
+        assert_eq!(frame.painted, grid_text(&term));
+
+        let mut i = 0;
+        while term.history_size() < 30 {
+            parser.advance(&mut term, format!("\r\nmore {i}").as_bytes());
+            frame.consume(&mut term, &mut None);
+            assert_eq!(frame.copied, 0, "the same rows stay on screen");
+            assert!(frame.rebuilt.is_empty());
+            assert_eq!(frame.painted, grid_text(&term));
+            i += 1;
+        }
+        assert!(i > 10);
+        term.scroll_display(Scroll::Top);
+        frame.consume(&mut term, &mut None);
+        for i in 0..10 {
+            parser.advance(&mut term, format!("\r\nslide {i}").as_bytes());
+            frame.consume(&mut term, &mut None);
+            assert_eq!(frame.rebuilt, vec![ROWS - 1], "the row that slid in");
+            assert_eq!(frame.painted, grid_text(&term));
+        }
+    }
+
     fn event_would_fire(term: &Crosswords<VoidListener>) -> bool {
         !term.damage_event_in_flight && term.peek_damage_event().is_some()
     }
@@ -606,7 +738,11 @@ mod pipeline_tests {
         let mut spins = 0;
         while matches!(
             term.peek_damage_event(),
-            Some(TerminalDamage::Full) | Some(TerminalDamage::Partial)
+            Some(
+                TerminalDamage::Full
+                    | TerminalDamage::Partial
+                    | TerminalDamage::Scroll(_)
+            )
         ) {
             frame.consume(term, &mut None);
             spins += 1;

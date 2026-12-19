@@ -147,6 +147,23 @@ impl GridRenderer {
         }
     }
 
+    /// Move rows `start..end` up by `delta` rows, down when negative,
+    /// as the terminal's rows moved, so only the rows the move exposed
+    /// need a `write_row`. Their cells are stale until then. Returns
+    /// false, moving nothing, when the range is outside the grid or the
+    /// move is not smaller than it; the caller rewrites every row then.
+    pub fn scroll_rows(&mut self, start: u32, end: u32, delta: i32) -> bool {
+        match self {
+            #[cfg(target_os = "macos")]
+            GridRenderer::Metal(r) => r.scroll_rows(start, end, delta),
+            #[cfg(feature = "wgpu")]
+            GridRenderer::Wgpu(r) => r.scroll_rows(start, end, delta),
+            #[cfg(target_os = "linux")]
+            GridRenderer::Vulkan(r) => r.scroll_rows(start, end, delta),
+            GridRenderer::Cpu(r) => r.scroll_rows(start, end, delta),
+        }
+    }
+
     pub fn set_cursor(&mut self, block: &[CellText], non_block: &[CellText]) {
         match self {
             #[cfg(target_os = "macos")]
@@ -403,5 +420,79 @@ impl GridRenderer {
             GridRenderer::Vulkan(r) => r.request_full_rebuild(),
             GridRenderer::Cpu(r) => r.request_full_rebuild(),
         }
+    }
+}
+
+/// The CPU side of [`GridRenderer::scroll_rows`], shared by every
+/// backend: `bg` is `rows * cols` cells, `fg_rows` holds one glyph list
+/// per row at index `row + 1`. Glyphs carry their row, so the moved
+/// lists are renumbered.
+pub(crate) fn scroll_cpu_rows(
+    bg: &mut [CellBg],
+    fg_rows: &mut [Vec<CellText>],
+    cols: u32,
+    rows: u32,
+    start: u32,
+    end: u32,
+    delta: i32,
+) -> bool {
+    let n = delta.unsigned_abs() as usize;
+    let (cols, start, end) = (cols as usize, start as usize, end as usize);
+    if start >= end || end > rows as usize || n >= end - start || fg_rows.len() <= end {
+        return false;
+    }
+    if n == 0 {
+        return true;
+    }
+    let bg = &mut bg[start * cols..end * cols];
+    let fg = &mut fg_rows[start + 1..end + 1];
+    if delta > 0 {
+        bg.rotate_left(n * cols);
+        fg.rotate_left(n);
+    } else {
+        bg.rotate_right(n * cols);
+        fg.rotate_right(n);
+    }
+    for (y, glyphs) in (start..end).zip(fg.iter_mut()) {
+        for glyph in glyphs {
+            glyph.grid_pos[1] = y as u16;
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod scroll_tests {
+    use super::*;
+
+    fn glyph(col: u16, row: u16) -> CellText {
+        CellText {
+            grid_pos: [col, row],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn scroll_rows_moves_cells_and_renumbers_glyphs() {
+        let (cols, rows) = (2u32, 4u32);
+        let mut bg: Vec<CellBg> =
+            (0..8u8).map(|i| CellBg { rgba: [i, 0, 0, 0] }).collect();
+        let mut fg: Vec<Vec<CellText>> = (0..rows as u16 + 2)
+            .map(|slot| vec![glyph(slot, slot.wrapping_sub(1))])
+            .collect();
+
+        assert!(scroll_cpu_rows(&mut bg, &mut fg, cols, rows, 1, 4, 1));
+        let firsts: Vec<u8> = bg.chunks(2).map(|row| row[0].rgba[0]).collect();
+        assert_eq!(firsts, [0, 4, 6, 2]);
+        let moved: Vec<[u16; 2]> = fg[2..5].iter().map(|g| g[0].grid_pos).collect();
+        assert_eq!(moved, [[3, 1], [4, 2], [2, 3]]);
+        assert_eq!(fg[1][0].grid_pos, [1, 0], "rows outside stay");
+
+        assert!(scroll_cpu_rows(&mut bg, &mut fg, cols, rows, 1, 4, -1));
+        let firsts: Vec<u8> = bg.chunks(2).map(|row| row[0].rgba[0]).collect();
+        assert_eq!(firsts, [0, 2, 4, 6]);
+
+        assert!(!scroll_cpu_rows(&mut bg, &mut fg, cols, rows, 1, 4, 3));
+        assert!(!scroll_cpu_rows(&mut bg, &mut fg, cols, rows, 0, 5, 1));
     }
 }

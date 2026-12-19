@@ -440,7 +440,6 @@ fn extras_sweep_resets_reclaim_cadence() {
     let mut table = ExtrasTable::new();
     for i in 0..EXTRAS_RECLAIM_CADENCE {
         table.alloc(Extras {
-            zerowidth: Vec::new(),
             hyperlink: Some(Hyperlink::new(Some(i.to_string()), i.to_string())),
             glyph: None,
         });
@@ -493,16 +492,14 @@ fn extras_reclaim_keeps_ids_of_hidden_cached_rows() {
 
     let mut grid: Grid<Square> = Grid::new(4, 2, 10);
     let id = grid.alloc_extras(Extras {
-        zerowidth: vec!['\u{301}'],
         hyperlink: None,
-        glyph: None,
+        glyph: Some(1),
     });
     grid[Line(3)][Column(0)].set_extras_id(Some(id));
     grid[Line(3)].has_extras = true;
     let dead = grid.alloc_extras(Extras {
-        zerowidth: vec!['\u{302}'],
         hyperlink: None,
-        glyph: None,
+        glyph: Some(2),
     });
 
     // Shrinking with the cursor at the top drops the bottom rows into

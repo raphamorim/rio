@@ -966,7 +966,7 @@ impl Renderer {
         for (line_idx, row) in rc.visible_rows.iter().enumerate() {
             // Per-row dirty flag: skip rows that never had a placeholder
             // written. O(visible_w · visible_h) → O(rows_with_placeholders).
-            if !row.kitty_virtual_placeholder {
+            if !row.kitty_virtual_placeholder() {
                 continue;
             }
 
@@ -1003,11 +1003,11 @@ impl Renderer {
                 }
 
                 let style = rio_grid::resolve_style(row_styles, col_idx);
-                let combining: &[char] = square
-                    .extras_id()
-                    .and_then(|eid| rc.extras.get(&eid))
-                    .map(|e| e.zerowidth.as_slice())
-                    .unwrap_or(&[]);
+                let combining: &[char] = if square.has_grapheme() {
+                    row.marks.get(col_idx)
+                } else {
+                    &[]
+                };
 
                 let mut cell = IncompletePlacement::from_cell(
                     style.fg,

@@ -439,7 +439,7 @@ pub struct IncompletePlacement {
 
 impl IncompletePlacement {
     /// Decode a single cell. The combining marks are the cell's grapheme
-    /// zerowidth chars (rio's `Extras.zerowidth`); kitty puts up to 3:
+    /// zero-width marks (rio's `Row::marks`); kitty puts up to 3:
     /// `[row, col, image_id_high]`. All three are optional; invalid
     /// diacritics are silently dropped, treated as if they don't exist.
     pub fn from_cell(

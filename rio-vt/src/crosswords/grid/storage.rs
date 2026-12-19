@@ -7,7 +7,7 @@ use std::mem;
 use std::mem::MaybeUninit;
 use std::ops::{Index, IndexMut};
 
-use super::Row;
+use super::{GridSquare, Row};
 use crate::crosswords::Line;
 
 /// Maximum number of buffered lines outside of the grid for performance optimization.
@@ -250,7 +250,7 @@ impl<T> Storage<T> {
     #[inline]
     pub fn grow_all_rows(&mut self, columns: usize)
     where
-        T: Clone + Default,
+        T: Clone + Default + PartialEq + GridSquare,
     {
         for row in &mut self.inner {
             row.grow(columns);
@@ -276,7 +276,7 @@ impl<T> Storage<T> {
     /// swap than going through slice::swap.
     ///
     /// `Row<T>` is currently 5 usizes wide: `inner: Vec<T>` (3 usize) +
-    /// `occ: usize` (1) + `kitty_virtual_placeholder: bool` (1 with padding).
+    /// `marks` (1) + `occ: u16` and the flag bytes (1 with padding).
     /// The hand-rolled qword loop has to copy that many slots — bumping
     /// the field count requires bumping the loop bound below.
     pub fn swap(&mut self, a: Line, b: Line) {

@@ -449,6 +449,23 @@ uint16_t rio_render_state_lines(const rio_render_state_t *state);
 uint16_t rio_render_state_columns(const rio_render_state_t *state);
 bool rio_render_state_row_dirty(const rio_render_state_t *state, uint16_t line);
 void rio_render_state_reset_dirty(rio_render_state_t *state);
+/* Off by default: rows that moved because the screen scrolled are
+ * marked dirty like any changed row. Enabled, they are not; instead
+ * rio_render_state_scroll reports the move, so a host that keeps what
+ * it drew per row can rotate it rather than redraw every row. Turning
+ * it off marks the rows of a pending move dirty. */
+void rio_render_state_set_scroll_rotation(rio_render_state_t *state,
+                                          bool enabled);
+/* With scroll rotation on: true when rows [start, end) moved up by
+ * `delta` lines (down when negative) since the last
+ * rio_render_state_reset_dirty. Rotate what was drawn for those rows
+ * the same way, then redraw the dirty rows as usual; moves add up
+ * across updates until the reset. Anything drawn over rows by
+ * viewport position (selection, search highlights) stays where it
+ * was and must be redrawn by the host. Any out pointer may be NULL. */
+bool rio_render_state_scroll(const rio_render_state_t *state,
+                             uint16_t *start, uint16_t *end,
+                             int32_t *delta);
 /* Set in rio_cell_s.style_flags when the cell carries attached cluster
  * codepoints (combining marks, or a DEC-2027 grapheme cluster) beyond
  * `codepoint`. Fetch the full text with rio_render_state_cell_cluster

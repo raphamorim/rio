@@ -408,8 +408,8 @@ impl<'w> Out<'w> {
             }
             self.style_id = id;
         }
-        if square.extras_id_checked().is_some() {
-            // Combining marks live in the extras.
+        if square.has_grapheme() {
+            // Combining marks live in the row's marks.
             for c in grid.cell_text(pos) {
                 self.s.push(visible(c));
             }
@@ -1048,7 +1048,7 @@ impl<U: EventListener> Crosswords<U> {
             if opts.state {
                 out.p_kind = mark;
                 out.mark(mark);
-                if row.command_start {
+                if row.command_start() {
                     out.command_start();
                     out.mark(mark);
                 }
@@ -1991,6 +1991,24 @@ mod tests {
     }
 
     #[test]
+    fn vt_keeps_zero_width_marks() {
+        let mut a = term(10, 2);
+        feed(&mut a, "e\u{301}\u{4E2D}\u{302}x".as_bytes());
+        let vt = a.format(FormatOptions::vt());
+        assert!(vt.contains("e\u{301}\u{4E2D}\u{302}x"), "{vt:?}");
+
+        let mut b = term(10, 2);
+        feed(&mut b, vt.as_bytes());
+        for col in 0..4 {
+            let pos = crate::crosswords::pos::Pos::new(Line(0), Column(col));
+            assert_eq!(
+                a.grid.cell_text(pos).collect::<String>(),
+                b.grid.cell_text(pos).collect::<String>()
+            );
+        }
+    }
+
+    #[test]
     fn plain_and_vt_agree_on_text() {
         let mut a = term(10, 3);
         feed(&mut a, b"abc\r\ndef");
@@ -2100,7 +2118,7 @@ mod snapshot_tests {
                             SemanticContent::Prompt => 'P',
                         })
                         .collect();
-                    (cells, row.semantic_prompt, row.command_start)
+                    (cells, row.semantic_prompt, row.command_start())
                 }));
             }
             (
@@ -3199,7 +3217,7 @@ mod snapshot_tests {
             // (Each screen's state is finished with that `C`.)
             if running {
                 let flagged = prompt_start(g, cursor.row.0)
-                    .is_none_or(|start| g[Line(start)].command_start);
+                    .is_none_or(|start| g[Line(start)].command_start());
                 let takes_mark = !unmarked(cursor.row.0)
                     && (cursor.col.0 == 0 || output_only(cursor.row.0));
                 if !flagged || takes_mark {
@@ -3214,7 +3232,7 @@ mod snapshot_tests {
                         && unmarked(line - 1)
                         && first.is_wide()
                         && first.semantic_content() == SemanticContent::Prompt)
-                    || (g[Line(line)].command_start
+                    || (g[Line(line)].command_start()
                         && (output_only(line) || prompt_start(g, line) != Some(line)))
             })
         })
