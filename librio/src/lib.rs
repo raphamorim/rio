@@ -1544,13 +1544,8 @@ impl Surface {
 
                 let c = square.c();
                 out.push(if c == '\0' { ' ' } else { c });
-                if let Some(extras) = square
-                    .extras_id_checked()
-                    .and_then(|id| grid.extras_table.get(id))
-                {
-                    for z in &extras.zerowidth {
-                        out.push(*z);
-                    }
+                if square.has_grapheme() {
+                    out.extend(row.marks.get(col));
                 }
             }
 
@@ -2132,6 +2127,54 @@ mod tests {
         state.update();
         assert!(state.row_dirty(0), "the row the cursor is on");
         assert!(state.row_dirty(2), "the row the cursor left");
+    }
+
+    #[test]
+    fn scroll_rotation_reports_the_move_instead_of_dirtying_rows() {
+        let engine = Engine::new(Arc::new(CountingDelegate {
+            wakeups: AtomicUsize::new(0),
+        }));
+        let surface = engine
+            .create_surface(&SurfaceDesc {
+                shell: Some("/bin/sh".to_string()),
+                args: vec!["-c".to_string(), "sleep 300".to_string()],
+                ..SurfaceDesc::default()
+            })
+            .expect("spawn sleeper");
+        surface.set_cursor_shaping_break(false);
+        let mut state = RenderState::new(&surface);
+        state.update();
+        let lines = state.lines();
+        surface.inject_output(format!("\x1b[{lines};1H").as_bytes());
+        state.update();
+        state.reset_dirty();
+        let dirty = |state: &RenderState| -> Vec<usize> {
+            (0..state.lines()).filter(|&y| state.row_dirty(y)).collect()
+        };
+
+        surface.inject_output(b"\r\nnew");
+        state.update();
+        assert_eq!(state.scroll(), None, "off by default");
+        assert_eq!(dirty(&state).len(), lines, "every moved row is dirty");
+        state.reset_dirty();
+
+        state.set_scroll_rotation(true);
+        surface.inject_output(b"\r\none");
+        state.update();
+        surface.inject_output(b"\r\ntwo");
+        state.update();
+        let scroll = state.scroll().expect("the move is reported");
+        assert_eq!((scroll.start, scroll.end, scroll.delta), (0, lines, 2));
+        assert_eq!(dirty(&state), vec![lines - 2, lines - 1]);
+        assert_eq!(state.square(lines - 1, 0).map(|sq| sq.c()), Some('t'));
+        state.reset_dirty();
+        assert_eq!(state.scroll(), None, "taken with the dirty bits");
+
+        surface.inject_output(b"\r\nthree");
+        state.update();
+        state.set_scroll_rotation(false);
+        assert_eq!(state.scroll(), None);
+        assert_eq!(dirty(&state).len(), lines, "the pending move is dirtied");
     }
 
     /// Move the active update's last BSU far enough back that it expired.
@@ -3065,6 +3108,22 @@ mod tests {
         surface.write(b"x".to_vec());
         state.update();
         assert_eq!(state.display_offset(), 0, "input should snap to bottom");
+    }
+
+    #[test]
+    fn text_row_keeps_zero_width_marks() {
+        let delegate = Arc::new(CountingDelegate {
+            wakeups: AtomicUsize::new(0),
+        });
+        let engine = Engine::new(delegate);
+        let surface = engine
+            .create_surface(&SurfaceDesc::default())
+            .expect("spawn shell");
+        let mut state = RenderState::new(&surface);
+
+        surface.inject_output("\x1b[6;1He\u{301}\u{4E2D}\u{302}x".as_bytes());
+        state.update();
+        assert_eq!(state.text_row(5), "e\u{301}\u{4E2D}\u{302} x");
     }
 
     // Erase fills (EL/ED with a colored bg, htop's header bar, `clear`)

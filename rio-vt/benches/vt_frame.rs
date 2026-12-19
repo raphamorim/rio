@@ -11,6 +11,7 @@ use criterion::{criterion_group, criterion_main, Criterion};
 
 use rio_vt::ansi::CursorShape;
 use rio_vt::crosswords::grid::row::Row;
+use rio_vt::crosswords::grid::Scroll;
 use rio_vt::crosswords::pos::{Column, Line, Pos};
 use rio_vt::crosswords::square::{Extras, Square};
 use rio_vt::crosswords::style::Style;
@@ -33,16 +34,16 @@ struct Snapshot {
 
 impl Snapshot {
     /// Under the lock: consume the damage and copy the rows it names.
-    fn copy(&mut self, cw: &mut Term) -> TerminalDamage {
+    fn copy(&mut self, cw: &mut Term) -> (TerminalDamage, bool) {
         let damage = cw.peek_damage_event().unwrap_or(TerminalDamage::Noop);
         cw.reset_damage();
-        cw.snapshot_visible(
+        let rotation = cw.snapshot_visible(
             &damage,
             &mut self.rows,
             &mut self.row_styles,
             &mut self.extras,
         );
-        damage
+        (damage, rotation.is_some())
     }
 
     /// What a renderer does once it has drawn: count and clear the
@@ -181,6 +182,32 @@ fn scenarios() -> Vec<Scenario> {
                 let _ = i;
             }),
         },
+        slow_scroll("slow scroll 1 line per frame", 1),
+        slow_scroll("slow scroll 3 lines per frame", 3),
+        slow_scroll("slow scroll 10 lines per frame", 10),
+        region_scroll("region scroll 1 line per frame", 1),
+        region_scroll("region scroll 3 lines per frame", 3),
+        Scenario {
+            name: "scroll while viewing history",
+            prepare: Box::new(|cw, parser, i| {
+                if i == 0 {
+                    cw.scroll_display(Scroll::Delta(10));
+                }
+                parser.advance(cw, log_lines(i, 1).as_bytes());
+            }),
+        },
+        Scenario {
+            name: "scroll while viewing history at the cap",
+            prepare: Box::new(|cw, parser, i| {
+                if i == 0 {
+                    for k in 0..2100 {
+                        parser.advance(cw, format!("\r\nfill {k}").as_bytes());
+                    }
+                    cw.scroll_display(Scroll::Top);
+                }
+                parser.advance(cw, log_lines(i, 1).as_bytes());
+            }),
+        },
         Scenario {
             name: "styled redraw of the whole screen",
             prepare: Box::new(|cw, parser, _| {
@@ -190,6 +217,50 @@ fn scenarios() -> Vec<Scenario> {
             }),
         },
     ]
+}
+
+fn log_lines(i: usize, n: usize) -> String {
+    let mut s = String::new();
+    for k in 0..n {
+        s += &format!(
+            "\n\r\x1b[32m[{:>6}]\x1b[0m compiling crate_{} \x1b[1mok\x1b[0m",
+            i * n + k,
+            (i + k) % 97
+        );
+    }
+    s
+}
+
+fn slow_scroll(name: &'static str, n: usize) -> Scenario {
+    Scenario {
+        name,
+        prepare: Box::new(move |cw, parser, i| {
+            if i == 0 {
+                parser.advance(cw, format!("\x1b[r\x1b[{ROWS};1H").as_bytes());
+            }
+            parser.advance(cw, log_lines(i, n).as_bytes());
+        }),
+    }
+}
+
+fn region_scroll(name: &'static str, n: usize) -> Scenario {
+    Scenario {
+        name,
+        prepare: Box::new(move |cw, parser, i| {
+            if i == 0 {
+                parser.advance(
+                    cw,
+                    format!(
+                        "\x1b[{ROWS};1H\x1b[7mstatus\x1b[0m\x1b[1;{}r\x1b[{};1H",
+                        ROWS - 1,
+                        ROWS - 1
+                    )
+                    .as_bytes(),
+                );
+            }
+            parser.advance(cw, log_lines(i, n).as_bytes());
+        }),
+    }
 }
 
 fn bench(c: &mut Criterion) {
@@ -202,15 +273,16 @@ fn bench(c: &mut Criterion) {
         // Rows copied per frame, over a hundred frames.
         let mut copied = 0usize;
         let mut full = 0usize;
+        let mut rotated = 0usize;
         for i in 0..100 {
             (scenario.prepare)(&mut cw, &mut parser, i);
-            if matches!(snap.copy(&mut cw), TerminalDamage::Full) {
-                full += 1;
-            }
+            let (damage, rotation) = snap.copy(&mut cw);
+            full += matches!(damage, TerminalDamage::Full) as usize;
+            rotated += rotation as usize;
             copied += snap.take_copied();
         }
         eprintln!(
-            "{}: {:.1} rows copied per frame, {full} of 100 frames full",
+            "{}: {:.1} rows copied per frame, {full} of 100 frames full, {rotated} rotated",
             scenario.name,
             copied as f64 / 100.0
         );

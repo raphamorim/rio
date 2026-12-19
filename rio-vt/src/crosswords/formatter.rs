@@ -457,9 +457,9 @@ impl<'w> Out<'w> {
             }
             self.style_id = id;
         }
-        if square.extras_id_checked().is_some() {
-            // Combining marks live in the extras, and they were joined in
-            // one clustering mode or the other.
+        if square.has_grapheme() {
+            // Combining marks live in the row's marks, and they were
+            // joined in one clustering mode or the other.
             let mode = mode.unwrap_or_else(|| self.mode_of(grid, &square, pos));
             self.text(grid, pos, mode);
         } else {
@@ -1187,7 +1187,7 @@ impl<U: EventListener> Crosswords<U> {
                     let blank = match square.wide() {
                         Wide::Narrow => {
                             let c = square.c() as u32;
-                            if (c >= 0x80 || has_marks(grid, &square))
+                            if (c >= 0x80 || square.has_grapheme())
                                 && squeezed(grid, &square, pos, mode)
                             {
                                 // A cluster made wide in the last column,
@@ -1437,7 +1437,7 @@ impl<U: EventListener> Crosswords<U> {
             if opts.state {
                 out.p_kind = mark;
                 out.mark(mark);
-                if row.command_start {
+                if row.command_start() {
                     out.command_start();
                     out.mark(mark);
                 }
@@ -2072,16 +2072,8 @@ fn row_last_col(
             || (links && square.has_hyperlink())
             || (semantic && square.semantic_content() != SemanticContent::Output)
             || grid.style_of(square).renders_on_blank()
-            || has_marks(grid, square)
+            || square.has_grapheme()
     })
-}
-
-/// Whether combining marks ride on the cell.
-fn has_marks(grid: &Grid<Square>, square: &Square) -> bool {
-    square
-        .extras_id_checked()
-        .and_then(|id| grid.extras_table.get(id))
-        .is_some_and(|extras| !extras.zerowidth.is_empty())
 }
 
 /// The cell's codepoints, its base and its marks (on the stack: a
@@ -2099,7 +2091,7 @@ fn cluster(grid: &Grid<Square>, pos: Pos) -> SmallVec<[u32; 8]> {
 /// without what that mode drops, rather than two cells, which moves every
 /// column after it.
 fn cell_mode(grid: &Grid<Square>, square: &Square, pos: Pos, main: bool) -> bool {
-    if !has_marks(grid, square) {
+    if !square.has_grapheme() {
         return main;
     }
     let stored = if square.is_wide() { 2 } else { 1 };
@@ -2122,7 +2114,7 @@ fn cell_mode(grid: &Grid<Square>, square: &Square, pos: Pos, main: bool) -> bool
 /// mode (or not), makes the same cell of it: all of it in one cell, as
 /// wide as this one. A cell of one codepoint is the same either way.
 fn made_same(grid: &Grid<Square>, square: &Square, pos: Pos, clustering: bool) -> bool {
-    !has_marks(grid, square)
+    !square.has_grapheme()
         || one_cell(grid, pos, clustering)
             == Made::Whole(if square.is_wide() { 2 } else { 1 })
 }
@@ -2272,7 +2264,7 @@ fn squeezed(grid: &Grid<Square>, square: &Square, pos: Pos, clustering: bool) ->
     // a width of its own, or is VS16 (`cluster_width`): most marks (an
     // accent) have neither, and need no closer look.
     clustering
-        && has_marks(grid, square)
+        && square.has_grapheme()
         && grid.cell_text(pos).skip(1).any(|m| {
             m == '\u{fe0f}'
                 || crate::codepoint_width::codepoint_width(m as u32) != Some(0)
@@ -2663,6 +2655,24 @@ mod tests {
     }
 
     #[test]
+    fn vt_keeps_zero_width_marks() {
+        let mut a = term(10, 2);
+        feed(&mut a, "e\u{301}\u{4E2D}\u{302}x".as_bytes());
+        let vt = a.format(FormatOptions::vt());
+        assert!(vt.contains("e\u{301}\u{4E2D}\u{302}x"), "{vt:?}");
+
+        let mut b = term(10, 2);
+        feed(&mut b, vt.as_bytes());
+        for col in 0..4 {
+            let pos = crate::crosswords::pos::Pos::new(Line(0), Column(col));
+            assert_eq!(
+                a.grid.cell_text(pos).collect::<String>(),
+                b.grid.cell_text(pos).collect::<String>()
+            );
+        }
+    }
+
+    #[test]
     fn plain_and_vt_agree_on_text() {
         let mut a = term(10, 3);
         feed(&mut a, b"abc\r\ndef");
@@ -2772,7 +2782,7 @@ mod snapshot_tests {
                             SemanticContent::Prompt => 'P',
                         })
                         .collect();
-                    (cells, row.semantic_prompt, row.command_start)
+                    (cells, row.semantic_prompt, row.command_start())
                 }));
             }
             (
@@ -2874,6 +2884,34 @@ mod snapshot_tests {
         assert!(at(&mut p, b"544e\x1b\\"));
         assert!(!at(&mut p, b"\x1b_Ga=q;"));
         assert!(at(&mut p, b"\x1b\\"));
+    }
+
+    /// A sequence the one before ended into has taken nothing yet, not
+    /// what the one before took: an ESC after a long string (the start of
+    /// its ST), after text, or a CSI's intermediates after its parameters.
+    #[test]
+    fn a_sequence_another_ended_into_counts_from_nothing() {
+        use crate::performer::parser::{OpenString, StringKind};
+        let apc = [&b"\x1b_G"[..], &[b'A'; 5000], b"\x1b"].concat();
+        for (input, kind) in [
+            (&apc[..], StringKind::Escape),
+            (&b"\x1b]0;title\x07\x1b"[..], StringKind::Escape),
+            (b"text\x1b", StringKind::Escape),
+            (b"\x1b[12;34;56 ", StringKind::Csi),
+        ] {
+            for cut in 1..input.len() {
+                let mut p = Processor::default();
+                let mut t = T::new(10, 3);
+                p.advance(&mut t.term, &input[..cut]);
+                p.advance(&mut t.term, &input[cut..]);
+                assert_eq!(
+                    p.open_string(),
+                    Some(OpenString { kind, len: 0 }),
+                    "{:?} cut at {cut}",
+                    String::from_utf8_lossy(&input[..input.len().min(20)])
+                );
+            }
+        }
     }
 
     #[test]
@@ -4269,7 +4307,7 @@ mod snapshot_tests {
             // (Each screen's state is finished with that `C`.)
             if running {
                 let flagged = prompt_start(g, cursor.row.0)
-                    .is_none_or(|start| g[Line(start)].command_start);
+                    .is_none_or(|start| g[Line(start)].command_start());
                 let takes_mark = !unmarked(cursor.row.0)
                     && (cursor.col.0 == 0 || output_only(cursor.row.0));
                 if !flagged || takes_mark {
@@ -4284,7 +4322,7 @@ mod snapshot_tests {
                         && unmarked(line - 1)
                         && first.is_wide()
                         && first.semantic_content() == SemanticContent::Prompt)
-                    || (g[Line(line)].command_start
+                    || (g[Line(line)].command_start()
                         && (output_only(line) || prompt_start(g, line) != Some(line)))
                     || {
                         let row = &g[Line(line)][..];
@@ -5497,7 +5535,7 @@ mod snapshot_tests {
                         let stored = if cell.is_wide() { 2 } else { 1 };
                         let made = [one_cell(g, pos, true), one_cell(g, pos, false)];
                         let mixed = !cell.is_spacer()
-                            && has_marks(g, &cell)
+                            && cell.has_grapheme()
                             && !made.contains(&Made::Whole(stored))
                             && !(stored == 1 && made.contains(&Made::Whole(2)));
                         split || two_pens || mixed

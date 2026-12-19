@@ -4356,6 +4356,7 @@ impl Screen<'_> {
                     /// Per-row decision: walk `visible_rows` and
                     /// rebuild rows whose `dirty` bit is set.
                     Dirty,
+                    Scroll(rio_backend::event::ScrollDamage),
                 }
                 let rows_to_rebuild = if force_full {
                     RowsToRebuild::All
@@ -4364,6 +4365,16 @@ impl Screen<'_> {
                         rio_backend::event::TerminalDamage::Full => RowsToRebuild::All,
                         rio_backend::event::TerminalDamage::Partial => {
                             RowsToRebuild::Dirty
+                        }
+                        rio_backend::event::TerminalDamage::Scroll(_)
+                            if p.preedit_line.is_some()
+                                || p.focused_match.is_some()
+                                || (p.is_active && self.last_preedit_row.is_some()) =>
+                        {
+                            RowsToRebuild::All
+                        }
+                        rio_backend::event::TerminalDamage::Scroll(scroll) => {
+                            RowsToRebuild::Scroll(scroll)
                         }
                         rio_backend::event::TerminalDamage::CursorOnly
                         | rio_backend::event::TerminalDamage::Noop => RowsToRebuild::None,
@@ -4528,14 +4539,22 @@ impl Screen<'_> {
                             p.visible_rows[y].dirty = false;
                         }
                     }
-                    RowsToRebuild::Dirty => {
+                    RowsToRebuild::Dirty | RowsToRebuild::Scroll(_) => {
+                        let rotated = match rows_to_rebuild {
+                            RowsToRebuild::Scroll(scroll) => grid.scroll_rows(
+                                scroll.start as u32,
+                                scroll.end as u32,
+                                scroll.delta,
+                            ),
+                            _ => true,
+                        };
                         // Walk the snapshot rows; rebuild + clear the
                         // per-row dirty bit. Set by `snapshot_visible`
                         // for rows it copied this frame; cleared here
                         // so next frame starts clean.
                         #[allow(clippy::needless_range_loop)]
                         for y in 0..p.visible_rows.len() {
-                            if !p.visible_rows[y].dirty {
+                            if !p.visible_rows[y].dirty && rotated {
                                 continue;
                             }
                             rebuild_row(p, y, grid, rasterizer);
