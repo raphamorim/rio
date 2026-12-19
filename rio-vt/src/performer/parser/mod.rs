@@ -186,30 +186,6 @@ impl StringKind {
     }
 }
 
-/// The bytes a sequence begun in the ground state at `bytes[0]` (an ESC),
-/// and still open after them, has taken in the state it is in, as
-/// `advance` counts them: one for each byte that kept the state, none for
-/// the one that entered it. Run on a parser of its own, acting on nothing,
-/// for a sequence the fast path took inline and left open (at most once
-/// per read, over bytes it already went through once).
-fn taken_from_ground(bytes: &[u8]) -> usize {
-    struct Inert;
-    impl Perform for Inert {}
-    debug_assert_eq!(bytes.first(), Some(&0x1B));
-    let mut parser = Parser {
-        state: State::Escape,
-        ..Parser::default()
-    };
-    let mut len = 0;
-    for &b in &bytes[1..] {
-        let was = parser.state;
-        parser.change_state(&mut Inert, b);
-        debug_assert_ne!(parser.state, State::Ground);
-        len = if parser.state == was { len + 1 } else { 0 };
-    }
-    len
-}
-
 /// The string the parser is in the middle of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OpenString {
@@ -405,7 +381,26 @@ impl Parser {
 
         while i != bytes.len() {
             match self.state {
-                State::Ground => i += self.advance_ground_fused(performer, &bytes[i..]),
+                State::Ground => {
+                    let start = i;
+                    i += self.advance_ground_fused(performer, &bytes[i..]);
+                    // Left in a sequence: what it has taken, as the arm
+                    // below counts it. (A string or DCS, nothing: the fast
+                    // path stops as one begins.)
+                    match self.state {
+                        State::Ground => {}
+                        State::CsiEntry
+                        | State::CsiParam
+                        | State::CsiIntermediate
+                        | State::CsiIgnore
+                        | State::Escape
+                        | State::EscapeIntermediate => {
+                            let esc = start + self.string_len;
+                            self.string_len = self.taken_inline(&bytes[esc..i]);
+                        }
+                        _ => self.string_len = 0,
+                    }
+                }
                 State::CsiParam => {
                     i += self.advance_csi_param_run(performer, &bytes[i..]);
                 }
@@ -447,6 +442,49 @@ impl Parser {
                     }
                 }
             }
+        }
+    }
+
+    /// The bytes a sequence the fast path began at `bytes[0]` (an ESC) and
+    /// left open after them has taken in the state it is in, as `advance`
+    /// counts them: one for each byte that kept the state, none for the
+    /// one that entered it.
+    #[cold]
+    fn taken_inline(&self, bytes: &[u8]) -> usize {
+        match self.state {
+            // From where the state began, after the `[`: a parameter's
+            // first byte (or a private marker's), an intermediate's.
+            // (Before that, C0 controls keep `CsiEntry`.)
+            State::CsiEntry | State::CsiParam | State::CsiIntermediate => {
+                let open = bytes.iter().position(|&b| b == b'[').map_or(0, |p| p + 1);
+                let after = &bytes[open..];
+                let entered = match self.state {
+                    State::CsiEntry => return after.len(),
+                    State::CsiParam => {
+                        after.iter().position(|b| (b'0'..=b'?').contains(b))
+                    }
+                    _ => after.iter().position(|b| (0x20..=0x2F).contains(b)),
+                };
+                entered.map_or(0, |e| after.len() - e - 1)
+            }
+            // Where the input ran out after an ESC: as the generic loop
+            // would have counted, on a parser of its own acting on nothing.
+            State::Escape | State::EscapeIntermediate | State::CsiIgnore => {
+                struct Inert;
+                impl Perform for Inert {}
+                let mut parser = Parser {
+                    state: State::Escape,
+                    ..Parser::default()
+                };
+                let mut len = 0;
+                for &b in &bytes[1..] {
+                    let was = parser.state;
+                    parser.change_state(&mut Inert, b);
+                    len = if parser.state == was { len + 1 } else { 0 };
+                }
+                len
+            }
+            _ => 0,
         }
     }
 
@@ -537,7 +575,9 @@ impl Parser {
 
             let byte = bytes[i];
             if byte == 0x1B {
-                let esc = i;
+                // Where it began, until `advance` counts what it took if it
+                // is left open (see `open_string`).
+                self.string_len = i;
                 self.reset_params();
                 if bytes.get(i + 1) == Some(&b'[') {
                     self.state = State::CsiEntry;
@@ -549,9 +589,6 @@ impl Parser {
                     i += self.advance_escape_inline(performer, &bytes[i..]);
                 }
                 if self.state != State::Ground {
-                    // Left in a sequence: what it has taken, as `advance`
-                    // counts it (see `open_string`).
-                    self.string_len = taken_from_ground(&bytes[esc..i]);
                     return i;
                 }
             } else if byte < 0x80 {
