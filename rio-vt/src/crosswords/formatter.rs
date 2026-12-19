@@ -1184,6 +1184,15 @@ impl<U: EventListener> Crosswords<U> {
                     // (overwritten since), and a character it gives two
                     // columns in a narrow cell, unless the cell after it
                     // is the orphaned half it then takes.
+                    // (Squeezed in one mode, a cluster the other one makes
+                    // the same is written in that one: one made where
+                    // nothing widens, in one column.)
+                    if square.has_grapheme()
+                        && squeezed(grid, &square, pos, mode)
+                        && made_same(grid, &square, pos, !mode)
+                    {
+                        mode = !mode;
+                    }
                     let blank = match square.wide() {
                         Wide::Narrow => {
                             let c = square.c() as u32;
@@ -1294,7 +1303,7 @@ impl<U: EventListener> Crosswords<U> {
                     // written from its right end back, so no cell has its
                     // left neighbour yet when written, then on past it.
                     let (mut last, mut last_w) = (at, width(at));
-                    loop {
+                    while !narrowed_wide(&square) {
                         let next = last + last_w;
                         if next >= cells.len() {
                             break;
@@ -1305,9 +1314,12 @@ impl<U: EventListener> Crosswords<U> {
                         looked = Some((next, next_mode));
                         // (A cluster squeezed into the last column is
                         // written with autowrap off, see above.)
+                        // (Nor one VS15 narrowed, which written erases the
+                        // cell after it, written before it here.)
                         let fits = match after.wide() {
                             Wide::Narrow => {
-                                !squeezed(grid, &after, next_pos, next_mode)
+                                !narrowed_wide(&after)
+                                    && !squeezed(grid, &after, next_pos, next_mode)
                                     || (cols > 1
                                         && next + 1 == cols
                                         && squeezed_cluster(
@@ -1506,6 +1518,13 @@ impl<U: EventListener> Crosswords<U> {
                 {
                     mode = !mode;
                 }
+            }
+            // (As in `write_rows`.)
+            if square.has_grapheme()
+                && squeezed(grid, square, pos, mode)
+                && made_same(grid, square, pos, !mode)
+            {
+                mode = !mode;
             }
             // (In one column nothing widens: see `write_rows`.)
             if squeezed_cluster(grid, square, pos, mode) {
@@ -2076,12 +2095,6 @@ fn row_last_col(
     })
 }
 
-/// The cell's codepoints, its base and its marks (on the stack: a
-/// snapshot reads them for every cell with marks, under the lock).
-fn cluster(grid: &Grid<Square>, pos: Pos) -> SmallVec<[u32; 8]> {
-    grid.cell_text(pos).map(|c| c as u32).collect()
-}
-
 /// The grapheme clustering mode (2027) to write a cell in, so the client
 /// makes the same cell of its text: `main`, the client's, unless only the
 /// other one does (the cell was made in that one: `ESC[?2027l` after a
@@ -2245,31 +2258,70 @@ fn write_wrapping(out: &mut Out, grid: &Grid<Square>, row: i32) -> bool {
     } else {
         1
     };
+    // A wide emoji VS15 narrowed erased the cell after it, as the client
+    // made a pair of it first: that one over itself too (it reaches the
+    // row's end where it ends there).
+    if narrowed_wide(&square)
+        && cols >= 2
+        && !next[1].is_default()
+        && !next[1].is_spacer()
+    {
+        let after = Pos::new(Line(row + 1), Column(1));
+        out.cell(grid, next[1], after, true);
+        let w = if cols >= 3 && next[1].is_wide() && next[2].is_spacer() {
+            2
+        } else {
+            1
+        };
+        return 1 + w >= cols;
+    }
     width >= cols
 }
 
-/// Whether a narrow cell holds what takes two columns: a wide character,
-/// or, with grapheme `clustering` (mode 2027, which the client has as the
-/// terminal does), a cluster made wide (a flag, an emoji with VS16) where
-/// it had no room to widen.
+/// Whether a narrow cell holds what the client, writing its text in
+/// grapheme `clustering` mode (or not), gives two columns: a wide
+/// character, or a cluster made wide (a flag, an emoji with VS16) where
+/// it had no room to widen. Not a wide emoji VS15 made narrow, with
+/// clustering (the client narrows it as the terminal did), but where it
+/// can't be made: in the last column, where the pair it starts as
+/// doesn't fit.
 fn squeezed(grid: &Grid<Square>, square: &Square, pos: Pos, clustering: bool) -> bool {
     if square.is_wide() {
         return false;
     }
-    let c = square.c() as u32;
-    if c >= 0x80 && crate::codepoint_width::codepoint_width(c) == Some(2) {
+    let wide_base = narrowed_wide(square);
+    if !square.has_grapheme() {
+        return wide_base;
+    }
+    let cols = grid.columns();
+    if wide_base && cols > 1 && pos.col.0 + 1 == cols {
         return true;
     }
-    // A cluster is as wide as its base (narrow, here) unless a mark has
-    // a width of its own, or is VS16 (`cluster_width`): most marks (an
-    // accent) have neither, and need no closer look.
-    clustering
-        && square.has_grapheme()
-        && grid.cell_text(pos).skip(1).any(|m| {
+    // A cluster on a narrow base is as wide as that base unless a mark
+    // has a width of its own, or is VS16 (`cluster_width`): most marks
+    // (an accent) have neither, and need no closer look.
+    if !wide_base
+        && !grid.cell_text(pos).skip(1).any(|m| {
             m == '\u{fe0f}'
                 || crate::codepoint_width::codepoint_width(m as u32) != Some(0)
         })
-        && crate::grapheme_lut::cluster_width(&cluster(grid, pos)).1 == 2
+    {
+        return false;
+    }
+    match one_cell(grid, pos, clustering) {
+        Made::Whole(width) => width == 2,
+        _ => wide_base,
+    }
+}
+
+/// A narrow cell whose own character is wide: a wide emoji VS15 made
+/// narrow (with grapheme clustering). Written, the client makes the pair
+/// first, over the next cell, then narrows it and erases that one.
+fn narrowed_wide(square: &Square) -> bool {
+    let c = square.c() as u32;
+    !square.is_wide()
+        && c >= 0x80
+        && crate::codepoint_width::codepoint_width(c) == Some(2)
 }
 
 /// A [`squeezed`] cell whose own character is narrow: what made it wide
@@ -2828,6 +2880,63 @@ mod snapshot_tests {
             String::from_utf8(a.term.snapshot_formatted()).unwrap(),
             String::from_utf8(b.term.snapshot_formatted()).unwrap()
         );
+    }
+
+    /// Every cell on the screen: its text and whether it is a wide
+    /// character's first half or second.
+    fn screen_cells(t: &T) -> Vec<(String, Wide)> {
+        let g = &t.term.grid;
+        (0..g.screen_lines() as i32)
+            .flat_map(|l| (0..g.columns()).map(move |c| Pos::new(Line(l), Column(c))))
+            .map(|pos| (g.cell_text(pos).collect(), g[pos].wide()))
+            .collect()
+    }
+
+    /// With grapheme clustering, VS15 makes a wide emoji one column: the
+    /// copy writes it as text, and narrows it the same, without losing
+    /// the cell its pair took for a moment (here a row the cursor waits
+    /// to wrap onto, written over itself).
+    #[test]
+    fn a_wide_emoji_narrowed_by_vs15() {
+        for (cols, input) in [
+            (10, "\u{231a}\u{fe0e}x"),
+            (10, "ab\u{231a}\u{fe0e}\u{231a}\u{fe0e}cd"),
+            (5, "abcde\x1b7\u{231a}\u{fe0e}x\x1b8"),
+            (5, "abcde\u{231a}\u{fe0e}x\x1b[1;5H\x1b[?7l\x1b[?7h\x1b[5G"),
+        ] {
+            let mut a = T::new(cols, 3);
+            a.feed(input.as_bytes());
+            let mut b = a.copy();
+            assert_eq!(screen_cells(&a), screen_cells(&b), "{input:?}");
+            assert_same(&a, &b);
+            same(&mut a, &mut b, b"yz");
+        }
+    }
+
+    /// Pushed to the last column (ICH), a narrowed emoji has no way to be
+    /// written there (its pair doesn't fit): a blank keeps the columns.
+    #[test]
+    fn a_wide_emoji_narrowed_by_vs15_in_the_last_column() {
+        let mut a = T::new(10, 3);
+        a.feed("ab\x1b[1;9H\u{231a}\u{fe0e}\x1b[1;1H\x1b[@".as_bytes());
+        assert_eq!(a.term.grid[Line(0)][Column(9)].c(), '\u{231a}');
+        let b = a.copy();
+        let (ca, cb) = (screen_cells(&a), screen_cells(&b));
+        assert_eq!(ca[..9], cb[..9]);
+        assert_eq!(cb[9], (" ".to_owned(), Wide::Narrow));
+        assert_eq!(ca[10..], cb[10..]);
+    }
+
+    /// Made in one column, where nothing widens, a cluster VS16 makes wide
+    /// stays narrow when the terminal grows: written without clustering,
+    /// which keeps it so.
+    #[test]
+    fn a_cluster_kept_narrow_by_one_column_after_a_resize() {
+        let mut a = T::new(1, 3);
+        a.feed("\u{2764}\u{fe0f}".as_bytes());
+        a.term.resize(CrosswordsSize::new(10, 3));
+        let b = a.copy();
+        assert_eq!(screen_cells(&a), screen_cells(&b));
     }
 
     #[test]
@@ -4181,20 +4290,31 @@ mod snapshot_tests {
                     // A wide character's second half shows as a blank, kept
                     // or not; so does a broken half.
                     // And a double-width character in a narrow cell with
-                    // no orphaned half after it to take.
+                    // no orphaned half after it to take (not one VS15 made
+                    // narrow, which shows as itself).
                     let row = &grid[Line(line)][..];
-                    let squeezed = !square.is_wide()
+                    // (Which can't be made in the last column, where its
+                    // pair doesn't fit: a blank there.)
+                    let narrow_wide = !square.is_wide()
                         && crate::codepoint_width::codepoint_width(square.c() as u32)
-                            == Some(2)
-                        && !(col + 1 < row.len() && row[col + 1].is_spacer());
+                            == Some(2);
+                    let vs15 = grid.cell_text(pos).any(|c| c == '\u{fe0e}');
+                    let squeezed = narrow_wide
+                        && if vs15 {
+                            row.len() > 1 && col + 1 == row.len()
+                        } else {
+                            !(col + 1 < row.len() && row[col + 1].is_spacer())
+                        };
                     // The blank a wide character leaves where it didn't
                     // fit takes the character's style in the copy.
                     // (Where one does start the next row; an orphaned one
                     // is a blank in its own style.)
                     let rows = grid.screen_lines() as i32;
+                    // (Not one that lost its second half since.)
                     let kept_lead = square.is_leading_spacer()
                         && line + 1 < rows
-                        && grid[Line(line + 1)][Column(0)].is_wide();
+                        && grid[Line(line + 1)][Column(0)].is_wide()
+                        && !broken_half(&grid[Line(line + 1)][..], 0);
                     if kept_lead {
                         style = Style::default();
                     }
@@ -4369,6 +4489,8 @@ mod snapshot_tests {
             "\r",
             "界",
             "e\u{301}",
+            "\u{231a}",
+            "\u{231a}\u{fe0e}",
             "x",
             "1234567890123",
             "\x1b[31m",
@@ -5244,6 +5366,8 @@ mod snapshot_tests {
             "\x1bE",
             "界",
             "e\u{301}",
+            "\u{231a}",
+            "\u{231a}\u{fe0e}",
             "\u{301}",
             "\u{1f1fa}",
             "\u{1f1f8}",
