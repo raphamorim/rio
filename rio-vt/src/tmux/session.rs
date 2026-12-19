@@ -35,6 +35,9 @@ const PANE_STATE_FORMAT: &str = "#{alternate_on},#{cursor_x},#{cursor_y},#{curso
 /// Shortest time between two requests for the status line. Each runs the
 /// shell commands in it, and some sessions change all the time.
 const STATUS_GAP: Duration = Duration::from_secs(1);
+/// The same after a focus change, which the user is waiting to see. Just
+/// enough to not ask for every pane on the way to another.
+const FOCUS_GAP: Duration = Duration::from_millis(100);
 
 /// Scrollback lines to request when a pane appears.
 const CAPTURE_HISTORY_LINES: usize = 5000;
@@ -218,6 +221,8 @@ pub struct ControlSession {
     status_pending: bool,
     /// The session changed during that request, perhaps too late for it.
     status_stale: bool,
+    /// The focus moved since the last request.
+    status_focus: bool,
     pane_styles: FxHashMap<u32, PaneStyle>,
     completions: Arc<TmuxCompletions>,
 }
@@ -429,6 +434,9 @@ impl ControlSession {
             self.status_due = None;
             self.status_asked = Some(now);
             self.status_pending = true;
+            // tmux starts the line's `#()` commands over for the new pane,
+            // but answers with their old output. Ask once more for the new.
+            self.status_stale |= std::mem::take(&mut self.status_focus);
             self.send(STATUS_BAR, Expect::StatusBar);
             // Pane styles change as quietly as the line, and no more often.
             self.send(PANE_STYLES, Expect::PaneStyles);
@@ -444,8 +452,25 @@ impl ControlSession {
             self.status_stale = true;
             return;
         }
+        self.ask_status_after(STATUS_GAP);
+    }
+
+    /// Another window or pane has the focus, so the line is about that now.
+    fn focus_changed(&mut self) {
+        if !self.synced {
+            return;
+        }
+        self.status_focus = true;
+        if !self.status_pending {
+            self.ask_status_after(FOCUS_GAP);
+        }
+    }
+
+    /// Ask for the status line once `gap` has passed since the last time,
+    /// if that's sooner than planned.
+    fn ask_status_after(&mut self, gap: Duration) {
         let now = Instant::now();
-        let soonest = self.status_asked.map_or(now, |at| now.max(at + STATUS_GAP));
+        let soonest = self.status_asked.map_or(now, |at| now.max(at + gap));
         self.status_due = Some(self.status_due.map_or(soonest, |due| due.min(soonest)));
     }
 
@@ -456,6 +481,9 @@ impl ControlSession {
         self.status_due = interval.map(|interval| Instant::now() + interval);
         if std::mem::take(&mut self.status_stale) {
             self.status_changed();
+        }
+        if self.status_focus {
+            self.ask_status_after(FOCUS_GAP);
         }
     }
 
@@ -572,14 +600,14 @@ impl ControlSession {
                 if let Some(window) = self.window_mut(window) {
                     window.active_pane = Some(pane);
                     self.dirty = true;
-                    self.status_changed();
+                    self.focus_changed();
                 }
             }
             Notification::SessionWindowChanged { session, window } => {
                 if self.session_id.is_none_or(|id| id == session) {
                     self.active_window = Some(window);
                     self.dirty = true;
-                    self.status_changed();
+                    self.focus_changed();
                 }
             }
             Notification::Exit(reason) => return Some(EndReason::Exit(reason)),
@@ -1125,6 +1153,50 @@ mod tests {
             feed(&mut session, b"%window-renamed @0 vim\r\n");
         }
         assert_eq!(session.status_deadline(), Some(asked + STATUS_GAP));
+    }
+
+    #[test]
+    fn the_status_line_follows_the_focus() {
+        for change in [
+            &b"%window-pane-changed @0 %0\r\n"[..],
+            &b"%session-window-changed $0 @1\r\n"[..],
+        ] {
+            let mut session = synced_session();
+            session.take_snapshot();
+            refresh_status(&mut session, "on bottom 0 default", "bash");
+            refresh_status(&mut session, "on bottom 0 default", "bash");
+            assert_eq!(session.status_deadline(), None);
+
+            let asked = session.status_asked.unwrap();
+            feed(&mut session, change);
+            assert!(
+                session.status_deadline().unwrap()
+                    <= asked + FOCUS_GAP.max(asked.elapsed())
+            );
+
+            // Again for the output of its commands, and then it's done.
+            refresh_status(&mut session, "on bottom 0 default", "bash");
+            assert!(session.status_deadline().is_some());
+            refresh_status(&mut session, "on bottom 0 default", "bash");
+            assert_eq!(session.status_deadline(), None);
+        }
+    }
+
+    #[test]
+    fn a_focus_change_during_a_status_request_is_soon_followed() {
+        let mut session = synced_session();
+        refresh_status(&mut session, "on bottom 0 default", "bash");
+        let due = session.status_deadline().unwrap();
+        session.refresh_status(due);
+        feed(&mut session, b"%window-pane-changed @0 %0\r\n");
+        assert_eq!(session.status_deadline(), None);
+        feed(
+            &mut session,
+            b"%begin 5 1 1\r\non bottom 0 default\r\n%end 5 1 1\r\n\
+              %begin 5 2 1\r\n%end 5 2 1\r\n\
+              %begin 5 3 1\r\nbash\r\n%end 5 3 1\r\n",
+        );
+        assert!(session.status_deadline().unwrap() <= due + FOCUS_GAP);
     }
 
     #[test]
