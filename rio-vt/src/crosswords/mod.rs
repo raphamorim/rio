@@ -3144,7 +3144,6 @@ impl<U: EventListener> Crosswords<U> {
         // About half a row of text per row.
         let rows = (end.row.0 - start.row.0).max(0) as usize + 1;
         let mut text = String::with_capacity(rows * (self.grid.columns() / 2 + 1));
-        let mut blank_rows: usize = 0;
         let mut blank_cells: usize = 0;
         let last_col = self.grid.last_column();
 
@@ -3165,10 +3164,8 @@ impl<U: EventListener> Crosswords<U> {
                 blank_cells = 0;
             }
 
-            // The row goes straight into `text`: it writes nothing unless
-            // it has content, and the blank rows before it are put in front
-            // of it then (moving only this row's bytes).
-            let row_start = text.len();
+            // The row goes straight into `text`, which it leaves as it was
+            // unless it has content.
             let had_content = self.append_cells(
                 &mut text,
                 line,
@@ -3178,19 +3175,10 @@ impl<U: EventListener> Crosswords<U> {
             );
 
             if !had_content {
-                // Defer entirely-blank rows; trailing blank rows get dropped.
-                debug_assert_eq!(text.len(), row_start);
-                blank_rows += 1;
+                // A blank row is one line break; trailing ones are trimmed
+                // below.
+                text.push('\n');
                 continue;
-            }
-
-            // From a constant, a slice at a time: no buffer for them.
-            const NEWLINES: &str =
-                "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n";
-            while blank_rows > 0 {
-                let n = blank_rows.min(NEWLINES.len());
-                text.insert_str(row_start, &NEWLINES[..n]);
-                blank_rows -= n;
             }
 
             let cur_wraps = self.grid[line][last_col].wrapline();
@@ -3200,10 +3188,9 @@ impl<U: EventListener> Crosswords<U> {
             }
         }
 
-        // In place: `strip_suffix` + `to_owned` would copy all of it.
-        if text.ends_with('\n') {
-            text.pop();
-        }
+        // Trailing blank rows, and the last row's line break. (No cell
+        // holds a line break, so every trailing one is one of those.)
+        text.truncate(text.trim_end_matches('\n').len());
         if newline {
             text.push('\n');
         }
