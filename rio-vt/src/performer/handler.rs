@@ -21,7 +21,7 @@ use std::fmt::Write;
 
 // https://vt100.net/emu/dec_ansi_parser
 use super::osc;
-use super::parser::{OpenString, Params, ParamsIter, Parser, Perform, StringKind};
+use super::parser::{Params, ParamsIter, Parser, Perform, StringKind};
 
 fn parse_sgr_color(params: &mut impl Iterator<Item = u16>) -> Option<AnsiColor> {
     match params.next() {
@@ -604,7 +604,7 @@ impl Processor {
     /// final byte) the input so far ends in, if it does. See
     /// [`Parser::open_string`].
     #[inline]
-    pub fn open_string(&self) -> Option<OpenString> {
+    pub fn open_string(&self) -> Option<StringKind> {
         self.parser.open_string()
     }
 

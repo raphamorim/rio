@@ -2995,79 +2995,38 @@ mod snapshot_tests {
         assert!(at(&mut p, b"\x1b\\"));
     }
 
-    /// A sequence the one before ended into has taken nothing yet, not
-    /// what the one before took: an ESC after a long string (the start of
-    /// its ST), after text, or a CSI's intermediates after its parameters.
-    #[test]
-    fn a_sequence_another_ended_into_counts_from_nothing() {
-        use crate::performer::parser::{OpenString, StringKind};
-        let apc = [&b"\x1b_G"[..], &[b'A'; 5000], b"\x1b"].concat();
-        for (input, kind) in [
-            (&apc[..], StringKind::Escape),
-            (&b"\x1b]0;title\x07\x1b"[..], StringKind::Escape),
-            (b"text\x1b", StringKind::Escape),
-            (b"\x1b[12;34;56 ", StringKind::Csi),
-        ] {
-            for cut in 1..input.len() {
-                let mut p = Processor::default();
-                let mut t = T::new(10, 3);
-                p.advance(&mut t.term, &input[..cut]);
-                p.advance(&mut t.term, &input[cut..]);
-                assert_eq!(
-                    p.open_string(),
-                    Some(OpenString { kind, len: 0 }),
-                    "{:?} cut at {cut}",
-                    String::from_utf8_lossy(&input[..input.len().min(20)])
-                );
-            }
-        }
-    }
-
     #[test]
     fn every_open_sequence_is_reported() {
-        use crate::performer::parser::{OpenString, StringKind};
+        use crate::performer::parser::StringKind;
         let mut p = Processor::default();
         let mut t = T::new(10, 3);
         let mut at = |p: &mut Processor, bytes: &[u8]| {
             p.advance(&mut t.term, bytes);
             p.open_string()
         };
-        // A CSI before its final byte, counted in its parameters; a
-        // character split isn't a sequence (it ends within three bytes).
-        let csi = |len| {
-            Some(OpenString {
-                kind: StringKind::Csi,
-                len,
-            })
-        };
-        assert_eq!(at(&mut p, b"text\x1b[3"), csi(0));
-        assert_eq!(at(&mut p, b"8;5;"), csi(4));
+        // A CSI before its final byte, in its parameters or intermediates;
+        // a character split isn't a sequence (it ends within three bytes).
+        assert_eq!(at(&mut p, b"text\x1b[3"), Some(StringKind::Csi));
+        assert_eq!(at(&mut p, b"8;5;"), Some(StringKind::Csi));
         assert_eq!(
-            at(&mut p, b" ").map(|o| o.kind),
+            at(&mut p, b" "),
             Some(StringKind::Csi),
             "into its intermediates"
         );
         assert_eq!(at(&mut p, b"q1m\xe7"), None);
         assert!(!p.is_ground());
         assert_eq!(at(&mut p, b"\x95\x8c"), None);
-        // Each kind, counted from its introducer, across reads.
-        let osc = |len| {
-            Some(OpenString {
-                kind: StringKind::Osc,
-                len,
-            })
-        };
-        assert_eq!(at(&mut p, b"\x1b]"), osc(0));
-        assert_eq!(at(&mut p, b"52;c;"), osc(5));
-        assert_eq!(at(&mut p, b"QUJD"), osc(9));
-        assert_eq!(at(&mut p, b"\x07\x1b]2;x"), osc(3), "a new one starts over");
-        assert_eq!(at(&mut p, b"\x1b\\"), None);
+        // Each kind, across reads.
+        assert_eq!(at(&mut p, b"\x1b]"), Some(StringKind::Osc));
+        assert_eq!(at(&mut p, b"52;c;"), Some(StringKind::Osc));
+        assert_eq!(at(&mut p, b"\x07\x1b]2;x"), Some(StringKind::Osc));
+        assert_eq!(at(&mut p, b"\x07\x1b"), Some(StringKind::Escape));
+        assert_eq!(at(&mut p, b"\\"), None);
         let mut kind = |p: &mut Processor, bytes: &[u8]| {
             p.advance(&mut t.term, bytes);
-            p.open_string().map(|o| o.kind)
+            p.open_string()
         };
         assert_eq!(kind(&mut p, b"\x1bPq#0~~"), Some(StringKind::Dcs));
-        assert_eq!(p.open_string().unwrap().len, 4);
         assert_eq!(
             kind(&mut p, b"\x1b\\\x1bP1<x"),
             Some(StringKind::IgnoredDcs)
@@ -3122,13 +3081,13 @@ mod snapshot_tests {
             let mut p = Processor::default();
             let mut t = T::new(10, 3);
             p.advance(&mut t.term, intro);
-            let kind = p.open_string().unwrap().kind;
+            let kind = p.open_string().unwrap();
             // The truth: an ESC, CAN or SUB ends it before itself; else
             // where the parser gets between sequences.
             let mut truth = None;
             let mut kinds = Vec::new();
             for (i, &b) in body.iter().enumerate() {
-                kinds.push(p.open_string().map(|o| o.kind));
+                kinds.push(p.open_string());
                 if matches!(b, 0x18 | 0x1A | 0x1B) {
                     truth = Some(i);
                     break;
@@ -3193,8 +3152,7 @@ mod snapshot_tests {
                 p.advance(&mut t.term, &filler.repeat(1000));
             }
             assert!(!p.is_ground());
-            let o = p.open_string().unwrap();
-            assert!(o.len >= 999_000, "{open:?} {}", o.len);
+            assert_eq!(p.open_string(), Some(kind), "{open:?}");
             assert_eq!(p.abort_string(&mut t.term), Some(kind));
             assert!(p.is_ground());
             let after = [rest, b"after"].concat();
@@ -3250,7 +3208,7 @@ mod snapshot_tests {
             let mut p = Processor::default();
             let mut t = T::new(10, 3);
             p.advance(&mut t.term, open);
-            let kind = p.open_string().unwrap().kind;
+            let kind = p.open_string().unwrap();
             let end = kind.end(rest).unwrap();
             p.advance(&mut t.term, &rest[..end]);
             // Ended by a byte of its own, or still in it before the one

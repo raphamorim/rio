@@ -127,16 +127,9 @@ impl Rng {
     }
 }
 
-/// The events, the state at the end, and the sequence open after each
-/// read (`open_string`, which a checkpoint goes by).
-fn run(
-    input: &[u8],
-    cuts: &[usize],
-    reference: bool,
-) -> (Vec<Ev>, State, Vec<Option<OpenString>>) {
+fn run(input: &[u8], cuts: &[usize], reference: bool) -> (Vec<Ev>, State) {
     let mut parser = Parser::new();
     let mut rec = Recorder::default();
-    let mut open = Vec::new();
     let mut start = 0;
     for &end in cuts.iter().chain(std::iter::once(&input.len())) {
         let slice = &input[start..end];
@@ -145,10 +138,9 @@ fn run(
         } else {
             parser.advance(&mut rec, slice);
         }
-        open.push(parser.open_string());
         start = end;
     }
-    (rec.0, parser.state, open)
+    (rec.0, parser.state)
 }
 
 fn random_cuts(rng: &mut Rng, len: usize) -> Vec<usize> {
@@ -173,14 +165,12 @@ fn assert_equivalent(input: &[u8], cuts: &[usize]) {
             .position(|(a, b)| a != b)
             .unwrap_or(fast.0.len().min(reference.0.len()));
         panic!(
-            "divergence at event {first}\ninput {:?}\ncuts {cuts:?}\nfast {:?}\nref  {:?}\nstates {:?} vs {:?}\nopen {:?} vs {:?}",
+            "divergence at event {first}\ninput {:?}\ncuts {cuts:?}\nfast {:?}\nref  {:?}\nstates {:?} vs {:?}",
             String::from_utf8_lossy(input),
             &fast.0[first.saturating_sub(2)..(first + 3).min(fast.0.len())],
             &reference.0[first.saturating_sub(2)..(first + 3).min(reference.0.len())],
             fast.1,
             reference.1,
-            fast.2,
-            reference.2,
         );
     }
 }

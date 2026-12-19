@@ -48,9 +48,6 @@ pub struct Parser {
     /// to fit the largest non-ASCII ground-state chunk seen so far; empty
     /// in steady state when sessions are pure ASCII.
     decode_buf: Vec<u32>,
-    /// Bytes the parser has taken in the state it is in (see
-    /// [`Parser::open_string`]): a string's since its introducer.
-    string_len: usize,
 }
 
 /// A kind of sequence the input can stay inside for any length of it:
@@ -184,16 +181,6 @@ impl StringKind {
             Self::EscapeIntermediates => State::EscapeIntermediate,
         }
     }
-}
-
-/// The string the parser is in the middle of.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct OpenString {
-    pub kind: StringKind,
-    /// Bytes it has taken: a string's since its introducer; a control or
-    /// escape sequence's in the part it is in (its parameters, the C0
-    /// controls after its ESC), which is where one runs on.
-    pub len: usize,
 }
 
 /// OSC accumulator with a fixed-size inline buffer and a heap fallback.
@@ -334,12 +321,11 @@ impl Parser {
     /// (OSC, DCS, APC, SOS or PM), or a control or escape sequence before
     /// its final byte ([`StringKind`]), any of which input can stay inside
     /// for any length of it. Not half a UTF-8 character, which ends within
-    /// three bytes.
-    pub fn open_string(&self) -> Option<OpenString> {
-        Some(OpenString {
-            kind: StringKind::of(self.state)?,
-            len: self.string_len,
-        })
+    /// three bytes. (How long it has been open is the caller's to count:
+    /// the input since [`is_ground`](Self::is_ground) last held.)
+    #[inline]
+    pub fn open_string(&self) -> Option<StringKind> {
+        StringKind::of(self.state)
     }
 
     /// Drop the sequence the parser is in ([`open_string`](Self::open_string))
@@ -348,11 +334,10 @@ impl Parser {
     /// the performer's. The rest of it, still to come, is the caller's to
     /// skip ([`StringKind::rest`]): parsed from here it is text.
     pub fn abort_string(&mut self) -> Option<StringKind> {
-        let kind = self.open_string()?.kind;
+        let kind = self.open_string()?;
         self.osc_raw.clear();
         self.osc_num_params = 0;
         self.reset_params();
-        self.string_len = 0;
         self.state = State::Ground;
         Some(kind)
     }
@@ -381,122 +366,32 @@ impl Parser {
 
         while i != bytes.len() {
             match self.state {
-                State::Ground => {
-                    let start = i;
-                    i += self.advance_ground_fused(performer, &bytes[i..]);
-                    // Left in a sequence: what it has taken, as the arm
-                    // below counts it. (A string or DCS, nothing: the fast
-                    // path stops as one begins.)
-                    match self.state {
-                        State::Ground => {}
-                        State::CsiEntry
-                        | State::CsiParam
-                        | State::CsiIntermediate
-                        | State::CsiIgnore
-                        | State::Escape
-                        | State::EscapeIntermediate => {
-                            let esc = start + self.string_len;
-                            self.string_len = self.taken_inline(&bytes[esc..i]);
-                        }
-                        _ => self.string_len = 0,
-                    }
-                }
+                State::Ground => i += self.advance_ground_fused(performer, &bytes[i..]),
                 State::CsiParam => {
-                    i += self.advance_csi_param_run(performer, &bytes[i..]);
+                    i += self.advance_csi_param_run(performer, &bytes[i..])
                 }
                 State::OscString => {
-                    let n = self.advance_osc_string_run(performer, &bytes[i..]);
-                    self.count_string(State::OscString, n);
-                    i += n;
+                    i += self.advance_osc_string_run(performer, &bytes[i..])
                 }
                 State::ApcString => {
-                    let n = self.advance_apc_string_run(performer, &bytes[i..]);
-                    self.count_string(State::ApcString, n);
-                    i += n;
+                    i += self.advance_apc_string_run(performer, &bytes[i..])
                 }
                 State::SosString => {
-                    let n = self.advance_sos_string_run(performer, &bytes[i..]);
-                    self.count_string(State::SosString, n);
-                    i += n;
+                    i += self.advance_sos_string_run(performer, &bytes[i..])
                 }
                 State::PmString => {
-                    let n = self.advance_pm_string_run(performer, &bytes[i..]);
-                    self.count_string(State::PmString, n);
-                    i += n;
+                    i += self.advance_pm_string_run(performer, &bytes[i..])
                 }
                 State::DcsPassthrough => {
-                    let n = self.advance_dcs_passthrough_run(performer, &bytes[i..]);
-                    self.count_string(State::DcsPassthrough, n);
-                    i += n;
+                    i += self.advance_dcs_passthrough_run(performer, &bytes[i..])
                 }
-                was => {
+                _ => {
                     // Inlining it results in worse codegen.
                     let byte = bytes[i];
                     self.change_state(performer, byte);
                     i += 1;
-                    // Every state begins here, a string from its introducer.
-                    if self.state == was {
-                        self.string_len += 1;
-                    } else {
-                        self.string_len = 0;
-                    }
                 }
             }
-        }
-    }
-
-    /// The bytes a sequence the fast path began at `bytes[0]` (an ESC) and
-    /// left open after them has taken in the state it is in, as `advance`
-    /// counts them: one for each byte that kept the state, none for the
-    /// one that entered it.
-    #[cold]
-    fn taken_inline(&self, bytes: &[u8]) -> usize {
-        match self.state {
-            // From where the state began, after the `[`: a parameter's
-            // first byte (or a private marker's), an intermediate's.
-            // (Before that, C0 controls keep `CsiEntry`.)
-            State::CsiEntry | State::CsiParam | State::CsiIntermediate => {
-                let open = bytes.iter().position(|&b| b == b'[').map_or(0, |p| p + 1);
-                let after = &bytes[open..];
-                let entered = match self.state {
-                    State::CsiEntry => return after.len(),
-                    State::CsiParam => {
-                        after.iter().position(|b| (b'0'..=b'?').contains(b))
-                    }
-                    _ => after.iter().position(|b| (0x20..=0x2F).contains(b)),
-                };
-                entered.map_or(0, |e| after.len() - e - 1)
-            }
-            // Where the input ran out after an ESC: as the generic loop
-            // would have counted, on a parser of its own acting on nothing.
-            State::Escape | State::EscapeIntermediate | State::CsiIgnore => {
-                struct Inert;
-                impl Perform for Inert {}
-                let mut parser = Parser {
-                    state: State::Escape,
-                    ..Parser::default()
-                };
-                let mut len = 0;
-                for &b in &bytes[1..] {
-                    let was = parser.state;
-                    parser.change_state(&mut Inert, b);
-                    len = if parser.state == was { len + 1 } else { 0 };
-                }
-                len
-            }
-            _ => 0,
-        }
-    }
-
-    /// `n` more bytes of input, taken in string state `state`: counted if
-    /// they didn't end it; if they did, the last one began the state the
-    /// parser is in now (an ESC, the ST's), which has taken none yet.
-    #[inline(always)]
-    fn count_string(&mut self, state: State, n: usize) {
-        if self.state == state {
-            self.string_len += n;
-        } else {
-            self.string_len = 0;
         }
     }
 
@@ -514,39 +409,24 @@ impl Parser {
                     i += self.advance_csi_param_run(performer, &bytes[i..])
                 }
                 State::OscString => {
-                    let n = self.advance_osc_string_run(performer, &bytes[i..]);
-                    self.count_string(State::OscString, n);
-                    i += n;
+                    i += self.advance_osc_string_run(performer, &bytes[i..])
                 }
                 State::ApcString => {
-                    let n = self.advance_apc_string_run(performer, &bytes[i..]);
-                    self.count_string(State::ApcString, n);
-                    i += n;
+                    i += self.advance_apc_string_run(performer, &bytes[i..])
                 }
                 State::SosString => {
-                    let n = self.advance_sos_string_run(performer, &bytes[i..]);
-                    self.count_string(State::SosString, n);
-                    i += n;
+                    i += self.advance_sos_string_run(performer, &bytes[i..])
                 }
                 State::PmString => {
-                    let n = self.advance_pm_string_run(performer, &bytes[i..]);
-                    self.count_string(State::PmString, n);
-                    i += n;
+                    i += self.advance_pm_string_run(performer, &bytes[i..])
                 }
                 State::DcsPassthrough => {
-                    let n = self.advance_dcs_passthrough_run(performer, &bytes[i..]);
-                    self.count_string(State::DcsPassthrough, n);
-                    i += n;
+                    i += self.advance_dcs_passthrough_run(performer, &bytes[i..])
                 }
-                was => {
+                _ => {
                     let byte = bytes[i];
                     self.change_state(performer, byte);
                     i += 1;
-                    if self.state == was {
-                        self.string_len += 1;
-                    } else {
-                        self.string_len = 0;
-                    }
                 }
             }
         }
@@ -575,9 +455,6 @@ impl Parser {
 
             let byte = bytes[i];
             if byte == 0x1B {
-                // Where it began, until `advance` counts what it took if it
-                // is left open (see `open_string`).
-                self.string_len = i;
                 self.reset_params();
                 if bytes.get(i + 1) == Some(&b'[') {
                     self.state = State::CsiEntry;
@@ -755,15 +632,11 @@ impl Parser {
                     self.advance_csi_param(performer, byte);
                     i += 1;
                     if self.state != State::CsiParam {
-                        // That byte began the state it is in now.
-                        self.string_len = 0;
-                        return i;
+                        break;
                     }
                 }
             }
         }
-        // Still in it, the input run out: counted (see `open_string`).
-        self.string_len += i;
         i
     }
 
@@ -1401,7 +1274,6 @@ impl Parser {
         // If the next character is ESC, just process it and short-circuit.
         if plain_chars == 0 {
             self.state = State::Escape;
-            self.string_len = 0;
             self.reset_params();
             return 1;
         }
@@ -1433,7 +1305,6 @@ impl Parser {
 
         if has_trailing_esc {
             self.state = State::Escape;
-            self.string_len = 0;
             self.reset_params();
             plain_chars + 1
         } else {
