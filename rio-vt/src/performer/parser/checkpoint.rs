@@ -35,8 +35,9 @@ pub enum StringKind {
 impl StringKind {
     /// Where the rest of a sequence of this kind, open before `bytes`,
     /// ends in them, as the parser ends it: `Some(i)` when `bytes[i..]` is
-    /// what follows. A BEL (OSC, APC, SOS, PM), an 8-bit ST (a DCS) or a
-    /// final byte is part of it; an ESC, CAN or SUB ends it and is parsed
+    /// what follows. A BEL (OSC, APC, SOS, PM) or a final byte is part of
+    /// it (not an 8-bit ST: a string's payload is UTF-8, which a C1 control
+    /// would cut short); an ESC, CAN or SUB ends it and is parsed
     /// after it. A final byte that begins another sequence (an ESC's `[`,
     /// a DCS header's) goes on into it. None: it goes on past `bytes`
     /// (see [`rest`](Self::rest) for what it is there). Skipping a control
@@ -58,7 +59,6 @@ impl StringKind {
                 .find_map(|(i, &b)| match (self, b) {
                     (_, 0x18 | 0x1A | 0x1B) => Some(i),
                     (Self::Osc | Self::Apc | Self::Sos | Self::Pm, 0x07) => Some(i + 1),
-                    (Self::Dcs, 0x9C) => Some(i + 1),
                     _ => None,
                 })
                 .ok_or(self);

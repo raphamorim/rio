@@ -3133,7 +3133,7 @@ mod snapshot_tests {
             ),
             (
                 b"\x1bP",
-                b"1;1$q;x\x9c",
+                b"1;1$q;x\x1b\\",
                 crate::performer::parser::StringKind::DcsParams,
             ),
             (
@@ -3157,7 +3157,11 @@ mod snapshot_tests {
             assert!(p.is_ground());
             let after = [rest, b"after"].concat();
             let end = kind.end(&after).unwrap();
-            assert_eq!(&after[end..], b"after", "{open:?}");
+            // (The ST that ends a DCS is parsed after it.)
+            let shown = after[end..]
+                .strip_prefix(b"\x1b\\")
+                .unwrap_or(&after[end..]);
+            assert_eq!(shown, b"after", "{open:?}");
             p.advance(&mut t.term, &after[end..]);
             let text = t.term.format(FormatOptions::plain());
             assert!(text.ends_with("after"), "{open:?} {text:?}");
@@ -3184,6 +3188,58 @@ mod snapshot_tests {
         assert_eq!(t.term.graphics.sixel_shared_palette, shared);
     }
 
+    /// A DCS carries UTF-8 whole: its bytes from 0x80 up are payload, an
+    /// 8-bit ST (0x9C, the second byte of "Ü") among them, and it ends
+    /// at ESC \\ only, with what follows parsed as text.
+    #[test]
+    fn a_dcs_keeps_its_utf8() {
+        use crate::performer::parser::{Parser, Perform};
+        #[derive(Default)]
+        struct Puts(Vec<u8>, usize);
+        impl Perform for Puts {
+            fn put(&mut self, byte: u8) {
+                self.0.push(byte);
+            }
+            fn put_slice(&mut self, bytes: &[u8]) {
+                self.0.extend_from_slice(bytes);
+            }
+            fn unhook(&mut self) {
+                self.1 += 1;
+            }
+        }
+        let payload = "\u{dc}ber \u{e9}t\u{e9} \u{1f600}";
+        let input = format!("\x1bP1000p{payload}\x1b\\after");
+        for cut in 0..input.len() {
+            let mut p = Parser::new();
+            let mut d = Puts::default();
+            p.advance(&mut d, &input.as_bytes()[..cut]);
+            p.advance(&mut d, &input.as_bytes()[cut..]);
+            assert_eq!(d.0, payload.as_bytes(), "cut at {cut}");
+            assert_eq!(d.1, 1, "cut at {cut}");
+        }
+        // And the terminal goes on with the text after it.
+        let mut t = T::new(20, 2);
+        t.feed(input.as_bytes());
+        assert_eq!(t.text().trim_end(), "after");
+    }
+
+    /// CAN or SUB cancels an OSC: nothing is dispatched (here, no title),
+    /// and the parser is back between sequences.
+    #[test]
+    fn can_or_sub_cancels_an_osc() {
+        for cancel in ["\x18", "\x1a"] {
+            let mut t = T::new(20, 2);
+            t.feed(b"\x1b]2;kept\x07");
+            t.feed(format!("\x1b]2;dropped{cancel}x").as_bytes());
+            assert_eq!(t.term.title, "kept", "{cancel:?}");
+            assert!(t.parser.is_ground());
+            assert_eq!(t.text().trim_end(), "x");
+            // The next OSC starts afresh.
+            t.feed(b"\x1b]2;next\x07");
+            assert_eq!(t.term.title, "next");
+        }
+    }
+
     #[test]
     fn a_string_ends_where_the_parser_ends_it() {
         use crate::performer::parser::StringKind::*;
@@ -3191,8 +3247,9 @@ mod snapshot_tests {
             assert_eq!(kind.end(b"ab\x07cd"), Some(3), "{kind:?}");
             assert_eq!(kind.end(b"ab\x9ccd"), None, "{kind:?}");
         }
-        assert_eq!(Dcs.end(b"ab\x07\x9ccd"), Some(4));
-        assert_eq!(IgnoredDcs.end(b"ab\x07\x9ccd"), None);
+        for kind in [Dcs, IgnoredDcs] {
+            assert_eq!(kind.end(b"ab\x07\x9ccd"), None, "{kind:?}");
+        }
         for kind in [Osc, Dcs, IgnoredDcs, Apc, Sos, Pm] {
             for end in [0x18u8, 0x1A, 0x1B] {
                 assert_eq!(kind.end(&[b'a', end, b'b']), Some(1), "{kind:?} {end}");
@@ -3201,7 +3258,7 @@ mod snapshot_tests {
         // And the parser agrees: what follows is parsed the same either way.
         for (open, rest) in [
             (&b"\x1b]2;"[..], &b"t\x07x"[..]),
-            (b"\x1bPq", b"#0\x07~\x9cx"),
+            (b"\x1bPq", b"#0\x07~\x9c\x18x"),
             (b"\x1bP1<", b"\x9c\x07\x1b[1mx"),
             (b"\x1b_G", b"\x9cx\x18y"),
         ] {

@@ -628,7 +628,10 @@ impl Parser {
     #[inline(always)]
     fn advance_dcs_passthrough<P: Perform>(&mut self, performer: &mut P, byte: u8) {
         match byte {
-            0x00..=0x17 | 0x19 | 0x1C..=0x7E => performer.put(byte),
+            // Bytes from 0x80 up are payload, 0x9C (8-bit ST) included: a
+            // DCS carries UTF-8 ("Ü" is C3 9C), which C1 controls would cut
+            // short. It ends with ESC \ (7-bit ST), or CAN or SUB.
+            0x00..=0x17 | 0x19 | 0x1C..=0x7E | 0x80..=0xFF => performer.put(byte),
             0x18 | 0x1A => {
                 performer.unhook();
                 performer.execute(byte);
@@ -640,11 +643,6 @@ impl Parser {
                 self.state = State::Escape
             }
             0x7F => (),
-            0x9C => {
-                performer.unhook();
-                self.state = State::Ground
-            }
-            _ => (),
         }
     }
 
@@ -826,7 +824,9 @@ impl Parser {
                 self.state = State::Ground
             }
             0x18 | 0x1A => {
-                self.osc_end(performer, byte);
+                // Cancelled: nothing is dispatched.
+                self.osc_raw.clear();
+                self.osc_num_params = 0;
                 performer.execute(byte);
                 self.state = State::Ground
             }
@@ -1555,9 +1555,8 @@ fn find_string_c0(bytes: &[u8]) -> usize {
 }
 
 /// First index whose byte ends a DCS passthrough run. The put class is
-/// `0x00..=0x17 | 0x19 | 0x1C..=0x7E`; everything else (CAN, SUB, ESC,
-/// DEL, and all bytes above 0x7E) is a terminator or ignored and goes
-/// through the per-byte state machine.
+/// everything but CAN, SUB, ESC and DEL, which end the string or are
+/// ignored and go through the per-byte state machine.
 fn find_dcs_boundary(bytes: &[u8]) -> usize {
     const LO: u64 = 0x0101_0101_0101_0101;
     const HI: u64 = 0x8080_8080_8080_8080;
@@ -1574,17 +1573,16 @@ fn find_dcs_boundary(bytes: &[u8]) -> usize {
     let len = bytes.len();
     while i + 8 <= len {
         let w = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
-        let ge80 = w & HI;
         let x = w ^ (LO * 0x7F);
         let eq7f = x.wrapping_sub(LO) & !x & HI;
-        let stop = ge80 | eq7f | eq(w, 0x18) | eq(w, 0x1A) | eq(w, 0x1B);
+        let stop = eq7f | eq(w, 0x18) | eq(w, 0x1A) | eq(w, 0x1B);
         if stop != 0 {
             return i + (stop.trailing_zeros() as usize) / 8;
         }
         i += 8;
     }
     while i < len {
-        if matches!(bytes[i], 0x18 | 0x1A | 0x1B | 0x7F) || bytes[i] >= 0x80 {
+        if matches!(bytes[i], 0x18 | 0x1A | 0x1B | 0x7F) {
             return i;
         }
         i += 1;
@@ -2637,13 +2635,14 @@ mod tests {
 
     #[test]
     fn dcs_reset() {
-        const INPUT: &[u8] = b"\x1b[3;1\x1bP1$tx\x9c";
+        const INPUT: &[u8] = b"\x1b[3;1\x1bP1$tx\x1b\\";
         let mut dispatcher = Dispatcher::default();
         let mut parser = Parser::default();
 
         parser.advance(&mut dispatcher, INPUT);
 
-        assert_eq!(dispatcher.dispatched.len(), 3);
+        // (The ST's `\` is an escape of its own.)
+        assert_eq!(dispatcher.dispatched.len(), 4);
         match &dispatcher.dispatched[0] {
             Sequence::DcsHook(params, intermediates, ignore, _) => {
                 assert_eq!(intermediates, b"$");
@@ -2658,13 +2657,14 @@ mod tests {
 
     #[test]
     fn parse_dcs() {
-        const INPUT: &[u8] = b"\x1bP0;1|17/ab\x9c";
+        const INPUT: &[u8] = b"\x1bP0;1|17/ab\x1b\\";
         let mut dispatcher = Dispatcher::default();
         let mut parser = Parser::default();
 
         parser.advance(&mut dispatcher, INPUT);
 
-        assert_eq!(dispatcher.dispatched.len(), 7);
+        // (The ST's `\` is an escape of its own.)
+        assert_eq!(dispatcher.dispatched.len(), 8);
         match &dispatcher.dispatched[0] {
             Sequence::DcsHook(params, _, _, c) => {
                 assert_eq!(params, &[[0], [1]]);
