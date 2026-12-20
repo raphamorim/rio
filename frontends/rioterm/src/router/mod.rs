@@ -796,6 +796,11 @@ pub struct RouteWindow<'a> {
     pub needs_render_after_occlusion: bool,
     #[cfg(target_os = "windows")]
     pub initial_frame_rendered: bool,
+    /// Normal Windows windows start hidden and are shown after their
+    /// first frame. The quake window is shown by its toggle handler, so
+    /// its first frame only removes the cloak.
+    #[cfg(target_os = "windows")]
+    pub show_after_initial_frame: bool,
     pub render_timestamp: Instant,
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub vblank_interval: Duration,
@@ -980,6 +985,14 @@ impl<'a> RouteWindow<'a> {
         screen.renderer.is_window_focused = is_focused;
         screen.context_manager.set_window_focus(is_focused);
 
+        #[cfg(target_os = "windows")]
+        {
+            // Windows does not paint hidden windows on its own. Ask
+            // rio-window for the one initial redraw it delivers while
+            // hidden so the first frame is ready before the formal show.
+            winit_window.request_redraw();
+        }
+
         Self {
             vblank_interval: monitor_vblank_interval,
             render_timestamp: Instant::now(),
@@ -990,6 +1003,8 @@ impl<'a> RouteWindow<'a> {
             needs_render_after_occlusion: false,
             #[cfg(target_os = "windows")]
             initial_frame_rendered: false,
+            #[cfg(target_os = "windows")]
+            show_after_initial_frame: !quake,
             winit_window,
             screen,
         }

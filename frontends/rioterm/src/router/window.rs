@@ -145,9 +145,20 @@ pub fn create_window_builder(
     #[cfg(target_os = "windows")]
     {
         use rio_window::platform::windows::WindowAttributesExtWindows;
-        // On windows cloak (hide) the window initially, we later reveal it after the first draw.
-        // This is a workaround to hide the "white flash" that occurs during application startup.
-        window_builder = window_builder.with_cloaked(true);
+        if quake {
+            // The quake window is shown explicitly by the toggle handler.
+            // Keep it cloaked until its first frame is ready so toggling it
+            // does not expose the blank native surface.
+            window_builder = window_builder.with_cloaked(true);
+        } else {
+            // Start hidden rather than cloaked. A cloaked window has
+            // already been shown as far as DWM is concerned, so uncloaking
+            // it after the first draw skips the system open animation.
+            // rio-window delivers one redraw while hidden; the application
+            // then shows and focuses the window with its first frame ready,
+            // avoiding both the lost animation and the startup white flash.
+            window_builder = window_builder.with_visible(false);
+        }
     }
 
     // The quake window ignores `window.mode`: a fullscreen or

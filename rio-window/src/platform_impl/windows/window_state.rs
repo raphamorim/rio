@@ -361,30 +361,42 @@ impl WindowFlags {
             }
         }
 
-        if diff.contains(WindowFlags::MAXIMIZED) || new.contains(WindowFlags::MAXIMIZED) {
-            unsafe {
-                ShowWindow(
-                    window,
-                    match new.contains(WindowFlags::MAXIMIZED) {
-                        true => SW_MAXIMIZE,
-                        false => SW_RESTORE,
-                    },
-                );
+        // Only drive the show state of a window that is meant to be
+        // visible. Calling ShowWindow for a hidden window (for example
+        // one created maximized but not yet shown) would briefly expose
+        // it and consume the system open animation before the formal
+        // show. The style flags applied below still record the requested
+        // state, which takes effect when the window becomes visible.
+        if new.contains(WindowFlags::VISIBLE) {
+            if diff.contains(WindowFlags::MAXIMIZED)
+                || new.contains(WindowFlags::MAXIMIZED)
+            {
+                unsafe {
+                    ShowWindow(
+                        window,
+                        match new.contains(WindowFlags::MAXIMIZED) {
+                            true => SW_MAXIMIZE,
+                            false => SW_RESTORE,
+                        },
+                    );
+                }
+            }
+
+            // Minimize operations should execute after maximize for proper window animations
+            if diff.contains(WindowFlags::MINIMIZED) {
+                unsafe {
+                    ShowWindow(
+                        window,
+                        match new.contains(WindowFlags::MINIMIZED) {
+                            true => SW_MINIMIZE,
+                            false => SW_RESTORE,
+                        },
+                    );
+                }
             }
         }
 
-        // Minimize operations should execute after maximize for proper window animations
         if diff.contains(WindowFlags::MINIMIZED) {
-            unsafe {
-                ShowWindow(
-                    window,
-                    match new.contains(WindowFlags::MINIMIZED) {
-                        true => SW_MINIMIZE,
-                        false => SW_RESTORE,
-                    },
-                );
-            }
-
             diff.remove(WindowFlags::MINIMIZED);
         }
 

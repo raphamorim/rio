@@ -1294,7 +1294,10 @@ impl InitData<'_> {
         unsafe { ImeContext::set_ime_allowed(window, false) };
 
         let vsync_state = self.event_loop.vsync_state.clone();
-        let redraw_pending = vsync_state.register_window(window);
+        // A window created hidden still needs one redraw so it can
+        // render its first frame before being shown.
+        let redraw_pending =
+            vsync_state.register_window(window, !self.attributes.visible);
 
         Window {
             window: SyncWindowHandle(window),
