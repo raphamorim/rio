@@ -88,7 +88,7 @@ impl StringKind {
     }
 
     /// One that runs until a terminator.
-    fn is_string(self) -> bool {
+    pub(super) fn is_string(self) -> bool {
         matches!(
             self,
             Self::Osc | Self::Dcs | Self::IgnoredDcs | Self::Apc | Self::Sos | Self::Pm
@@ -156,6 +156,12 @@ impl Parser {
     #[inline]
     pub fn open_string(&self) -> Option<StringKind> {
         StringKind::of(self.state)
+    }
+
+    /// The bytes of a UTF-8 character the input so far ends inside.
+    #[inline]
+    pub(crate) fn partial_utf8(&self) -> &[u8] {
+        &self.partial_utf8[..self.partial_utf8_len]
     }
 
     /// Drop the sequence the parser is in ([`open_string`](Self::open_string))

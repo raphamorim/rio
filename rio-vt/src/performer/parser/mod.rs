@@ -18,9 +18,11 @@
 use std::str;
 
 mod checkpoint;
+mod continuation;
 mod params;
 
 pub use checkpoint::StringKind;
+pub(crate) use continuation::Continuation;
 pub use params::{Params, ParamsIter};
 
 const MAX_INTERMEDIATES: usize = 4;

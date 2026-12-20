@@ -30,8 +30,9 @@
 //!
 //! Not carried: palette changes (OSC 4/10/11/12; the client keeps its
 //! theme) unless [`FormatOptions::palette`] asks for them,
-//! the title stack, images, and a half-parsed escape sequence (that is the
-//! parser's, not the terminal's). Cells never written stay so: the
+//! the title stack, images, and what is the parser's: a half-read escape
+//! sequence (`Processor::continuation`) and the character REP repeats
+//! (`Processor::preceding_char`). Cells never written stay so: the
 //! client's cursor steps over them, and a link around them stays one
 //! link. A tab's `\t` (kept where it started, so
 //! copying text gives the tab back) is written as a blank: written raw it
@@ -3397,6 +3398,121 @@ mod snapshot_tests {
         assert!(points >= 60, "{points}");
     }
 
+    /// A terminal taken over from `a`, wherever its input is.
+    fn take_over(a: &T, opts: FormatOptions) -> T {
+        let mut b = T::new(a.term.columns(), a.term.screen_lines());
+        b.term.graphics.cell_width = a.term.graphics.cell_width;
+        b.term.graphics.cell_height = a.term.graphics.cell_height;
+        b.feed(a.term.format(opts).as_bytes());
+        b.parser.set_preceding_char(a.parser.preceding_char());
+        b.term
+            .set_sixel_palette(a.term.sixel_palette().map(<[_]>::to_vec));
+        b.parser.track_continuation(4096);
+        b.feed(&a.parser.continuation().unwrap());
+        b
+    }
+
+    /// And anywhere else, with what it is inside of: at every byte of
+    /// every kind of sequence.
+    #[test]
+    fn checkpoints_anywhere_resume_exactly() {
+        let input: &[u8] = b"one\r\n\x1b[1;3\r1mred\x1b[0m\x1b\x08(0lqk\x1b(B \
+            \x1b]2;a title\x07\x1b]8;id=x;http://a\x1b\\link\x1b]8;;\x1b\\\r\n\
+            \xe7\x95\x8c \xf0\x9f\x98\x80 e\xcc\x81 \x1b[?2004h\x1b[4 q\x1b[38:2::1:2:3mx\
+            \x1bP+q544e\x1b\\\x1b_Ga=q,i=1;AAAA\x1b\\\x1b^pm\x1b\\\x1bXsos\x1b\\\
+            \x1bPq#1;2;100;0;0#1~-~\x1b\\\x1bP1q#1~~\x1b\\\x1bP1<bad\x1b\\\
+            \x1b]2;dropped\x18\x1b[12\x1a\x1b]4;3;#aabbcc\x1b\\\x1b[3btail";
+        let opts = FormatOptions::snapshot().with_palette(true);
+        let new = || {
+            let mut t = T::new(20, 6);
+            t.term.graphics.cell_width = 8.0;
+            t.term.graphics.cell_height = 16.0;
+            t.parser.track_continuation(4096);
+            t
+        };
+        let mut whole = new();
+        whole.feed(input);
+        for cut in 0..=input.len() {
+            let mut a = new();
+            a.feed(&input[..cut]);
+            let mut b = take_over(&a, opts);
+            assert_eq!(a.parser.open_string(), b.parser.open_string(), "cut {cut}");
+            assert_eq!(
+                a.parser.continuation(),
+                b.parser.continuation(),
+                "cut {cut}"
+            );
+            // What was taken over is the terminal as it was.
+            assert_eq!(a.term.format(opts), b.term.format(opts), "cut {cut}");
+            b.feed(&input[cut..]);
+            assert_eq!(whole.cursor(), b.cursor(), "cut {cut}");
+            assert_eq!(whole.term.format(opts), b.term.format(opts), "cut {cut}");
+            assert_eq!(
+                whole.term.sixel_palette(),
+                b.term.sixel_palette(),
+                "cut {cut}"
+            );
+        }
+    }
+
+    /// The continuation is the same however the input was read, and holds
+    /// only what is still to act on.
+    #[test]
+    fn a_continuation_is_what_is_unfinished() {
+        for (input, want) in [
+            (&b"text\x1b[1mbold"[..], &b""[..]),
+            (b"a\x1b", b"\x1b"),
+            (b"\x1b[0mx\x1b[38;5", b"\x1b[38;5"),
+            // Acted on already: a line feed and a bell.
+            (b"\x1b[1\n;\x072", b"\x1b[1;2"),
+            (b"\x1b\r(", b"\x1b("),
+            // One sequence cut off by another.
+            (b"\x1b]2;title\x1b[3", b"\x1b[3"),
+            (b"\x1b]2;ti\xc3\x9ctle", b"\x1b]2;ti\xc3\x9ctle"),
+            (b"\x1bP1;2q#0~\r\n~", b"\x1bP1;2q#0~\r\n~"),
+            (b"\x1b_Ga=t;AA", b"\x1b_Ga=t;AA"),
+            (b"x\xf0\x9f\x98", b"\xf0\x9f\x98"),
+        ] {
+            for size in 1..=input.len() {
+                let mut t = T::new(20, 3);
+                t.parser.track_continuation(64);
+                input.chunks(size).for_each(|read| {
+                    t.feed(read);
+                });
+                let got = t.parser.continuation().unwrap();
+                assert_eq!(got, want, "{input:?} in reads of {size}");
+            }
+        }
+    }
+
+    /// A sequence longer than what is kept has none, and the next one
+    /// does. Nor has one already begun when the keeping starts, or any
+    /// without it.
+    #[test]
+    fn a_continuation_has_a_limit() {
+        let mut t = T::new(20, 3);
+        t.feed(b"\x1b]2;a");
+        assert_eq!(t.parser.continuation(), None);
+        t.parser.track_continuation(8);
+        t.feed(b"b");
+        assert_eq!(t.parser.continuation(), None);
+        t.feed(b"\x07\x1b]2;abcd");
+        assert_eq!(t.parser.continuation().unwrap(), b"\x1b]2;abcd");
+        t.feed(b"e");
+        assert_eq!(t.parser.continuation(), None);
+        t.feed(b"f");
+        assert_eq!(t.parser.continuation(), None);
+        t.feed(b"\x1b");
+        assert_eq!(t.parser.continuation().unwrap(), b"\x1b");
+        t.feed(b"\\");
+        assert_eq!(t.term.title, "abcdef");
+        assert_eq!(t.parser.continuation().unwrap(), b"");
+        // Dropped, it is over.
+        t.feed(b"\x1b]2;gh");
+        t.parser.abort_string(&mut t.term);
+        assert_eq!(t.parser.continuation().unwrap(), b"");
+    }
+
     #[test]
     fn history_comes_along() {
         let mut a = T::new(20, 5);
@@ -5538,6 +5654,11 @@ mod snapshot_tests {
             .filter(|t| !marks.contains(t))
             .collect();
         let no_rep: Vec<&str> = q.iter().copied().filter(|t| *t != "\x1b[3b").collect();
+        let escapes: Vec<&str> = no_rep
+            .iter()
+            .copied()
+            .filter(|t| t.starts_with('\x1b'))
+            .collect();
         let mut x: u64 = 0x2545_f491_4f6c_dd1d;
         let mut rnd = |n: usize| {
             x = x
@@ -5561,9 +5682,12 @@ mod snapshot_tests {
             if beyond_a_snapshot(&a) {
                 continue;
             }
-            let mut b = T::new(cols, rows);
-            b.feed(a.term.format(opts).as_bytes());
-            b.parser.set_preceding_char(a.parser.preceding_char());
+            // Taken inside the next sequence, as often as not.
+            let next = escapes[rnd(escapes.len())].as_bytes();
+            let (head, rest) = next.split_at(rnd(2) * rnd(next.len()));
+            a.parser.track_continuation(4096);
+            a.feed(head);
+            let mut b = take_over(&a, opts);
             let (sa, sb) = (state(&a), state(&b));
             assert!(
                 sa == sb,
@@ -5575,6 +5699,9 @@ mod snapshot_tests {
                 shell_difference(&a, &b, seed, " at the checkpoint", &input);
             }
             input.push_str("\u{0}Q\u{0}");
+            input.push_str(std::str::from_utf8(next).unwrap());
+            a.feed(rest);
+            b.feed(rest);
             // (What joins a blank: a mark, a skin tone.)
             let mark = a.parser.preceding_char().is_some_and(|c| {
                 crate::codepoint_width::codepoint_width(c as u32) == Some(0)
