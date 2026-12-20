@@ -1623,4 +1623,41 @@ mod tests {
             Some(match_end..=match_start)
         );
     }
+
+    /// `SearchState::refresh_dfas` must rebuild the DFAs only when the
+    /// query changed: same query keeps the compiled automaton, a
+    /// changed query replaces it, an empty query clears everything.
+    #[test]
+    fn search_rebuild_guard_is_effective() {
+        let mut state = crate::event::SearchState::default();
+        state.history_index = Some(0);
+        state.history.push_back("fn [A-Z]\\w+".to_string());
+
+        // First build.
+        assert_eq!(state.refresh_dfas(), Some(true));
+        assert!(state.dfas.is_some(), "dfas must build on first call");
+
+        // Same query: dfas removed beforehand stay removed — the guard
+        // must not allocate a fresh RegexSearch behind our back.
+        let dfas = state.dfas.take().expect("dfas present after first build");
+        assert_eq!(state.refresh_dfas(), Some(false));
+        assert!(
+            state.dfas.is_none(),
+            "unchanged query must not rebuild the dfas"
+        );
+        state.dfas = Some(dfas);
+
+        // Changed query: a fresh build replaces the compiled automaton.
+        state.history[0] = "other".to_string();
+        state.dfas = None;
+        assert_eq!(state.refresh_dfas(), Some(true));
+        assert!(state.dfas.is_some(), "changed query must rebuild");
+        assert_eq!(state.built_for.as_deref(), Some("other"));
+
+        // Empty query: dfas and tracker are cleared.
+        state.history[0] = String::new();
+        assert_eq!(state.refresh_dfas(), None);
+        assert!(state.dfas.is_none());
+        assert!(state.built_for.is_none());
+    }
 }
