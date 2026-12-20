@@ -304,6 +304,17 @@ impl Square {
         }
     }
 
+    /// Whether the cell is text in `style` and `link` as for
+    /// [`Self::ascii_in`]: any character, with or without marks, of any
+    /// width.
+    #[inline(always)]
+    pub(crate) fn is_text_in(self, style: StyleId, link: Option<ExtrasId>) -> bool {
+        const MARKS_BIT: u64 = (CellFlags::GRAPHEME.bits() as u64) << CELL_FLAGS_SHIFT;
+        Square(self.0 & !(CODEPOINT_MASK | WIDE_MASK | MARKS_BIT))
+            .ascii_in(style, link)
+            .is_some()
+    }
+
     /// The cell's byte when it is plain ASCII text in any style: like
     /// [`Self::ascii_in_style`], for text without attributes.
     #[inline(always)]
