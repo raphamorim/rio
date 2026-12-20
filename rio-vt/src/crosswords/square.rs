@@ -173,7 +173,7 @@ impl Hyperlink {
     }
 
     /// The link came without an id (OSC 8's `id=`), and rio made one up.
-    pub fn has_implicit_id(&self) -> bool {
+    pub(crate) fn has_implicit_id(&self) -> bool {
         self.inner.implicit
     }
 }
@@ -279,14 +279,14 @@ impl Square {
     /// nothing (a space). One mask and compare, for serializers whose
     /// cells mostly look like that.
     #[inline(always)]
-    pub fn ascii_in_style(self, style: StyleId) -> Option<u8> {
+    pub(crate) fn ascii_in_style(self, style: StyleId) -> Option<u8> {
         self.ascii_in(style, None)
     }
 
     /// [`Self::ascii_in_style`], for a cell in the link whose extras id is
     /// `link` (its extras holding that link and nothing else), or in none.
     #[inline(always)]
-    pub fn ascii_in(self, style: StyleId, link: Option<ExtrasId>) -> Option<u8> {
+    pub(crate) fn ascii_in(self, style: StyleId, link: Option<ExtrasId>) -> Option<u8> {
         const WRAPLINE_BIT: u64 = (CellFlags::WRAPLINE.bits() as u64) << CELL_FLAGS_SHIFT;
         const LINK_BIT: u64 = (CellFlags::HYPERLINK.bits() as u64) << CELL_FLAGS_SHIFT;
         let rest = self.0 & !(CODEPOINT_MASK | WRAPLINE_BIT);
@@ -307,7 +307,7 @@ impl Square {
     /// The cell's byte when it is plain ASCII text in any style: like
     /// [`Self::ascii_in_style`], for text without attributes.
     #[inline(always)]
-    pub fn ascii(self) -> Option<u8> {
+    pub(crate) fn ascii(self) -> Option<u8> {
         self.ascii_in_style(self.style_id())
     }
 

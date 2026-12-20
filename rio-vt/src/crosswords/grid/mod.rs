@@ -53,7 +53,7 @@ pub struct Grid<T> {
     /// Whether origin mode (DECOM) was set when `saved_cursor` was saved:
     /// DECSC saves it with the cursor and DECRC restores it. Per screen,
     /// like the saved cursor; off when nothing was saved.
-    pub saved_origin: bool,
+    pub(crate) saved_origin: bool,
 
     /// Lines in the grid. Each row holds a list of cells corresponding to the
     /// columns in that row.
