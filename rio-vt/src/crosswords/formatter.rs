@@ -3216,24 +3216,45 @@ mod snapshot_tests {
         }
     }
 
+    /// The colors Sixel images share change only with a whole one: not
+    /// with one cut off or malformed, nor with one whose colors are
+    /// private, which doesn't start from them either.
     #[test]
-    fn an_aborted_sixel_leaves_the_shared_palette_as_it_was() {
-        let mut p = Processor::default();
+    fn only_a_whole_sixel_changes_the_shared_palette() {
         let mut t = T::new(10, 3);
         t.term.graphics.cell_width = 8.0;
         t.term.graphics.cell_height = 16.0;
-        // A sixel that defines color 1, which the next one shares.
-        p.advance(&mut t.term, b"\x1bPq#1;2;100;0;0#1~\x1b\\");
-        let shared = t.term.graphics.sixel_shared_palette.clone();
-        assert!(shared.is_some());
-        // One that redefines it, cut off.
-        p.advance(&mut t.term, b"\x1bPq#1;2;0;100;0#1~~");
-        assert!(
-            t.term.graphics.sixel_shared_palette.is_none(),
-            "the parser has it"
-        );
-        p.abort_string(&mut t.term);
-        assert_eq!(t.term.graphics.sixel_shared_palette, shared);
+        let color = |t: &T| t.term.sixel_palette().map(|p| p[1]);
+        assert_eq!(color(&t), None);
+        t.feed(b"\x1bPq#1;2;100;0;0#1~\x1b\\");
+        let red = color(&t);
+        assert_eq!(red.map(|c| (c.r, c.g, c.b)), Some((255, 0, 0)));
+        // Cut off.
+        t.feed(b"\x1bPq#1;2;0;100;0#1~~");
+        t.parser.abort_string(&mut t.term);
+        assert!(t.term.graphics.sixel_parser.is_none());
+        assert_eq!(color(&t), red);
+        // Malformed.
+        t.feed(b"\x1bPq#1;2;0;100;0#1~#2;2;999;0;0~");
+        assert!(t.term.graphics.sixel_parser.is_none());
+        t.feed(b"\x1b\\");
+        assert_eq!(color(&t), red);
+        // Private.
+        t.feed(b"\x1b[?1070h\x1bPq#1;2;0;100;0#1~\x1b\\");
+        assert_eq!(color(&t), red);
+        let drawn = |t: &mut T| {
+            t.feed(b"\x1bPq#1~");
+            let image = t.term.graphics.sixel_parser.take().unwrap();
+            t.feed(b"\x1b\\");
+            image.finish().unwrap().0.pixels
+        };
+        assert_eq!(drawn(&mut t), drawn(&mut T::new(10, 3)));
+        // Whole.
+        t.feed(b"\x1b[?1070l");
+        assert_eq!(color(&t), None);
+        t.feed(b"\x1bPq#1;2;0;100;0#1~\x1b\\");
+        let green = color(&t);
+        assert_eq!(green.map(|c| (c.r, c.g, c.b)), Some((0, 255, 0)));
     }
 
     /// A DCS carries UTF-8 whole: its bytes from 0x80 up are payload, an

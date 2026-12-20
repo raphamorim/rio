@@ -336,11 +336,6 @@ pub trait Handler {
         Ok(())
     }
     fn sixel_graphic_reset(&mut self) {}
-    /// Drop the Sixel graphic being parsed as if it had never begun:
-    /// unlike a reset, the shared palette is as it was before it.
-    fn sixel_graphic_abort(&mut self) {
-        self.sixel_graphic_reset();
-    }
     fn sixel_graphic_finish(&mut self) {}
 
     /// Insert a new graphic item into grid cells (for sixel/iTerm2).
@@ -665,7 +660,7 @@ impl Processor {
         let apc = &mut self.state.apc_state;
         apc.overflowed = false;
         super::clear_or_release(&mut apc.buffer, APC_RETAIN_BYTES);
-        handler.sixel_graphic_abort();
+        handler.sixel_graphic_reset();
         Some(kind)
     }
 

@@ -3078,15 +3078,10 @@ impl<U: EventListener> Crosswords<U> {
     }
 
     /// The colors Sixel images share, which the next one starts from
-    /// (with private ones off, `CSI ? 1070 l`). Inside an image, the ones
-    /// it started from. For a terminal rebuilt from a snapshot, which has
-    /// no way to carry them.
+    /// (with private ones off, `CSI ? 1070 l`). For a terminal rebuilt
+    /// from a snapshot, which has no way to carry them.
     pub fn sixel_palette(&self) -> Option<&[ColorRgb]> {
-        if self.graphics.sixel_parser.is_some() {
-            self.graphics.sixel_palette_before.as_deref()
-        } else {
-            self.graphics.sixel_shared_palette.as_deref()
-        }
+        self.graphics.sixel_shared_palette.as_deref()
     }
 
     /// Set the colors the next Sixel image starts from
@@ -5656,17 +5651,13 @@ impl<U: EventListener> Handler for Crosswords<U> {
 
     #[inline]
     fn sixel_graphic_start(&mut self, params: &Params) {
-        let palette = self.graphics.sixel_shared_palette.take();
-        self.graphics.sixel_palette_before = palette.clone();
+        // A copy: the shared one changes only once the image is whole.
+        let palette = if self.mode.contains(Mode::SIXEL_PRIV_PALETTE) {
+            None
+        } else {
+            self.graphics.sixel_shared_palette.clone()
+        };
         self.graphics.sixel_parser = Some(Box::new(sixel::Parser::new(params, palette)));
-    }
-
-    #[inline]
-    fn sixel_graphic_abort(&mut self) {
-        if self.graphics.sixel_parser.take().is_some() {
-            self.graphics.sixel_shared_palette =
-                self.graphics.sixel_palette_before.take();
-        }
     }
 
     #[inline]
@@ -5691,7 +5682,6 @@ impl<U: EventListener> Handler for Crosswords<U> {
 
     #[inline]
     fn sixel_graphic_finish(&mut self) {
-        self.graphics.sixel_palette_before = None;
         let parser = self.graphics.sixel_parser.take();
         if let Some(parser) = parser {
             match parser.finish() {
