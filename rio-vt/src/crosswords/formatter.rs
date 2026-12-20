@@ -1138,6 +1138,36 @@ impl<U: EventListener> Crosswords<U> {
                     }
                     ascii_tail = None;
                     let square = cells[at];
+                    // (Squeezed in one mode, a cluster the other one makes
+                    // the same is written in that one: one made where
+                    // nothing widens, in one column.)
+                    let no_fit;
+                    (mode, no_fit) = fitting_mode(grid, &square, pos, mode);
+                    // Past the row's first cell, which may wrap the client,
+                    // one that is whole and that the next one doesn't join
+                    // is written as it is.
+                    let next = at + width(at);
+                    let whole = match square.wide() {
+                        Wide::Narrow => !no_fit,
+                        Wide::Wide => next == at + 2,
+                        _ => false,
+                    };
+                    let joined = |next: usize| {
+                        let next_pos = Pos::new(Line(line), Column(next));
+                        may_join(&cells[next])
+                            && would_join(
+                                grid,
+                                pos,
+                                next_pos,
+                                out.mode_of(grid, &cells[next], next_pos),
+                            )
+                    };
+                    if at > 0 && whole && !(next < cells.len() && joined(next)) {
+                        out.cell_in(grid, square, pos, opts.hyperlinks, Some(mode));
+                        col = next;
+                        wrap_pending = false;
+                        continue;
+                    }
                     // The first cell of a row wrapped onto, which the
                     // client would join to the row above's last one: wrap
                     // with a blank, which joins nothing, come back and
@@ -1184,21 +1214,9 @@ impl<U: EventListener> Crosswords<U> {
                     // (overwritten since), and a character it gives two
                     // columns in a narrow cell, unless the cell after it
                     // is the orphaned half it then takes.
-                    // (Squeezed in one mode, a cluster the other one makes
-                    // the same is written in that one: one made where
-                    // nothing widens, in one column.)
-                    if square.has_grapheme()
-                        && squeezed(grid, &square, pos, mode)
-                        && made_same(grid, &square, pos, !mode)
-                    {
-                        mode = !mode;
-                    }
                     let blank = match square.wide() {
                         Wide::Narrow => {
-                            let c = square.c() as u32;
-                            if (c >= 0x80 || square.has_grapheme())
-                                && squeezed(grid, &square, pos, mode)
-                            {
+                            if no_fit {
                                 // A cluster made wide in the last column,
                                 // where autowrap was off: written so again.
                                 // In one column nothing widens: written as
@@ -1309,9 +1327,16 @@ impl<U: EventListener> Crosswords<U> {
                             break;
                         }
                         let after = cells[next];
+                        if !may_join(&after) {
+                            break;
+                        }
                         let next_pos = Pos::new(Line(line), Column(next));
                         let next_mode = out.mode_of(grid, &after, next_pos);
                         looked = Some((next, next_mode));
+                        let last_pos = Pos::new(Line(line), Column(last));
+                        if !would_join(grid, last_pos, next_pos, next_mode) {
+                            break;
+                        }
                         // (A cluster squeezed into the last column is
                         // written with autowrap off, see above.)
                         // (Nor one VS15 narrowed, which written erases the
@@ -1329,14 +1354,7 @@ impl<U: EventListener> Crosswords<U> {
                             Wide::Wide => width(next) == 2,
                             _ => false,
                         };
-                        if !fits
-                            || !would_join(
-                                grid,
-                                Pos::new(Line(line), Column(last)),
-                                next_pos,
-                                next_mode,
-                            )
-                        {
+                        if !fits {
                             break;
                         }
                         last = next;
@@ -1520,12 +1538,8 @@ impl<U: EventListener> Crosswords<U> {
                 }
             }
             // (As in `write_rows`.)
-            if square.has_grapheme()
-                && squeezed(grid, square, pos, mode)
-                && made_same(grid, square, pos, !mode)
-            {
-                mode = !mode;
-            }
+            let no_fit;
+            (mode, no_fit) = fitting_mode(grid, square, pos, mode);
             // (In one column nothing widens: see `write_rows`.)
             if squeezed_cluster(grid, square, pos, mode) {
                 let one = grid.columns() == 1;
@@ -1536,7 +1550,7 @@ impl<U: EventListener> Crosswords<U> {
                 if !one {
                     out.s.push_str("\x1b[?7h");
                 }
-            } else if broken_half(line, at) || squeezed(grid, square, pos, mode) {
+            } else if broken_half(line, at) || no_fit {
                 out.s.push(' ');
             } else {
                 out.text(grid, pos, mode);
@@ -2285,14 +2299,23 @@ fn write_wrapping(out: &mut Out, grid: &Grid<Square>, row: i32) -> bool {
 /// clustering (the client narrows it as the terminal did), but where it
 /// can't be made: in the last column, where the pair it starts as
 /// doesn't fit.
+#[inline]
 fn squeezed(grid: &Grid<Square>, square: &Square, pos: Pos, clustering: bool) -> bool {
-    if square.is_wide() {
-        return false;
+    if square.has_grapheme() {
+        !square.is_wide() && cluster_squeezed(grid, square, pos, clustering)
+    } else {
+        narrowed_wide(square)
     }
+}
+
+/// [`squeezed`], for a narrow cell with marks.
+fn cluster_squeezed(
+    grid: &Grid<Square>,
+    square: &Square,
+    pos: Pos,
+    clustering: bool,
+) -> bool {
     let wide_base = narrowed_wide(square);
-    if !square.has_grapheme() {
-        return wide_base;
-    }
     let cols = grid.columns();
     if wide_base && cols > 1 && pos.col.0 + 1 == cols {
         return true;
@@ -2301,7 +2324,7 @@ fn squeezed(grid: &Grid<Square>, square: &Square, pos: Pos, clustering: bool) ->
     // has a width of its own, or is VS16 (`cluster_width`): most marks
     // (an accent) have neither, and need no closer look.
     if !wide_base
-        && !grid.cell_text(pos).skip(1).any(|m| {
+        && !grid.marks_at(pos).iter().any(|&m| {
             m == '\u{fe0f}'
                 || crate::codepoint_width::codepoint_width(m as u32) != Some(0)
         })
@@ -2317,11 +2340,31 @@ fn squeezed(grid: &Grid<Square>, square: &Square, pos: Pos, clustering: bool) ->
 /// A narrow cell whose own character is wide: a wide emoji VS15 made
 /// narrow (with grapheme clustering). Written, the client makes the pair
 /// first, over the next cell, then narrows it and erases that one.
+#[inline]
 fn narrowed_wide(square: &Square) -> bool {
     let c = square.c() as u32;
     !square.is_wide()
         && c >= 0x80
         && crate::codepoint_width::codepoint_width(c) == Some(2)
+}
+
+/// The clustering mode to write a cell in, `mode` unless the cell is
+/// [`squeezed`] in it and the other one makes it the same; and whether it
+/// is squeezed still.
+#[inline]
+fn fitting_mode(
+    grid: &Grid<Square>,
+    square: &Square,
+    pos: Pos,
+    mode: bool,
+) -> (bool, bool) {
+    if !squeezed(grid, square, pos, mode) {
+        (mode, false)
+    } else if square.has_grapheme() && made_same(grid, square, pos, !mode) {
+        (!mode, squeezed(grid, square, pos, !mode))
+    } else {
+        (mode, true)
+    }
 }
 
 /// A [`squeezed`] cell whose own character is narrow: what made it wide
@@ -2337,6 +2380,13 @@ fn squeezed_cluster(
         && squeezed(grid, square, pos, clustering)
 }
 
+/// Whether a cell's character can join the cell before it at all: what
+/// fits in a byte never continues a cluster. (See [`would_join`].)
+#[inline]
+fn may_join(square: &Square) -> bool {
+    square.c() > '\u{ff}'
+}
+
 /// Whether the client, writing `next` right after `at` (it joins a
 /// character to the cell before the cursor), would make one cluster of
 /// them. Without grapheme `clustering` it joins only a character of no
@@ -2344,21 +2394,18 @@ fn squeezed_cluster(
 fn would_join(grid: &Grid<Square>, at: Pos, next: Pos, clustering: bool) -> bool {
     use crate::grapheme_lut::{class_of, is_break_lut, start_state};
     // Its first codepoint decides: joined, the rest of it follows.
-    let first = grid[next].c();
-    // (What fits in a byte never continues a cluster.)
-    if first <= '\u{ff}' {
+    if !may_join(&grid[next]) {
         return false;
     }
+    let first = grid[next].c();
     if !clustering {
         return crate::codepoint_width::codepoint_width(first as u32) == Some(0);
     }
     // The break rules' state after the cell's text, as the client has it
     // (a cell never written comes as a blank), then one step.
-    let mut text = grid.cell_text(at);
-    let base = text.next().map_or(' ', visible);
-    let mut prev = class_of(base);
+    let mut prev = class_of(visible(grid[at].c()));
     let mut state = start_state(prev);
-    for c in text {
+    for &c in grid.marks_at(at) {
         let class = class_of(c);
         is_break_lut(prev, class, &mut state);
         prev = class;
