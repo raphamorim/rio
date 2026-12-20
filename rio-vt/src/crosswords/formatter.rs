@@ -3466,6 +3466,9 @@ mod snapshot_tests {
             // Acted on already: a line feed and a bell.
             (b"\x1b[1\n;\x072", b"\x1b[1;2"),
             (b"\x1b\r(", b"\x1b("),
+            (b"\x1b(\x07", b"\x1b("),
+            (b"\x1b\n]2;t", b"\x1b]2;t"),
+            (b"\x1b\nP1$", b"\x1bP1$"),
             // One sequence cut off by another.
             (b"\x1b]2;title\x1b[3", b"\x1b[3"),
             (b"\x1b]2;ti\xc3\x9ctle", b"\x1b]2;ti\xc3\x9ctle"),

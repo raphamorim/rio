@@ -618,10 +618,10 @@ impl Processor {
     /// ([`Processor::track_continuation`]), or when none is: wait for its
     /// end, or drop it ([`Processor::abort_string`]).
     pub fn continuation(&self) -> Option<Vec<u8>> {
-        if self.parser.open_string().is_none() {
-            return Some(self.parser.partial_utf8().to_vec());
+        match self.parser.open_string() {
+            None => Some(self.parser.partial_utf8().to_vec()),
+            Some(open) => self.continuation.as_ref()?.replay(open),
         }
-        self.continuation.as_ref()?.replay()
     }
 
     /// Whether the input so far ends between sequences: no escape

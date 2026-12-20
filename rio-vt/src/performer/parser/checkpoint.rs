@@ -88,7 +88,7 @@ impl StringKind {
     }
 
     /// One that runs until a terminator.
-    pub(super) fn is_string(self) -> bool {
+    fn is_string(self) -> bool {
         matches!(
             self,
             Self::Osc | Self::Dcs | Self::IgnoredDcs | Self::Apc | Self::Sos | Self::Pm
