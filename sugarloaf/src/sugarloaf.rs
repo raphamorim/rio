@@ -1139,6 +1139,10 @@ impl Sugarloaf<'_> {
             _ => return,
         };
 
+        // Rebuild the swap chain at most once per presented frame, at
+        // the latest requested size (see `WgpuContext::resize`).
+        ctx.apply_pending_resize();
+
         let frame = match ctx.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame)
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,

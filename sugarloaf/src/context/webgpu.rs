@@ -1,6 +1,53 @@
 use crate::sugarloaf::{Colorspace, SugarloafWindow, SugarloafWindowSize};
 use crate::SugarloafRenderer;
 
+/// Tracks the size the surface (swap chain) was last configured at
+/// versus the size most recently requested via `resize`.
+///
+/// Configuring a wgpu surface destroys and recreates the swap chain,
+/// so doing it eagerly on every resize is wasteful whenever several
+/// resizes land before the next frame is presented — most notably at
+/// startup on Windows, where the window is created at its configured
+/// size, resized to the rows/columns-derived size, then resized again
+/// to the size the system settles on, none of which is ever presented.
+/// Recording the requested size and only configuring when a frame is
+/// about to be acquired coalesces any such burst into a single
+/// recreation at the final size.
+#[derive(Debug, Default)]
+struct SurfaceSizeState {
+    /// Size passed to the last `surface.configure`, `None` until the
+    /// first frame configures the surface.
+    configured: Option<(u32, u32)>,
+    /// Latest size requested through `resize`.
+    requested: (u32, u32),
+}
+
+impl SurfaceSizeState {
+    fn new(width: u32, height: u32) -> Self {
+        Self {
+            configured: None,
+            requested: (width, height),
+        }
+    }
+
+    fn request(&mut self, width: u32, height: u32) {
+        self.requested = (width, height);
+    }
+
+    /// Returns the size the surface must be (re)configured at before
+    /// acquiring a frame, or `None` when the current configuration
+    /// already matches the latest requested size. Marks the size as
+    /// configured, so consecutive calls without an intervening resize
+    /// return `None`.
+    fn take_pending_configure(&mut self) -> Option<(u32, u32)> {
+        if self.configured == Some(self.requested) {
+            return None;
+        }
+        self.configured = Some(self.requested);
+        Some(self.requested)
+    }
+}
+
 pub struct WgpuContext<'a> {
     pub device: wgpu::Device,
     pub surface: wgpu::Surface<'a>,
@@ -9,6 +56,7 @@ pub struct WgpuContext<'a> {
     pub alpha_mode: wgpu::CompositeAlphaMode,
     pub adapter_info: wgpu::AdapterInfo,
     surface_caps: wgpu::SurfaceCapabilities,
+    surface_size: SurfaceSizeState,
     pub size: SugarloafWindowSize,
     pub scale: f32,
     pub supports_f16: bool,
@@ -202,33 +250,13 @@ impl<'a> WgpuContext<'a> {
             wgpu::CompositeAlphaMode::Auto
         };
 
-        // Configure view formats for wide color gamut support
-        let view_formats = match renderer_config.colorspace {
-            Colorspace::DisplayP3 | Colorspace::Rec2020 => {
-                // For wide color gamut, we may want to support additional view formats
-                // This allows the surface to be viewed in different formats
-                vec![format]
-            }
-            Colorspace::Srgb => {
-                vec![]
-            }
-        };
-
-        surface.configure(
-            &device,
-            &wgpu::SurfaceConfiguration {
-                usage: Self::get_texture_usage(&surface_caps),
-                format,
-                width: size.width as u32,
-                height: size.height as u32,
-                view_formats,
-                alpha_mode,
-                color_space: wgpu::SurfaceColorSpace::Auto,
-                present_mode: wgpu::PresentMode::Fifo,
-                desired_maximum_frame_latency: 2,
-            },
-        );
-
+        // The surface is deliberately not configured here. Configuring
+        // creates the swap chain, and the size known at construction is
+        // routinely superseded before the first frame (configured size
+        // -> rows/columns-derived size -> final system size at Windows
+        // startup). `apply_pending_resize` performs the first
+        // configuration at whatever size is current when the first
+        // frame is acquired, so startup builds the swap chain once.
         let max_texture_dimension_2d = device.limits().max_texture_dimension_2d;
 
         log::info!("Configured colorspace: {:?}", renderer_config.colorspace);
@@ -247,6 +275,7 @@ impl<'a> WgpuContext<'a> {
             scale,
             adapter_info,
             surface_caps,
+            surface_size: SurfaceSizeState::new(size.width as u32, size.height as u32),
             // Always disabled on webgpu
             supports_f16: false,
             colorspace: renderer_config.colorspace,
@@ -276,10 +305,27 @@ impl<'a> WgpuContext<'a> {
         self.max_texture_dimension_2d
     }
 
+    /// Record a new window size. This intentionally does not
+    /// reconfigure the surface: recreating the swap chain is deferred
+    /// to `apply_pending_resize`, called right before a frame is
+    /// acquired, so a burst of resizes (window creation settling, a
+    /// drag-resize, a DPI change) rebuilds it once at the final size
+    /// instead of once per intermediate size that is never presented.
     #[inline]
     pub fn resize(&mut self, width: u32, height: u32) {
         self.size.width = width as f32;
         self.size.height = height as f32;
+        self.surface_size.request(width, height);
+    }
+
+    /// (Re)configure the surface if the latest requested size differs
+    /// from the size it was last configured at. Must run before
+    /// `surface.get_current_texture()`; the first call also performs
+    /// the initial configuration deferred from `new`.
+    pub fn apply_pending_resize(&mut self) {
+        let Some((width, height)) = self.surface_size.take_pending_configure() else {
+            return;
+        };
 
         // Configure view formats for wide color gamut support
         let view_formats = match self.colorspace {
@@ -420,5 +466,53 @@ fn get_macos_texture_format(colorspace: Colorspace) -> wgpu::TextureFormat {
     match colorspace {
         Colorspace::Srgb => wgpu::TextureFormat::Bgra8UnormSrgb,
         Colorspace::DisplayP3 | Colorspace::Rec2020 => wgpu::TextureFormat::Bgra8Unorm,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SurfaceSizeState;
+
+    #[test]
+    fn first_frame_configures_at_latest_startup_size() {
+        // Window creation settling: configured size, then the
+        // rows/columns-derived size, then the final system size, all
+        // before the first frame. Only the final size is configured.
+        let mut state = SurfaceSizeState::new(800, 600);
+        state.request(1024, 640);
+        state.request(1024, 648);
+        assert_eq!(state.take_pending_configure(), Some((1024, 648)));
+        assert_eq!(state.take_pending_configure(), None);
+    }
+
+    #[test]
+    fn resize_burst_between_frames_coalesces_to_one_configure() {
+        let mut state = SurfaceSizeState::new(800, 600);
+        assert_eq!(state.take_pending_configure(), Some((800, 600)));
+
+        // Drag-resize: many resizes, one frame.
+        for width in [820, 860, 900, 940] {
+            state.request(width, 600);
+        }
+        assert_eq!(state.take_pending_configure(), Some((940, 600)));
+        assert_eq!(state.take_pending_configure(), None);
+    }
+
+    #[test]
+    fn resize_back_to_configured_size_needs_no_configure() {
+        let mut state = SurfaceSizeState::new(800, 600);
+        assert_eq!(state.take_pending_configure(), Some((800, 600)));
+
+        state.request(1024, 768);
+        state.request(800, 600);
+        assert_eq!(state.take_pending_configure(), None);
+    }
+
+    #[test]
+    fn unchanged_size_never_reconfigures() {
+        let mut state = SurfaceSizeState::new(800, 600);
+        assert_eq!(state.take_pending_configure(), Some((800, 600)));
+        state.request(800, 600);
+        assert_eq!(state.take_pending_configure(), None);
     }
 }
