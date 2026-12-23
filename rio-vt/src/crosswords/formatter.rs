@@ -909,7 +909,7 @@ impl<U: EventListener> Crosswords<U> {
             out.s.push_str("\x1b[?6h");
         }
         let at = primary.cursor.pos;
-        self.place_cursor_unmargined(
+        let waits = self.place_cursor_unmargined(
             out,
             primary,
             (at.row.0, at.col.0),
@@ -919,7 +919,7 @@ impl<U: EventListener> Crosswords<U> {
         // the next row's first cell over itself to wrap again, and come
         // back through the saved cursor (entering the alt screen saves it
         // anew, so borrowing it costs nothing).
-        if primary.cursor.should_wrap {
+        if waits {
             // (Restoring brings back the link open when saved.)
             let link = out.link.clone();
             out.s.push_str("\x1b7");
@@ -1111,7 +1111,8 @@ impl<U: EventListener> Crosswords<U> {
     /// the same spot with the same pending wrap. On the first column of a
     /// wide character no margin lets it wait to wrap (the character
     /// doesn't fit before it): it's placed without its pending wrap,
-    /// leaving the cells as they are.
+    /// leaving the cells as they are. Returns whether the client's cursor
+    /// waits to wrap (a cell was written again).
     fn place_cursor(
         &self,
         out: &mut Out,
@@ -1120,7 +1121,7 @@ impl<U: EventListener> Crosswords<U> {
         offset: (i32, usize),
         right: usize,
         pending_wrap: bool,
-    ) {
+    ) -> bool {
         let row = row.clamp(0, grid.screen_lines() as i32 - 1);
         let col = col.min(grid.columns() - 1);
         let to = (row - offset.0).max(0) + 1;
@@ -1134,8 +1135,10 @@ impl<U: EventListener> Crosswords<U> {
             out.p_kind = grid[Line(row)].semantic_prompt;
             out.cell(grid, Pos::new(Line(row), Column(at)));
             out.unstyled();
+            true
         } else {
             let _ = write!(out.s, "\x1b[{to};{col_to}H");
+            false
         }
     }
 
@@ -1143,23 +1146,23 @@ impl<U: EventListener> Crosswords<U> {
     /// right margins are set. A pending wrap short of the last column (at
     /// a right margin, or where one was before it moved or was reset)
     /// takes [`Self::place_cursor_at_margin`]. `write_state` sets the
-    /// margins later.
+    /// margins later. Returns whether the client's cursor waits to wrap.
     fn place_cursor_unmargined(
         &self,
         out: &mut Out,
         grid: &Grid<Square>,
         at: (i32, usize),
         pending_wrap: bool,
-    ) {
+    ) -> bool {
         let col = at.1.min(grid.columns() - 1);
         if pending_wrap
             && col + 1 < grid.columns()
             && col >= 1
             && !on_wide_lead(grid, (at.0, col))
         {
-            self.place_cursor_at_margin(out, grid, (at.0, col), 0);
+            self.place_cursor_at_margin(out, grid, (at.0, col), 0)
         } else {
-            self.place_cursor(out, grid, at, (0, 0), grid.columns(), pending_wrap);
+            self.place_cursor(out, grid, at, (0, 0), grid.columns(), pending_wrap)
         }
     }
 
@@ -1177,10 +1180,11 @@ impl<U: EventListener> Crosswords<U> {
         grid: &Grid<Square>,
         at: (i32, usize),
         row_offset: i32,
-    ) {
+    ) -> bool {
         let _ = write!(out.s, "\x1b[?69h\x1b[1;{}s", at.1 + 1);
-        self.place_cursor(out, grid, at, (row_offset, 0), at.1 + 1, true);
+        let waits = self.place_cursor(out, grid, at, (row_offset, 0), at.1 + 1, true);
         out.s.push_str("\x1b[?69l");
+        waits
     }
 
     /// `grid`'s saved cursor (DECSC): its position, pending wrap and origin
@@ -1192,9 +1196,9 @@ impl<U: EventListener> Crosswords<U> {
         }
         // (No region is set, so the row is the screen's in origin mode too.)
         let at = (saved.pos.row.0, saved.pos.col.0);
-        self.place_cursor_unmargined(out, grid, at, saved.should_wrap);
+        let waits = self.place_cursor_unmargined(out, grid, at, saved.should_wrap);
         save_cursor(out, grid);
-        if saved.should_wrap {
+        if waits {
             rewrap(out, grid, at.0.clamp(0, grid.screen_lines() as i32 - 1));
         }
         if grid.saved_origin {
@@ -1277,9 +1281,11 @@ impl<U: EventListener> Crosswords<U> {
                 out.s.push_str("\x1b[?6h");
             }
             let at = (cursor.pos.row.0, cursor.pos.col.0);
-            self.place_cursor_unmargined(out, grid, at, true);
+            let waits = self.place_cursor_unmargined(out, grid, at, true);
             save_cursor(out, grid);
-            rewrap(out, grid, cursor.pos.row.0);
+            if waits {
+                rewrap(out, grid, cursor.pos.row.0);
+            }
         }
 
         // The left and right margins (setting them homes the cursor), after
@@ -1373,7 +1379,9 @@ impl<U: EventListener> Crosswords<U> {
                     out.s.push_str("\x1b[?69h");
                 }
             }
-            None => self.place_cursor(out, grid, (row, col), offset, right, pending),
+            None => {
+                self.place_cursor(out, grid, (row, col), offset, right, pending);
+            }
         }
         if together {
             out.s.push_str("\x1b8");
@@ -3663,6 +3671,26 @@ mod snapshot_tests {
     }
 
     #[test]
+    fn a_pending_wrap_on_a_wide_characters_first_column_keeps_a_soft_wrap() {
+        // As above, on a row that wraps: no wrap is written again for a
+        // cursor placed without its pending wrap. The saved cursor, the
+        // cursor with it, and the primary screen's under the alt screen.
+        let base = "\x1b[?69h\x1b[1;5sabcde\x1b7\x1b[?69l\x1b[1;5H\u{754C}0123X\x1b[3;1H";
+        for (tail, leave) in
+            [("", ""), ("\x1b8", ""), ("\x1b8\x1b[?1049h", "\x1b[?1049l")]
+        {
+            let mut a = T::new(10, 4);
+            a.feed(format!("{base}{tail}").as_bytes());
+            let mut b = a.copy();
+            a.feed(leave.as_bytes());
+            b.feed(leave.as_bytes());
+            assert_eq!(a.text(), "abcd\u{754C}0123X");
+            assert_eq!(cells(&a), cells(&b), "{tail:?}");
+            assert_eq!(a.text(), b.text());
+        }
+    }
+
+    #[test]
     fn a_saved_cursor_waits_to_wrap_at_a_right_margin() {
         // Saved (DECSC) while waiting to wrap at the right margin.
         let mut a = T::new(10, 4);
@@ -4503,6 +4531,8 @@ mod snapshot_tests {
             {
                 continue;
             }
+            // Below, cursors that come along without their pending wrap
+            // (the cells do): the cursors and the tail aren't compared.
             // A cursor waiting to wrap where printing doesn't wrap (DECRC,
             // or margins moved or reset under it) is placed with a right
             // margin set just after it, which can't be done at column 0.
@@ -4510,9 +4540,7 @@ mod snapshot_tests {
                 |g: &Grid<Square>, cur: &crate::crosswords::pos::Cursor<Square>| {
                     cur.should_wrap && cur.pos.col.0 == 0 && g.columns() > 1
                 };
-            if first(g, &g.saved_cursor) || first(ig, &ig.cursor) {
-                continue;
-            }
+            let mut cursor_lost = first(g, &g.saved_cursor) || first(ig, &ig.cursor);
             // Nor on the first column of a wide character, which doesn't
             // fit before any right margin there (DECRC, after the cells
             // under a saved cursor changed, can leave one).
@@ -4521,9 +4549,7 @@ mod snapshot_tests {
                     let col = cur.pos.col.0.min(g.columns() - 1);
                     cur.should_wrap && super::on_wide_lead(g, (cur.pos.row.0, col))
                 };
-            if lead(g, &g.saved_cursor) || lead(ig, &ig.cursor) || lead(g, c) {
-                continue;
-            }
+            cursor_lost |= lead(g, &g.saved_cursor) || lead(ig, &ig.cursor) || lead(g, c);
             // The cursor is placed after the margins are set, and setting
             // them again homes it: unless the margins are the screen
             // edges, or it's placed with the saved cursor, it can't wait
@@ -4539,9 +4565,8 @@ mod snapshot_tests {
             let origin = a.term.mode().contains(Mode::ORIGIN);
             let together =
                 saved.should_wrap && saved.pos == c.pos && g.saved_origin == origin;
-            if c.should_wrap && col + 1 != right && !together && (!full || first(g, c)) {
-                continue;
-            }
+            cursor_lost |=
+                c.should_wrap && col + 1 != right && !together && (!full || first(g, c));
             let mut b = a.copy();
             first_difference(&a, &b, seed, "", &input);
             // (Not the plain text: a tab copies as `\t` from the original
@@ -4558,10 +4583,10 @@ mod snapshot_tests {
                 && (row < region.start
                     || row >= region.end
                     || !a.term.horizontal_margins.contains(&col));
-            if outside {
-                continue;
+            cursor_lost |= outside;
+            if !cursor_lost {
+                assert_eq!(a.cursor(), b.cursor(), "seed {seed}: cursor");
             }
-            assert_eq!(a.cursor(), b.cursor(), "seed {seed}: cursor");
             assert_eq!(
                 a.term.mode().bits(),
                 b.term.mode().bits(),
@@ -4610,6 +4635,9 @@ mod snapshot_tests {
             let shell_carried = !beyond_shell_integration(&a);
             if shell_carried {
                 shell_difference(&a, &b, seed, "", &input);
+            }
+            if cursor_lost {
+                continue;
             }
             // Insert mode (compared above) off for the tail: shifting cells
             // moves soft-wrap flags rio leaves on cells that are no longer
