@@ -465,10 +465,9 @@ fn decode_with(
     data.rows
         .iter()
         .map(|m| {
-            let mut inner = slabs.cells(m.len as usize);
-            for (cell, &b) in inner.iter_mut().zip(&bits[at..at + m.len as usize]) {
-                *cell = Square::from_raw(b);
-            }
+            let row_bits = &bits[at..at + m.len as usize];
+            let inner =
+                slabs.cells_with(row_bits.len(), |i| Square::from_raw(row_bits[i]));
             at += m.len as usize;
             Row {
                 inner,

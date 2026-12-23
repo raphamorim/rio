@@ -134,6 +134,11 @@ impl Drop for Mapping {
 /// a kept mapping stays resident, so a few, and at most `max_bytes`: a wide
 /// terminal's slabs are big.
 struct MappingPool {
+    /// The one let go of last, as it is: a block decoded to be read and
+    /// dropped, again and again, takes the same mapping back with no
+    /// syscall. It's advised away once another is let go or the pool is
+    /// settled (`Pool::settle`, when the history is compressed: idle).
+    hot: Option<Mapping>,
     kept: Vec<Mapping>,
     max_count: usize,
     max_bytes: usize,
@@ -143,12 +148,14 @@ impl Default for MappingPool {
     fn default() -> Self {
         if cfg!(target_os = "macos") {
             MappingPool {
+                hot: None,
                 kept: Vec::new(),
                 max_count: 64,
                 max_bytes: 64 << 20,
             }
         } else {
             MappingPool {
+                hot: None,
                 kept: Vec::new(),
                 max_count: 8,
                 max_bytes: 16 << 20,
@@ -160,6 +167,13 @@ impl Default for MappingPool {
 impl MappingPool {
     /// A kept mapping of exactly `bytes` and `align`, ready to use.
     fn take(&mut self, bytes: usize, align: usize) -> Option<Mapping> {
+        if self
+            .hot
+            .as_ref()
+            .is_some_and(|m| m.bytes == bytes && m.align == align)
+        {
+            return self.hot.take();
+        }
         let i = self
             .kept
             .iter()
@@ -172,18 +186,31 @@ impl MappingPool {
         Some(m)
     }
 
-    /// Keep `m` for `take`; hands it back when the pool is full.
-    fn put(&mut self, m: Mapping) -> Result<(), Mapping> {
+    /// Keep `m` for `take`: the hot one, the one before it going to the
+    /// others (or unmapped, when they're full).
+    fn put(&mut self, m: Mapping) {
+        if let Some(old) = self.hot.replace(m) {
+            self.keep(old);
+        }
+    }
+
+    /// The hot mapping goes to the others.
+    fn settle(&mut self) {
+        if let Some(m) = self.hot.take() {
+            self.keep(m);
+        }
+    }
+
+    fn keep(&mut self, m: Mapping) {
         let kept_bytes: usize = self.kept.iter().map(|k| k.bytes).sum();
         if self.kept.len() >= self.max_count || kept_bytes + m.bytes > self.max_bytes {
-            return Err(m);
+            return;
         }
         #[cfg(target_os = "macos")]
         unsafe {
             libc::madvise(m.ptr.as_ptr().cast(), m.bytes, libc::MADV_FREE_REUSABLE);
         }
         self.kept.push(m);
-        Ok(())
     }
 }
 
@@ -195,6 +222,14 @@ impl MappingPool {
 pub(crate) struct Pool(Arc<std::sync::Mutex<MappingPool>>);
 
 impl Pool {
+    /// Take the hot mapping off the footprint (see `MappingPool::hot`):
+    /// the storage is idle.
+    pub(crate) fn settle(&self) {
+        if let Ok(mut pool) = self.0.lock() {
+            pool.settle();
+        }
+    }
+
     /// A mapping of `bytes`: one kept, or a new one.
     fn take(&self, bytes: usize, align: usize) -> Option<*mut u8> {
         if let Ok(mut pool) = self.0.lock() {
@@ -205,11 +240,10 @@ impl Pool {
         map(bytes, align)
     }
 
-    /// Keep the mapping for `take`, or unmap it.
+    /// Keep the mapping for `take`, or unmap it (when it drops).
     fn put(&self, m: Mapping) {
         if let Ok(mut pool) = self.0.lock() {
-            // Full: handed back, and unmapped as it drops.
-            let _ = pool.put(m);
+            pool.put(m);
         }
     }
 }
@@ -315,6 +349,16 @@ impl<T: Default> SlabCursor<T> {
     /// `len` default cells, in the next slot (a `Vec` when slabs can't
     /// hold them).
     pub(crate) fn cells(&mut self, len: usize) -> Cells<T> {
+        self.cells_with(len, |_| T::default())
+    }
+
+    /// `len` cells, the `i`th `f(i)`, in the next slot: for cells that are
+    /// about to be written, the slot isn't filled with defaults first.
+    pub(crate) fn cells_with(
+        &mut self,
+        len: usize,
+        mut f: impl FnMut(usize) -> T,
+    ) -> Cells<T> {
         let fits = self
             .slab
             .as_ref()
@@ -324,15 +368,13 @@ impl<T: Default> SlabCursor<T> {
             self.next = 0;
         }
         let Some(slab) = &self.slab else {
-            let mut vec = Vec::with_capacity(len);
-            vec.resize_with(len, T::default);
-            return Cells::from(vec);
+            return Cells::from((0..len).map(f).collect::<Vec<_>>());
         };
         let start = slab.slot(self.next);
         self.next += 1;
         unsafe {
             for i in 0..len {
-                ptr::write(start.add(i), T::default());
+                ptr::write(start.add(i), f(i));
             }
             // The slot is this row's alone (handed out once), its cells
             // written above; the `Vec` is never let reallocate or free it.
@@ -671,7 +713,10 @@ mod tests {
 
     #[test]
     fn a_pool_keeps_its_own_mappings() {
-        let kept = |pool: &Pool| pool.0.lock().unwrap().kept.len();
+        let kept = |pool: &Pool| {
+            let p = pool.0.lock().unwrap();
+            p.kept.len() + p.hot.is_some() as usize
+        };
         let (mut a, mut b) = (SlabCursor::<u64>::default(), SlabCursor::<u64>::default());
         let rows: Vec<_> = (0..SLAB_ROWS).map(|_| a.cells(8)).collect();
         let (pa, pb) = (a.pool().clone(), b.pool().clone());

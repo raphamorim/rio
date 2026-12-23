@@ -585,6 +585,9 @@ impl Storage<Square> {
         let mut resume = self.resume.take();
         let more = self.compress_rows(newest, max_blocks, &mut resume);
         self.resume = resume;
+        // Idle (this is the embedder's pass): nothing decoded for a read is
+        // kept resident for the next one.
+        self.slabs.pool().settle();
         more
     }
 
