@@ -135,6 +135,22 @@ pub trait Handler {
     /// Insert blank characters in current line starting from cursor.
     fn insert_blank(&mut self, _: usize) {}
 
+    /// DECIC: insert blank columns at the cursor column in every row of
+    /// the scrolling region.
+    fn insert_columns(&mut self, _: usize) {}
+
+    /// DECDC: delete columns at the cursor column in every row of the
+    /// scrolling region.
+    fn delete_columns(&mut self, _: usize) {}
+
+    /// DECBI: move the cursor left, or shift the scrolling region right
+    /// when the cursor is at the left margin.
+    fn back_index(&mut self) {}
+
+    /// DECFI: move the cursor right, or shift the scrolling region left
+    /// when the cursor is at the right margin.
+    fn forward_index(&mut self) {}
+
     /// Move cursor up `rows`.
     fn move_up(&mut self, _: usize) {}
 
@@ -1572,6 +1588,8 @@ impl<U: Handler> Perform for Performer<'_, U> {
             ('u', []) => handler.restore_cursor_position(),
             ('X', []) => handler.erase_chars(Column(next_param_or(1) as usize)),
             ('Z', []) => handler.move_backward_tabs(next_param_or(1)),
+            ('}', [b'\'']) => handler.insert_columns(next_param_or(1) as usize),
+            ('~', [b'\'']) => handler.delete_columns(next_param_or(1) as usize),
             _ => csi_unhandled!(),
         };
     }
@@ -1621,9 +1639,11 @@ impl<U: Handler> Perform for Performer<'_, U> {
                     intermediates
                 )
             }
+            (b'6', []) => self.handler.back_index(),
             (b'7', []) => self.handler.save_cursor_position(),
             (b'8', [b'#']) => self.handler.decaln(),
             (b'8', []) => self.handler.restore_cursor_position(),
+            (b'9', []) => self.handler.forward_index(),
             (b'=', []) => self.handler.set_keypad_application_mode(),
             (b'>', []) => self.handler.unset_keypad_application_mode(),
             // String terminator, do nothing (parser handles as string terminator).
@@ -2325,6 +2345,58 @@ mod tests {
                 self.sync_changes += 1;
             }
         }
+    }
+
+    /// Records the horizontal scrolling calls.
+    #[derive(Default)]
+    struct ColumnHandler {
+        calls: Vec<(&'static str, usize)>,
+    }
+
+    impl Handler for ColumnHandler {
+        fn insert_columns(&mut self, count: usize) {
+            self.calls.push(("decic", count));
+        }
+
+        fn delete_columns(&mut self, count: usize) {
+            self.calls.push(("decdc", count));
+        }
+
+        fn back_index(&mut self) {
+            self.calls.push(("decbi", 0));
+        }
+
+        fn forward_index(&mut self) {
+            self.calls.push(("decfi", 0));
+        }
+    }
+
+    #[test]
+    fn horizontal_scrolling_dispatch() {
+        let mut handler = ColumnHandler::default();
+        let mut processor = Processor::default();
+
+        processor.advance(&mut handler, b"\x1b['}\x1b[0'}\x1b[3'}");
+        processor.advance(&mut handler, b"\x1b['~\x1b[0'~\x1b[4'~");
+        processor.advance(&mut handler, b"\x1b6\x1b9");
+        assert_eq!(
+            handler.calls,
+            [
+                ("decic", 1),
+                ("decic", 1),
+                ("decic", 3),
+                ("decdc", 1),
+                ("decdc", 1),
+                ("decdc", 4),
+                ("decbi", 0),
+                ("decfi", 0),
+            ]
+        );
+
+        // Without the `'` intermediate these are other sequences.
+        handler.calls.clear();
+        processor.advance(&mut handler, b"\x1b[3}\x1b[3~\x1b[3 }\x1b[3 ~\x1b#6\x1b#9");
+        assert!(handler.calls.is_empty());
     }
 
     /// Captures Glyph Protocol replies, to observe `APC 2` dispatch.

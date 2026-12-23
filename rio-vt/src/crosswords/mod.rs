@@ -2178,6 +2178,80 @@ impl<U: EventListener> Crosswords<U> {
         }
     }
 
+    /// ICH on one row: insert `count` blanks at `col`, shifting the
+    /// rest of the row right and dropping what passes the right edge.
+    /// Blanks take the current background (BCE).
+    fn insert_cells_in_row(&mut self, line: Line, col: usize, count: usize) {
+        let bg = self.grid.template_style().bg;
+        let blank = self.grid.blank_with_bg(bg);
+        let columns = self.grid.columns();
+
+        // Ensure inserting within terminal bounds
+        let count = std::cmp::min(count, columns - col);
+        let num_cells = columns - (col + count);
+
+        self.damage.damage_line(line.0 as usize);
+        self.split_wide_seam(line, col, blank);
+        self.split_wide_seam(line, columns, blank);
+        // The last shifted cell lands on the row's final column; if it
+        // is a wide lead its spacer will not survive the shift, so
+        // clear the pair up front.
+        if num_cells > 0 {
+            let last_src = col + num_cells - 1;
+            if matches!(
+                self.grid[line][Column(last_src)].wide(),
+                crate::crosswords::square::Wide::Wide
+            ) {
+                self.clear_pair_preserving_wrapline(line, last_src, blank);
+            }
+        }
+
+        let row = &mut self.grid[line];
+        row.has_styles |= blank.carries_style();
+        row.insert_cells(col, count, blank);
+    }
+
+    /// DCH on one row: delete `count` cells at `col`, shifting the rest
+    /// of the row left and filling from the right edge with blanks that
+    /// take the current background (BCE).
+    fn delete_cells_in_row(&mut self, line: Line, col: usize, count: usize) {
+        let columns = self.grid.columns();
+        let bg = self.grid.template_style().bg;
+        let blank = self.grid.blank_with_bg(bg);
+
+        // Ensure deleting within terminal bounds.
+        let count = std::cmp::min(count, columns);
+
+        self.damage.damage_line(line.0 as usize);
+        self.split_wide_seam(line, col, blank);
+        self.split_wide_seam(line, (col + count).min(columns), blank);
+        self.split_wide_seam(line, columns, blank);
+        let row = &mut self.grid[line];
+        row.has_styles |= blank.carries_style();
+        row.delete_cells(col, count, blank);
+    }
+
+    /// Apply a per-row shift to every row of the scrolling region, for
+    /// DECIC, DECDC, DECBI and DECFI. Rio has no left and right margins
+    /// (DECSLRM), so the region spans the full width; nothing happens
+    /// when the cursor is above or below it. Image cells from `col`
+    /// onward stop showing their slices, as with ICH and DCH.
+    fn shift_region_columns(
+        &mut self,
+        col: usize,
+        mut shift: impl FnMut(&mut Self, Line),
+    ) {
+        let region = self.scroll_region.clone();
+        if !region.contains(&self.grid.cursor.pos.row) {
+            return;
+        }
+        for line in region.start.0..region.end.0 {
+            shift(self, Line(line));
+        }
+        let columns = self.grid.columns();
+        self.clip_atlas_placements(region.start.0, region.end.0, col, columns);
+    }
+
     /// Append `c` to the cluster of the cell most recently written at
     /// the cursor (legacy zero-width semantics: `saturating_sub`
     /// column math, so a mark at column 0 targets column 0).
@@ -4067,22 +4141,9 @@ impl<U: EventListener> Handler for Crosswords<U> {
     #[inline]
     fn delete_chars(&mut self, count: usize) {
         let columns = self.grid.columns();
-        let bg = self.grid.template_style().bg;
-        let blank = self.grid.blank_with_bg(bg);
-
-        // Ensure deleting within terminal bounds.
-        let count = std::cmp::min(count, columns);
-
         let start = self.grid.cursor.pos.col.0;
-
         let line = self.grid.cursor.pos.row;
-        self.damage.damage_line(line.0 as usize);
-        self.split_wide_seam(line, start, blank);
-        self.split_wide_seam(line, (start + count).min(columns), blank);
-        self.split_wide_seam(line, columns, blank);
-        let row = &mut self.grid[line];
-        row.has_styles |= blank.carries_style();
-        row.delete_cells(start, count, blank);
+        self.delete_cells_in_row(line, start, count);
         // Image cells in the shifted tail stop showing their slices
         // (placement-model approximation, like other placement-based
         // terminals).
@@ -4105,41 +4166,53 @@ impl<U: EventListener> Handler for Crosswords<U> {
 
     #[inline]
     fn insert_blank(&mut self, count: usize) {
-        let bg = self.grid.template_style().bg;
-        let blank = self.grid.blank_with_bg(bg);
-
-        // Ensure inserting within terminal bounds
-        let count =
-            std::cmp::min(count, self.grid.columns() - self.grid.cursor.pos.col.0);
-
-        let source = self.grid.cursor.pos.col;
-        let destination = self.grid.cursor.pos.col.0 + count;
-        let num_cells = self.grid.columns() - destination;
-
+        let source = self.grid.cursor.pos.col.0;
         let line = self.grid.cursor.pos.row;
-        self.damage.damage_line(line.0 as usize);
-        self.split_wide_seam(line, source.0, blank);
-        self.split_wide_seam(line, self.grid.columns(), blank);
-        // The last shifted cell lands on the row's final column; if it
-        // is a wide lead its spacer will not survive the shift, so
-        // clear the pair up front.
-        if num_cells > 0 {
-            let last_src = source.0 + num_cells - 1;
-            if matches!(
-                self.grid[line][Column(last_src)].wide(),
-                crate::crosswords::square::Wide::Wide
-            ) {
-                self.clear_pair_preserving_wrapline(line, last_src, blank);
-            }
-        }
-
-        let row = &mut self.grid[line];
-        row.has_styles |= blank.carries_style();
-        row.insert_cells(source.0, count, blank);
+        self.insert_cells_in_row(line, source, count);
         // Placement-model approximation: image cells from the insert
         // point onward stop showing their slices.
         let columns = self.grid.columns();
-        self.clip_atlas_placements(line.0, line.0 + 1, source.0, columns);
+        self.clip_atlas_placements(line.0, line.0 + 1, source, columns);
+    }
+
+    #[inline]
+    fn insert_columns(&mut self, count: usize) {
+        let col = self.grid.cursor.pos.col.0;
+        self.shift_region_columns(col, |cw, line| {
+            cw.insert_cells_in_row(line, col, count)
+        });
+    }
+
+    #[inline]
+    fn delete_columns(&mut self, count: usize) {
+        let col = self.grid.cursor.pos.col.0;
+        self.shift_region_columns(col, |cw, line| {
+            cw.delete_cells_in_row(line, col, count)
+        });
+    }
+
+    #[inline]
+    fn back_index(&mut self) {
+        self.grid.cursor.should_wrap = false;
+        if self.grid.cursor.pos.col == Column(0) {
+            self.insert_columns(1);
+        } else {
+            self.grid.cursor.pos.col -= 1;
+            self.damage_cursor();
+        }
+    }
+
+    #[inline]
+    fn forward_index(&mut self) {
+        self.grid.cursor.should_wrap = false;
+        if self.grid.cursor.pos.col == self.grid.last_column() {
+            // Scrolling the region left drops its left-most column, not
+            // the one under the cursor.
+            self.shift_region_columns(0, |cw, line| cw.delete_cells_in_row(line, 0, 1));
+        } else {
+            self.grid.cursor.pos.col += 1;
+            self.damage_cursor();
+        }
     }
 
     #[inline]
@@ -4968,10 +5041,12 @@ impl<U: EventListener> Handler for Crosswords<U> {
         match intermediate {
             None => {
                 trace!("Reporting primary device attributes");
-                // 62: VT220, 4: sixel, 6: selective erase, 22: ANSI
-                // color, 52: clipboard access via OSC 52 (probed by
-                // tcell and others before enabling clipboard writes).
-                let text = String::from("\x1b[?62;4;6;22;52c");
+                // 62: VT220, 4: sixel, 6: selective erase, 21:
+                // horizontal scrolling (DECIC, DECDC, DECBI, DECFI),
+                // 22: ANSI color, 52: clipboard access via OSC 52
+                // (probed by tcell and others before enabling
+                // clipboard writes).
+                let text = String::from("\x1b[?62;4;6;21;22;52c");
                 self.reply(text);
             }
             Some('>') => {
@@ -12607,6 +12682,159 @@ mod tests {
         assert_eq!(cw.grid[Line(0)][Column(3)].c(), '\0');
     }
 
+    /// Four rows "abcdef", "ghijkl", "mnopqr", "stuvwx" on a 6x4 grid,
+    /// then `seq`.
+    fn columns_term(seq: &[u8]) -> Crosswords<VoidListener> {
+        let mut cw = new_term(6, 4);
+        let mut parser = crate::performer::handler::Processor::default();
+        parser.advance(&mut cw, b"abcdef\r\nghijkl\r\nmnopqr\r\nstuvwx");
+        parser.advance(&mut cw, seq);
+        cw
+    }
+
+    fn screen_text(cw: &Crosswords<VoidListener>) -> Vec<String> {
+        (0..cw.grid.screen_lines() as i32)
+            .map(|y| {
+                (0..cw.grid.columns())
+                    .map(|x| match cw.grid[Line(y)][Column(x)].c() {
+                        '\0' => ' ',
+                        c => c,
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn decic_inserts_columns_in_the_scrolling_region() {
+        // Region rows 2..=3, cursor at row 2, column 3.
+        let cw = columns_term(b"\x1b[2;3r\x1b[2;3H\x1b[2'}");
+        assert_eq!(screen_text(&cw), ["abcdef", "gh  ij", "mn  op", "stuvwx"]);
+        assert_eq!(cw.grid.cursor.pos, Pos::new(Line(1), Column(2)));
+        // Occupancy follows the shift.
+        assert_eq!(cw.grid[Line(1)].occ, 6);
+
+        // The default count is 1, a count of 0 is 1, and a count past
+        // the right edge blanks the rest of the row.
+        let cw = columns_term(b"\x1b[1;5H\x1b['}");
+        assert_eq!(screen_text(&cw)[0], "abcd e");
+        assert_eq!(screen_text(&cw)[3], "stuv w");
+        let cw = columns_term(b"\x1b[1;5H\x1b[0'}");
+        assert_eq!(screen_text(&cw)[0], "abcd e");
+        let cw = columns_term(b"\x1b[1;5H\x1b[99'}");
+        assert_eq!(screen_text(&cw), ["abcd  ", "ghij  ", "mnop  ", "stuv  "]);
+    }
+
+    #[test]
+    fn decdc_deletes_columns_in_the_scrolling_region() {
+        let cw = columns_term(b"\x1b[2;3r\x1b[3;2H\x1b[2'~");
+        assert_eq!(screen_text(&cw), ["abcdef", "gjkl  ", "mpqr  ", "stuvwx"]);
+        assert_eq!(cw.grid.cursor.pos, Pos::new(Line(2), Column(1)));
+
+        let cw = columns_term(b"\x1b[1;2H\x1b[0'~");
+        assert_eq!(screen_text(&cw)[0], "acdef ");
+        let cw = columns_term(b"\x1b[1;2H\x1b[99'~");
+        assert_eq!(screen_text(&cw), ["a     ", "g     ", "m     ", "s     "]);
+    }
+
+    #[test]
+    fn decic_and_decdc_do_nothing_outside_the_scrolling_region() {
+        let before = screen_text(&columns_term(b""));
+        let cw = columns_term(b"\x1b[2;3r\x1b[1;3H\x1b[2'}\x1b[4;3H\x1b[2'~");
+        assert_eq!(screen_text(&cw), before);
+    }
+
+    #[test]
+    fn decic_and_decdc_fill_with_the_background_color() {
+        for seq in [
+            &b"\x1b[1;3H\x1b[44m\x1b[2'}"[..],
+            b"\x1b[1;3H\x1b[44m\x1b[2'~",
+        ] {
+            let cw = columns_term(seq);
+            let col = if seq.ends_with(b"}") { 2 } else { 5 };
+            for y in 0..4 {
+                let cell = cw.grid[Line(y)][Column(col)];
+                assert!(cell.is_bg_only() && cell != Square::default());
+            }
+        }
+    }
+
+    #[test]
+    fn decic_and_decdc_clear_split_wide_chars() {
+        // DECIC pushes a wide lead onto the last column: its spacer
+        // falls off, so the pair is cleared.
+        let mut cw = new_term(4, 2);
+        cw.goto(Line(1), Column(2));
+        cw.input('\u{5BBD}');
+        cw.goto(Line(0), Column(0));
+        cw.insert_columns(1);
+        assert_eq!(cw.grid[Line(1)][Column(3)].wide(), Wide::Narrow);
+        assert_eq!(cw.grid[Line(1)][Column(3)].c(), '\0');
+
+        // DECDC at the spacer of a wide char clears its lead.
+        let mut cw = new_term(4, 2);
+        cw.goto(Line(1), Column(0));
+        cw.input('\u{5BBD}');
+        cw.input('x');
+        cw.goto(Line(0), Column(1));
+        cw.delete_columns(1);
+        assert_eq!(cw.grid[Line(1)][Column(0)].wide(), Wide::Narrow);
+        assert_eq!(cw.grid[Line(1)][Column(0)].c(), '\0');
+        assert_eq!(cw.grid[Line(1)][Column(1)].c(), 'x');
+    }
+
+    #[test]
+    fn decic_damages_every_row_of_the_region() {
+        let mut cw = columns_term(b"\x1b[2;3r");
+        cw.reset_damage();
+        let mut parser = crate::performer::handler::Processor::default();
+        parser.advance(&mut cw, b"\x1b[2;1H\x1b['}");
+        let lines: Vec<usize> = match cw.damage() {
+            TermDamage::Partial(it) => it.map(|l| l.line).collect(),
+            TermDamage::Full => panic!("expected partial damage"),
+        };
+        assert!(lines.contains(&1) && lines.contains(&2));
+    }
+
+    #[test]
+    fn decbi_moves_left_or_shifts_the_region_right() {
+        let cw = columns_term(b"\x1b[1;3H\x1b6");
+        assert_eq!(screen_text(&cw)[0], "abcdef");
+        assert_eq!(cw.grid.cursor.pos, Pos::new(Line(0), Column(1)));
+
+        let cw = columns_term(b"\x1b[2;3r\x1b[2;1H\x1b6");
+        assert_eq!(screen_text(&cw), ["abcdef", " ghijk", " mnopq", "stuvwx"]);
+        assert_eq!(cw.grid.cursor.pos, Pos::new(Line(1), Column(0)));
+    }
+
+    #[test]
+    fn decfi_moves_right_or_shifts_the_region_left() {
+        let cw = columns_term(b"\x1b[1;3H\x1b9");
+        assert_eq!(screen_text(&cw)[0], "abcdef");
+        assert_eq!(cw.grid.cursor.pos, Pos::new(Line(0), Column(3)));
+
+        let cw = columns_term(b"\x1b[2;3r\x1b[2;6H\x1b9");
+        assert_eq!(screen_text(&cw), ["abcdef", "hijkl ", "nopqr ", "stuvwx"]);
+        assert_eq!(cw.grid.cursor.pos, Pos::new(Line(1), Column(5)));
+    }
+
+    #[test]
+    fn decbi_and_decfi_clear_pending_wrap() {
+        // "stuvwx" filled row 3, so the wrap is pending at column 5.
+        let cw = columns_term(b"\x1b6");
+        assert!(!cw.grid.cursor.should_wrap);
+        assert_eq!(cw.grid.cursor.pos, Pos::new(Line(3), Column(4)));
+
+        let mut cw = columns_term(b"\x1b9");
+        assert!(!cw.grid.cursor.should_wrap);
+        assert_eq!(cw.grid.cursor.pos, Pos::new(Line(3), Column(5)));
+        assert_eq!(screen_text(&cw)[0], "bcdef ");
+        // The next character overwrites the last column, no wrap.
+        let mut parser = crate::performer::handler::Processor::default();
+        parser.advance(&mut cw, b"Z");
+        assert_eq!(screen_text(&cw)[3], "tuvwxZ");
+    }
+
     /// EL to the left of the cursor erases the lead of a pair the
     /// cursor sits on; the spacer past the cleared range must go too.
     #[test]
@@ -15115,7 +15343,7 @@ mod tests {
         let mut queued = Vec::new();
         queued.extend(sunk.lock().unwrap().drain(..));
         assert_eq!(queued.len(), 2);
-        assert_eq!(queued[0], "\x1b[?62;4;6;22;52c");
+        assert_eq!(queued[0], "\x1b[?62;4;6;21;22;52c");
         assert!(queued[1].starts_with("\x1bP>|Rio "));
         let mut again = Vec::new();
         again.extend(sunk.lock().unwrap().drain(..));
