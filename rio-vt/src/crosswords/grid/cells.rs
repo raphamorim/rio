@@ -130,9 +130,11 @@ impl Drop for Mapping {
 ///
 /// On macOS a kept mapping's pages are marked reusable, which takes them
 /// off the footprint at once and back, usually without faulting, when it's
-/// used again (the two calls must pair); so more are kept there. Elsewhere
-/// a kept mapping stays resident, so a few, and at most `max_bytes`: a wide
-/// terminal's slabs are big.
+/// used again (the two calls must pair); so some are kept there, at most
+/// `max_bytes`: a wide terminal's slabs are big. Elsewhere a kept mapping
+/// would stay resident, so none are (only the hot one, until the history is
+/// next compressed): like Ghostty, which only keeps spare pages where an
+/// idle one costs no memory.
 struct MappingPool {
     /// The one let go of last, as it is: a block decoded to be read and
     /// dropped, again and again, takes the same mapping back with no
@@ -157,8 +159,8 @@ impl Default for MappingPool {
             MappingPool {
                 hot: None,
                 kept: Vec::new(),
-                max_count: 8,
-                max_bytes: 16 << 20,
+                max_count: 0,
+                max_bytes: 0,
             }
         }
     }
