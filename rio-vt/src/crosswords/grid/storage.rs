@@ -626,15 +626,24 @@ impl Storage<Square> {
             return self.encode_from(order, count, at.k, max_blocks, ring, resume);
         }
 
-        // How many rows still point at each encoding, the viewport's too:
-        // one whose rows were mostly written (and so made plain) is
-        // unpacked whole and compressed again with them, so a few rows
-        // don't keep all of it. A block's rows sit together, so the last
-        // one looked up is nearly always the one.
+        let live = self.live_counts();
+        self.unpack_and_drop_copies(&order, count, max_blocks.is_some(), &live);
+
+        self.encode_from(order, count, 0, max_blocks, ring, resume)
+    }
+
+    /// How many rows still point at each encoding (the viewport's too), and
+    /// how many it holds: its key to `(rows, of)`. One whose rows were
+    /// mostly written (and so made plain) is unpacked whole and compressed
+    /// again with them, so a few rows don't keep all of it. A block's rows
+    /// sit together, so the last one looked up is nearly always the one.
+    fn live_counts(&self) -> FxHashMap<*const compress::Encoded, (usize, usize)> {
         let mut live: FxHashMap<*const compress::Encoded, (usize, usize)> =
             FxHashMap::default();
-        let mut counts: Vec<(*const compress::Encoded, usize, usize)> = Vec::new();
         let mut run: Option<(*const compress::Encoded, usize, usize)> = None;
+        let mut flush = |done: (*const compress::Encoded, usize, usize)| {
+            live.entry(done.0).or_insert((0, done.2)).0 += done.1;
+        };
         for row in &self.inner {
             let Some(block) = &row.packed else { continue };
             let key = Arc::as_ptr(&block.data);
@@ -642,32 +651,43 @@ impl Storage<Square> {
                 Some((k, rows, _)) if *k == key => *rows += 1,
                 _ => {
                     if let Some(done) = run.take() {
-                        counts.push(done);
+                        flush(done);
                     }
                     run = Some((key, 1, block.len()));
                 }
             }
         }
-        counts.extend(run);
-        for (key, rows, of) in counts {
-            live.entry(key).or_insert((0, of)).0 += rows;
+        if let Some(done) = run {
+            flush(done);
         }
+        live
+    }
+
+    /// The first part of a compression pass, over the rows oldest first
+    /// (`order`, `count` of them): rows of a sparse block (per `live`) are
+    /// unpacked, and the decoded copies reads made go: rows point to a copy
+    /// of their block without. `stepped`: a pass in steps (while someone
+    /// may be looking) keeps the decoded block just above the viewport:
+    /// what's drawn reads a little past its top (a search's matches running
+    /// into it), and dropped it would be decoded again by the next frame,
+    /// and dropped again.
+    fn unpack_and_drop_copies(
+        &mut self,
+        order: &impl Fn(usize) -> usize,
+        count: usize,
+        stepped: bool,
+        live: &FxHashMap<*const compress::Encoded, (usize, usize)>,
+    ) {
         let sparse = |data: *const compress::Encoded| {
             live.get(&data).is_some_and(|&(rows, of)| rows * 2 < of)
         };
-
-        // Decoded copies go: rows point to a copy of their block without.
         let mut fresh: FxHashMap<*const Block<Square>, Arc<Block<Square>>> =
             FxHashMap::default();
         // The last block looked up: whether its rows are unpacked, or the
         // copy they take.
         type Seen = (*const Block<Square>, bool, Option<Arc<Block<Square>>>);
         let mut prev: Option<Seen> = None;
-        // A pass in steps (while someone may be looking) keeps the decoded
-        // block just above the viewport: what's drawn reads a little past
-        // its top (a search's matches running into it), and dropped it
-        // would be decoded again by the next frame, and dropped again.
-        let near = if max_blocks.is_some() {
+        let near = if stepped {
             count.saturating_sub(BLOCK_ROWS)
         } else {
             count
@@ -700,8 +720,28 @@ impl Storage<Square> {
                 row.packed = Some(copy);
             }
         }
+    }
 
-        self.encode_from(order, count, 0, max_blocks, ring, resume)
+    /// The run of plain rows starting at the `k`-th (oldest first), at most
+    /// a block of them, as their raw indices; `k` moves past them. Empty
+    /// when the row at `k` is compressed or has no cells (headroom).
+    fn next_run(
+        &self,
+        order: &impl Fn(usize) -> usize,
+        count: usize,
+        k: &mut usize,
+        run: &mut Vec<usize>,
+    ) {
+        run.clear();
+        while *k < count && run.len() < BLOCK_ROWS {
+            let index = order(*k);
+            let row = &self.inner[index];
+            if row.packed.is_some() || row.inner.is_empty() {
+                break;
+            }
+            run.push(index);
+            *k += 1;
+        }
     }
 
     /// The encoding part of [`Self::compress_from`], from the `k`-th row.
@@ -717,17 +757,7 @@ impl Storage<Square> {
         let mut made = 0;
         let mut run = Vec::with_capacity(BLOCK_ROWS);
         while k < count {
-            run.clear();
-            while k < count && run.len() < BLOCK_ROWS {
-                let index = order(k);
-                let row = &self.inner[index];
-                // Headroom rows have nothing to compress.
-                if row.packed.is_some() || row.inner.is_empty() {
-                    break;
-                }
-                run.push(index);
-                k += 1;
-            }
+            self.next_run(&order, count, &mut k, &mut run);
             let full = run.len() == BLOCK_ROWS;
             let before_packed = k < count;
             if run.is_empty() || !(full || before_packed) {
