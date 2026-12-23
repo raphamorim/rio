@@ -61,6 +61,9 @@ enum Plane {
     Same(u8),
     /// An LZ4 block of the plane.
     Lz4(Box<[u8]>),
+    /// The plane as it is, where LZ4 wouldn't make it smaller (binary
+    /// output): a block is never bigger than its cells.
+    Raw(Box<[u8]>),
 }
 
 /// A block's encoded rows and what reading them needs.
@@ -84,7 +87,7 @@ impl Encoded {
             .iter()
             .map(|p| match p {
                 Plane::Same(_) => 0,
-                Plane::Lz4(b) => b.len(),
+                Plane::Lz4(b) | Plane::Raw(b) => b.len(),
             })
             .sum::<usize>()
             + self.rows.len() * std::mem::size_of::<RowMeta>()
@@ -231,7 +234,11 @@ fn encode_with(rows: &[&Row<Square>], scratch: &mut Scratch) -> Block<Square> {
             _ => {
                 let n = lz4_flex::block::compress_into(plane, lz4)
                     .expect("room for any block's worst case");
-                Plane::Lz4(Box::from(&lz4[..n]))
+                if n < cells {
+                    Plane::Lz4(Box::from(&lz4[..n]))
+                } else {
+                    Plane::Raw(Box::from(&plane[..]))
+                }
             }
         }
     });
@@ -417,19 +424,26 @@ fn decode_with(
         .enumerate()
         .fold(0u64, |acc, (b, p)| match p {
             Plane::Same(byte) => acc | (*byte as u64) << (8 * b),
-            Plane::Lz4(_) => acc,
+            Plane::Lz4(_) | Plane::Raw(_) => acc,
         });
     bits.clear();
     bits.resize(cells, same);
     plane.clear();
     plane.resize(cells, 0);
     for (b, p) in data.planes.iter().enumerate() {
-        let Plane::Lz4(lz4) = p else { continue };
-        // Encoded here from this size; anything else is memory corruption.
-        let n = lz4_flex::block::decompress_into(lz4, plane)
-            .expect("a compressed history block decodes");
-        assert_eq!(n, cells, "a compressed history block's size");
-        for (cell, &byte) in bits.iter_mut().zip(plane.iter()) {
+        let bytes: &[u8] = match p {
+            Plane::Same(_) => continue,
+            Plane::Raw(raw) => raw,
+            Plane::Lz4(lz4) => {
+                // Encoded here from this size; anything else is memory
+                // corruption.
+                let n = lz4_flex::block::decompress_into(lz4, plane)
+                    .expect("a compressed history block decodes");
+                assert_eq!(n, cells, "a compressed history block's size");
+                plane
+            }
+        };
+        for (cell, &byte) in bits.iter_mut().zip(bytes.iter()) {
             *cell |= (byte as u64) << (8 * b);
         }
     }
@@ -1192,6 +1206,54 @@ mod tests {
             a.term.format(FormatOptions::plain().with_scrollback(true)),
             b.term.format(FormatOptions::plain().with_scrollback(true))
         );
+    }
+
+    #[test]
+    fn incompressible_output_is_stored_raw_and_reads_the_same() {
+        // Pseudo-random bytes as characters: no run, nothing for LZ4.
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let mut text = String::new();
+        for _ in 0..1500 {
+            for _ in 0..30 {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                text.push(char::from_u32(0x4e00 + (x % 20_000) as u32).unwrap());
+            }
+            text.push_str("\r\n");
+        }
+        let (mut a, mut b) = (T::new(60, 5, 3_000), T::new(60, 5, 3_000));
+        a.feed(text.as_bytes());
+        b.feed(text.as_bytes());
+        assert!(!a.term.compress_history(None));
+        assert!(a.packed() > 0);
+        let m = a.term.history_memory();
+        // Never more than the cells it holds (8 bytes each) and a little.
+        assert!(
+            m.compressed_bytes < m.compressed_rows * 60 * 8 + 64 * 1024,
+            "{m:?}"
+        );
+        assert_eq!(a.read(), b.read());
+    }
+
+    #[test]
+    fn clearing_history_while_scrolled_back_over_compressed_rows() {
+        use crate::crosswords::grid::Scroll;
+        let (mut a, mut b) = twins(30, 5, 3_000, 2_000);
+        for t in [&mut a, &mut b] {
+            t.term.scroll_display(Scroll::Top);
+        }
+        both(&mut a, &mut b, b"\x1b[3J");
+        assert_eq!(a.term.grid.display_offset(), 0);
+        assert_eq!(a.term.history_memory().compressed_rows, 0);
+        // History again, compressed again, scrolled back through.
+        both(&mut a, &mut b, &output(900));
+        assert!(!a.term.compress_history(None));
+        assert!(a.packed() > 0);
+        for t in [&mut a, &mut b] {
+            t.term.scroll_display(Scroll::Top);
+        }
+        assert_eq!(a.read(), b.read());
     }
 
     /// Every match of `re`, left to right from the top of the history.

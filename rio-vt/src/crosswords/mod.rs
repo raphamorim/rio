@@ -1462,16 +1462,29 @@ impl<U: EventListener> Crosswords<U> {
 
     /// Compress cold scrollback: history rows above the viewport, packed a
     /// block of rows at a time (byte planes, LZ4; about 25-30x smaller on
-    /// real output). Reading a compressed row decodes its block (once,
-    /// kept until the next call); changing one makes it plain again.
-    /// Nothing else changes: text, snapshots, search and selection read
-    /// the same.
+    /// real output; a block that LZ4 can't shrink is stored raw). Reading
+    /// a compressed row decodes its block; changing one makes it plain
+    /// again. Nothing else changes: text, snapshots, search and selection
+    /// read the same.
+    ///
+    /// What reads decode is bounded: a snapshot, a copy or a search over
+    /// more than 512 lines decodes into a scratch freed when it returns;
+    /// other reads (what's drawn, vi motions, short searches) fill the
+    /// blocks' caches, and scrolling through [`Crosswords::scroll_display`]
+    /// drops all but the 8 blocks nearest the viewport, once it has moved a
+    /// block of rows. (A caller of the grid's own `scroll_display` gets no
+    /// such trim.) A call here drops the rest, except that a pass in steps
+    /// (`max_blocks`) keeps the block just above the viewport decoded.
+    /// A column resize decodes all the history to reflow it, and leaves it
+    /// plain until this is called again.
     ///
     /// `max_blocks` bounds the work (`None`: all of it); the result says
     /// whether more is left, so an embedder can call it again while idle
     /// until it returns false. Call it once output has been quiet for a
     /// moment, and again after something read the history (a snapshot,
-    /// a search) to drop the decoded copies.
+    /// a search) to drop the decoded copies. The rows the ring keeps past
+    /// the history for a later grow (up to 1,000) are compressed too, and
+    /// counted by [`history_memory`](Self::history_memory).
     pub fn compress_history(&mut self, max_blocks: Option<usize>) -> bool {
         // Both screens: the primary one is inactive under an alt-screen
         // program (the alt screen has no history).

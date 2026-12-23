@@ -660,6 +660,7 @@ impl<T> Grid<T> {
 
         // Reset display offset.
         self.display_offset = 0;
+        self.trimmed_at = 0;
     }
 
     /// This is used only for initializing after loading ref-tests.
