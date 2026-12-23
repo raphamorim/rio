@@ -106,15 +106,16 @@ impl Marks {
         self.clear_range(len, usize::MAX);
     }
 
-    /// Cells `start..start + count` were deleted and the rest shifted left.
-    pub fn delete(&mut self, start: usize, count: usize) {
+    /// Cells `start..start + count` were deleted and the rest before
+    /// `end` shifted left. Entries from `end` on stay.
+    pub fn delete(&mut self, start: usize, count: usize, end: usize) {
         let Some(v) = &mut self.0 else { return };
         if v.is_empty() || count == 0 {
             return;
         }
         v.retain_mut(|(c, _)| {
             let col = *c as usize;
-            if col < start {
+            if col < start || col >= end {
                 true
             } else if col < start + count {
                 false
@@ -125,18 +126,19 @@ impl Marks {
         });
     }
 
-    /// `count` cells were inserted at `start`, shifting the rest right
-    /// and dropping cells pushed past `len`.
-    pub fn insert(&mut self, start: usize, count: usize, len: usize) {
+    /// `count` cells were inserted at `start`, shifting the rest before
+    /// `end` right and dropping cells pushed to `end` or past it.
+    /// Entries from `end` on stay.
+    pub fn insert(&mut self, start: usize, count: usize, end: usize) {
         let Some(v) = &mut self.0 else { return };
         if v.is_empty() || count == 0 {
             return;
         }
         v.retain_mut(|(c, _)| {
             let col = *c as usize;
-            if col < start {
+            if col < start || col >= end {
                 true
-            } else if col + count < len {
+            } else if col + count < end {
                 *c = (col + count) as u16;
                 true
             } else {
@@ -271,11 +273,28 @@ mod tests {
     #[test]
     fn delete_insert_shift() {
         let mut m = build(&[(1, "a"), (3, "b"), (4, "c"), (8, "d")]);
-        m.delete(3, 2);
+        m.delete(3, 2, usize::MAX);
         assert_eq!(cols(&m), vec![(1, "a".into()), (6, "d".into())]);
         let mut m = build(&[(1, "a"), (3, "b"), (8, "d")]);
         m.insert(2, 2, 10);
         assert_eq!(cols(&m), vec![(1, "a".into()), (5, "b".into())]);
+    }
+
+    #[test]
+    fn delete_insert_stop_at_end() {
+        // Entries from `end` on (past a right margin) don't move.
+        let mut m = build(&[(1, "a"), (2, "b"), (5, "c"), (6, "d")]);
+        m.delete(1, 1, 6);
+        assert_eq!(
+            cols(&m),
+            vec![(1, "b".into()), (4, "c".into()), (6, "d".into())]
+        );
+        let mut m = build(&[(1, "a"), (4, "b"), (5, "c"), (6, "d")]);
+        m.insert(1, 1, 6);
+        assert_eq!(
+            cols(&m),
+            vec![(2, "a".into()), (5, "b".into()), (6, "d".into())]
+        );
     }
 
     #[test]

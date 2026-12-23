@@ -441,20 +441,33 @@ impl<T> Row<T> {
         });
     }
 
-    /// Delete `count` cells at `start`, filling the right edge with `blank`.
+    /// Delete `count` cells at `start`, shifting the cells before `end`
+    /// left and filling the gap this leaves before `end` with `blank`.
+    /// The cells from `end` on (a right margin) stay as they are.
     #[inline]
-    pub fn delete_cells(&mut self, start: usize, count: usize, blank: T)
+    pub fn delete_cells(&mut self, start: usize, end: usize, count: usize, blank: T)
     where
         T: Copy + Default + PartialEq + GridSquare,
     {
         let len = self.inner.len();
-        debug_assert!(start <= len);
+        debug_assert!(start <= end && end <= len);
+        if end < len {
+            let count = count.min(end - start);
+            self.inner.copy_within(start + count..end, start);
+            self.inner[end - count..end].fill(blank);
+            self.marks.delete(start, count, end);
+            self.dirty = true;
+            // The cells from `end` on are untouched, so they are still
+            // the row's tail when they were before.
+            self.set_occ(max(self.occ(), end));
+            return;
+        }
         let count = count.min(len - start);
         let occ = self.occ();
         let tail_was_blank = occ == len || self.inner[occ] == blank;
         self.inner.copy_within(start + count..len, start);
         self.inner[len - count..].fill(blank);
-        self.marks.delete(start, count);
+        self.marks.delete(start, count, len);
         self.dirty = true;
         if count > 0 {
             self.fill_tail = ends_with_fill(&[blank]);
@@ -473,14 +486,25 @@ impl<T> Row<T> {
         });
     }
 
-    /// Insert `count` copies of `blank` at `start`, dropping cells past the end.
+    /// Insert `count` copies of `blank` at `start`, dropping the cells
+    /// shifted to `end` or past it. The cells from `end` on (a right
+    /// margin) stay as they are.
     #[inline]
-    pub fn insert_cells(&mut self, start: usize, count: usize, blank: T)
+    pub fn insert_cells(&mut self, start: usize, end: usize, count: usize, blank: T)
     where
         T: Copy + PartialEq,
     {
         let len = self.inner.len();
-        debug_assert!(start <= len);
+        debug_assert!(start <= end && end <= len);
+        if end < len {
+            let count = count.min(end - start);
+            self.inner.copy_within(start..end - count, start + count);
+            self.inner[start..start + count].fill(blank);
+            self.marks.insert(start, count, end);
+            self.dirty = true;
+            self.set_occ(max(self.occ(), end));
+            return;
+        }
         let count = count.min(len - start);
         let occ = self.occ();
         let tail_was_blank = occ < len && self.inner[occ] == blank;

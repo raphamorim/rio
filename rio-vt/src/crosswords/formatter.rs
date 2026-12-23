@@ -913,7 +913,8 @@ impl<U: EventListener> Crosswords<U> {
             out,
             primary,
             (at.row.0, at.col.0),
-            0,
+            (0, 0),
+            primary.columns(),
             primary.cursor.should_wrap,
         );
         // Its pending wrap's rewrite cleared the row's soft wrap: write
@@ -1105,32 +1106,35 @@ impl<U: EventListener> Crosswords<U> {
     }
 
     /// Move the client's cursor to `grid`'s row `row`, column `col`; the
-    /// client's row is `row - offset` (origin mode's rows start at the
-    /// scroll region). With `pending_wrap`, the cell under it is written
-    /// again, which puts the client's cursor in the same spot with the same
-    /// pending wrap.
+    /// client's row and column are `row - offset.0` and `col - offset.1`
+    /// (origin mode's start at the margins). With `pending_wrap` and the
+    /// cursor on the column before `right` (where printing wraps), the
+    /// cell under it is written again, which puts the client's cursor in
+    /// the same spot with the same pending wrap.
     fn place_cursor(
         &self,
         out: &mut Out,
         grid: &Grid<Square>,
         (row, col): (i32, usize),
-        offset: i32,
+        offset: (i32, usize),
+        right: usize,
         pending_wrap: bool,
     ) {
         let row = row.clamp(0, grid.screen_lines() as i32 - 1);
         let col = col.min(grid.columns() - 1);
-        let to = (row - offset).max(0) + 1;
-        if pending_wrap && col + 1 == grid.columns() {
+        let to = (row - offset.0).max(0) + 1;
+        let col_to = col.saturating_sub(offset.1) + 1;
+        if pending_wrap && col + 1 == right {
             let line = &grid[Line(row)][..];
             // Under a wide character the cursor is on its second column.
             let pair = line[col].is_spacer() && col > 0 && line[col - 1].is_wide();
             let at = if pair { col - 1 } else { col };
-            let _ = write!(out.s, "\x1b[{to};{}H", at + 1);
+            let _ = write!(out.s, "\x1b[{to};{}H", at.saturating_sub(offset.1) + 1);
             out.p_kind = grid[Line(row)].semantic_prompt;
             out.cell(grid, Pos::new(Line(row), Column(at)));
             out.unstyled();
         } else {
-            let _ = write!(out.s, "\x1b[{to};{}H", col + 1);
+            let _ = write!(out.s, "\x1b[{to};{col_to}H");
         }
     }
 
@@ -1143,7 +1147,7 @@ impl<U: EventListener> Crosswords<U> {
         }
         // (No region is set, so the row is the screen's in origin mode too.)
         let at = (saved.pos.row.0, saved.pos.col.0);
-        self.place_cursor(out, grid, at, 0, saved.should_wrap);
+        self.place_cursor(out, grid, at, (0, 0), grid.columns(), saved.should_wrap);
         save_cursor(out, grid);
         if saved.should_wrap {
             rewrap(out, grid, at.0.clamp(0, grid.screen_lines() as i32 - 1));
@@ -1208,7 +1212,9 @@ impl<U: EventListener> Crosswords<U> {
         // there) is placed as near as it goes, and no cell is rewritten
         // for it.
         let origin = self.mode.contains(Mode::ORIGIN);
-        let reachable = !origin || region.contains(&cursor.pos.row);
+        let margins = &self.horizontal_margins;
+        let reachable = !origin
+            || (region.contains(&cursor.pos.row) && margins.contains(&cursor.pos.col.0));
         let pending = cursor.should_wrap && reachable;
         let together = pending
             && saved.should_wrap
@@ -1226,9 +1232,19 @@ impl<U: EventListener> Crosswords<U> {
                 out.s.push_str("\x1b[?6h");
             }
             let at = (cursor.pos.row.0, cursor.pos.col.0);
-            self.place_cursor(out, grid, at, 0, true);
+            self.place_cursor(out, grid, at, (0, 0), cols, true);
             save_cursor(out, grid);
             rewrap(out, grid, cursor.pos.row.0);
+        }
+
+        // The left and right margins (setting them homes the cursor), after
+        // the saved cursor: a row wrapped again above wraps to the left
+        // margin once it is set.
+        if self.mode.contains(Mode::LEFT_RIGHT_MARGIN) {
+            out.s.push_str("\x1b[?69h");
+            if margins.start != 0 || margins.end != cols {
+                let _ = write!(out.s, "\x1b[{};{}s", margins.start + 1, margins.end);
+            }
         }
 
         // The scroll region (setting it homes the cursor), then origin
@@ -1256,11 +1272,20 @@ impl<U: EventListener> Crosswords<U> {
         // usual way here), that is where they'd be had they read that LF
         // themselves. Getting there without LF takes DECSC and DECRC, and
         // the saved cursor is the client's to keep.
-        let offset = if origin { region.start.0 } else { 0 };
+        let offset = if origin {
+            (region.start.0, margins.start)
+        } else {
+            (0, 0)
+        };
+        // Printing wraps before the right margin, unless the cursor is
+        // right of it.
+        let col = cursor.pos.col.0;
+        let right = if col < margins.end { margins.end } else { cols };
         let row = cursor.pos.row.0;
         let wraps = |r: i32| grid[Line(r)][Column(cols - 1)].wrapline();
         let reaches = |r: i32| !origin || region.contains(&Line(r));
-        let via = if pending && !together && wraps(row) {
+        // (Rewriting a cell before a right margin leaves the row's wrap.)
+        let via = if pending && !together && col + 1 == cols && wraps(row) {
             let above = row - 1;
             let below = row + 1;
             if above >= 0 && !wraps(above) && reaches(above) && row != region.end.0 {
@@ -1280,16 +1305,14 @@ impl<U: EventListener> Crosswords<U> {
         match via {
             _ if together => {}
             Some((next_to, mv)) => {
-                let at = (next_to, cursor.pos.col.0);
-                self.place_cursor(out, grid, at, offset, true);
+                let at = (next_to, col);
+                self.place_cursor(out, grid, at, offset, right, true);
                 if mv == "\n" {
                     out.line_feed(grid[Line(row)].semantic_prompt);
                 }
                 out.s.push_str(mv);
             }
-            None => {
-                self.place_cursor(out, grid, (row, cursor.pos.col.0), offset, pending)
-            }
+            None => self.place_cursor(out, grid, (row, col), offset, right, pending),
         }
         if together {
             out.s.push_str("\x1b8");
@@ -3506,6 +3529,23 @@ mod snapshot_tests {
     }
 
     #[test]
+    fn left_and_right_margins_survive() {
+        let mut a = T::new(12, 6);
+        // Origin mode in both margins, the cursor waiting to wrap at the
+        // right margin.
+        a.feed(b"ab\x1b[?69h\x1b[3;7s\x1b[2;5r\x1b[?6h\x1b[1;1Hhello");
+        let mut b = a.copy();
+        assert_same(&a, &b);
+        assert_eq!(b.term.horizontal_margins, 2..7);
+        assert!(b.term.mode().contains(Mode::LEFT_RIGHT_MARGIN));
+        same(&mut a, &mut b, b"Zx\x1b[3;1H\x1b[L\x1b[S");
+
+        // The mode alone, with full margins.
+        let a = T::new(12, 6).feed(b"\x1b[?69h").copy();
+        assert!(a.term.mode().contains(Mode::LEFT_RIGHT_MARGIN));
+    }
+
+    #[test]
     fn modes_survive() {
         let mut a = T::new(40, 4);
         // Bracketed paste, app cursor keys, SGR mouse with drag tracking,
@@ -4224,6 +4264,10 @@ mod snapshot_tests {
             "\x1b8",
             "\x1b[2;4r",
             "\x1b[r",
+            "\x1b[?69h",
+            "\x1b[?69l",
+            "\x1b[2;5s",
+            "\x1b[3;12s",
             "\x1b[?6h",
             "\x1b[?6l",
             "\x1b[?7l",
@@ -4296,6 +4340,28 @@ mod snapshot_tests {
             {
                 continue;
             }
+            // A saved cursor (or the primary screen's, under the alt
+            // screen) waiting to wrap at a right margin is placed before
+            // the margins are set, where it can't wait there.
+            let at_margin =
+                |g: &Grid<Square>, cur: &crate::crosswords::pos::Cursor<Square>| {
+                    cur.should_wrap && cur.pos.col.0 + 1 < g.columns()
+                };
+            if at_margin(g, &g.saved_cursor) || at_margin(ig, &ig.cursor) {
+                continue;
+            }
+            // Nor can the cursor wait to wrap where printing doesn't wrap,
+            // which a right margin moved or reset under it leaves.
+            let margins = &a.term.horizontal_margins;
+            let col = c.pos.col.0;
+            let right = if col < margins.end {
+                margins.end
+            } else {
+                g.columns()
+            };
+            if c.should_wrap && col + 1 != right {
+                continue;
+            }
             let mut b = a.copy();
             first_difference(&a, &b, seed, "", &input);
             // (Not the plain text: a tab copies as `\t` from the original
@@ -4304,10 +4370,14 @@ mod snapshot_tests {
             // DECRC of a cursor saved in origin mode, after the region
             // changed, leaves it outside the region with origin mode on
             // (as in xterm); no CUP reaches that, so a copy can't either.
+            // The same with the left and right margins.
             let region = &a.term.scroll_region;
             let row = a.term.grid.cursor.pos.row;
+            let col = a.term.grid.cursor.pos.col.0;
             let outside = a.term.mode().contains(Mode::ORIGIN)
-                && (row < region.start || row >= region.end);
+                && (row < region.start
+                    || row >= region.end
+                    || !a.term.horizontal_margins.contains(&col));
             if outside {
                 continue;
             }
@@ -4321,6 +4391,10 @@ mod snapshot_tests {
                 a.term.keyboard_mode(),
                 b.term.keyboard_mode(),
                 "seed {seed}: keyboard"
+            );
+            assert_eq!(
+                a.term.horizontal_margins, b.term.horizontal_margins,
+                "seed {seed}: left and right margins"
             );
             // A bottom row's wrap into nothing isn't carried (see the
             // module docs); scrolled up by the tail, it would show.
