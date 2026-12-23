@@ -1313,6 +1313,30 @@ mod tests {
         assert_eq!(a.packed(), packed);
     }
 
+    /// A search of a few lines (what the hints do) reads like a long one.
+    #[test]
+    fn a_short_search_leaves_nothing_decoded_either() {
+        use crate::crosswords::{Direction, Pos, Side};
+        let (a, b) = twins(30, 5, 2_000, 700);
+        let mut regex = crate::crosswords::search::RegexSearch::new("link \\d+").unwrap();
+        let top = a.term.grid.topmost_line();
+        let mut found = 0;
+        for step in 0..120 {
+            let origin = Pos::new(top + step * 5, Column(0));
+            let args = (Direction::Right, Side::Left, Some(20));
+            let m = a
+                .term
+                .search_next(&mut regex, origin, args.0, args.1, args.2);
+            let twin = b
+                .term
+                .search_next(&mut regex, origin, args.0, args.1, args.2);
+            assert_eq!(m, twin, "from {origin:?}");
+            found += m.is_some() as usize;
+        }
+        assert!(found > 0);
+        assert_eq!(a.term.history_memory().decoded_bytes, 0);
+    }
+
     #[test]
     fn bulk_reads_leave_the_history_undecoded() {
         use crate::crosswords::{Pos, Side};
