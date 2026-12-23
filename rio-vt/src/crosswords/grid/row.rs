@@ -186,9 +186,15 @@ impl<T: Clone + Default> Row<T> {
     #[inline]
     pub fn recycle(&mut self, columns: usize) {
         debug_assert!(columns >= 1);
+        self.recycle_blank();
+        self.inner.resize_with(columns, T::default);
+    }
+
+    /// `recycle` without cells: a blank row for the storage's headroom, its
+    /// buffer (if it kept one) left to the cells it gets when it's used.
+    pub fn recycle_blank(&mut self) {
         self.packed = None;
         self.inner.clear();
-        self.inner.resize_with(columns, T::default);
         self.occ = 0;
         self.flags = RowFlags::empty();
         self.has_extras = false;

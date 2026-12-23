@@ -79,11 +79,13 @@ pub struct Storage<T> {
 
 impl<T: PartialEq> PartialEq for Storage<T> {
     fn eq(&self, other: &Self) -> bool {
-        // Both storage buffers need to be truncated and zeroed.
-        assert_eq!(self.zero, 0);
-        assert_eq!(other.zero, 0);
-
-        self.inner == other.inner && self.len == other.len
+        // Equal when the rows in use are, oldest first: where the ring
+        // starts and how much headroom follows don't matter.
+        self.len == other.len
+            && (0..self.len).all(|p| {
+                self.inner[(self.zero + p) % self.inner.len()]
+                    == other.inner[(other.zero + p) % other.inner.len()]
+            })
     }
 }
 
@@ -247,7 +249,12 @@ impl<T> Storage<T> {
         for i in from..to {
             let row = &mut self.inner[(self.zero + i) % n];
             if row.inner.is_empty() && row.packed.is_none() && columns > 0 {
-                row.inner = self.slabs.cells(columns);
+                if row.inner.capacity() >= columns {
+                    // A pooled row's buffer.
+                    row.inner.resize_with(columns, T::default);
+                } else {
+                    row.inner = self.slabs.cells(columns);
+                }
             }
         }
     }
@@ -286,8 +293,14 @@ impl<T> Storage<T> {
         while rows.len() < add {
             match self.free.pop() {
                 Some(mut row) => {
-                    row.inner.move_into(&mut self.slabs, columns);
-                    row.recycle(columns);
+                    if lazy {
+                        // Headroom: cells when it's used (`ensure_range`),
+                        // the pooled buffer, if any, then.
+                        row.recycle_blank();
+                    } else {
+                        row.inner.move_into(&mut self.slabs, columns);
+                        row.recycle(columns);
+                    }
                     rows.push(row);
                 }
                 None => break,
@@ -441,9 +454,7 @@ impl<T> Storage<T> {
     where
         T: Default,
     {
-        let columns = self.inner[self.zero].cell_count();
-        self.zero = (self.zero + count) % self.inner.len();
-        self.ensure_entrants(count as isize, columns);
+        self.rotate(count as isize);
     }
 
     /// Update the raw storage buffer.
@@ -452,6 +463,7 @@ impl<T> Storage<T> {
         self.len = vec.len();
         self.inner = vec;
         self.zero = 0;
+        self.resume = None;
     }
 
     /// Remove all rows from storage.
@@ -463,6 +475,7 @@ impl<T> Storage<T> {
 
         mem::swap(&mut buffer, &mut self.inner);
         self.len = 0;
+        self.resume = None;
 
         buffer
     }
@@ -608,7 +621,7 @@ impl Storage<Square> {
         let order = move |k: usize| (zero + top - 1 - k) % top;
         // (Not `newest`: scrolling the viewport doesn't change where the
         // pass is in the ring, counted from the oldest row.)
-        let ring = (zero, top, self.len, 0);
+        let ring = (zero, top, self.len);
         if let Some(at) = resume.take().filter(|r| r.ring == ring) {
             return self.encode_from(order, count, at.k, max_blocks, ring, resume);
         }
@@ -698,7 +711,7 @@ impl Storage<Square> {
         count: usize,
         mut k: usize,
         max_blocks: Option<usize>,
-        ring: (usize, usize, usize, usize),
+        ring: (usize, usize, usize),
         resume: &mut Option<compress::Resume>,
     ) -> bool {
         let mut made = 0;
@@ -783,8 +796,12 @@ impl Storage<Square> {
             near.into_iter().map(|(k, d)| (d, k)).collect();
         order.sort_unstable();
         // The copies without decoded rows the rows of the far ones take.
-        let mut drop: FxHashMap<*const Block<Square>, Option<Arc<Block<Square>>>> =
-            order[keep..].iter().map(|&(_, k)| (k, None)).collect();
+        let mut drop: FxHashMap<*const Block<Square>, Option<Arc<Block<Square>>>> = order
+            [keep..]
+            .iter()
+            .filter(|&&(d, _)| d > 0)
+            .map(|&(_, k)| (k, None))
+            .collect();
         for p in 0..top {
             let index = self.ring_index(p);
             let row = &mut self.inner[index];
@@ -1491,18 +1508,23 @@ mod tests {
         // their rows did).
         assert!(storage.free.iter().all(|row| row.inner.is_empty()));
 
-        // Growing again drains the pool, the rows' cells in slab slots.
+        // Growing again drains the pool: the row that comes into use gets
+        // cells in a slab slot, blank; the headroom rows get theirs when
+        // they come into use.
         storage.initialize(1, 2);
         assert_eq!(storage.len, 304);
         assert_eq!(storage.inner.len(), 303 + MAX_CACHE_SIZE);
         assert!(storage.free.is_empty());
-        for row in &storage.inner[303..] {
-            assert!(row.inner.in_slab());
-            assert_eq!(row.inner.len(), 2);
-            assert!(
-                row.inner.iter().all(|c| *c == char::default()),
-                "a recycled row is blank"
-            );
+        let used = &storage.inner[303];
+        assert!(used.inner.in_slab());
+        assert_eq!(used.inner.len(), 2);
+        assert!(
+            used.inner.iter().all(|c| *c == char::default()),
+            "a recycled row is blank"
+        );
+        assert_eq!(used.occ, 0);
+        for row in &storage.inner[304..] {
+            assert!(row.inner.is_empty(), "headroom has no cells yet");
             assert_eq!(row.occ, 0);
         }
     }

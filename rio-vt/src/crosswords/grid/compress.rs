@@ -100,7 +100,7 @@ impl Encoded {
 /// unchanged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Resume {
-    pub(crate) ring: (usize, usize, usize, usize),
+    pub(crate) ring: (usize, usize, usize),
     pub(crate) k: usize,
 }
 
