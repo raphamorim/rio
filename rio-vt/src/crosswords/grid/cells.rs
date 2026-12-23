@@ -38,6 +38,8 @@ pub(crate) struct Slab<T> {
     ptr: NonNull<T>,
     bytes: usize,
     width: usize,
+    /// Where the mapping goes when the slab does.
+    pool: Pool,
 }
 
 // The slab is only memory; the rows using its slots each own theirs.
@@ -47,15 +49,20 @@ unsafe impl<T: Sync> Sync for Slab<T> {}
 impl<T> Slab<T> {
     /// A slab of `slots` rows of `width` cells, or None: the cells have
     /// drop glue, or the mapping failed (rows then get `Vec`s).
-    fn new(slots: usize, width: usize) -> Option<Slab<T>> {
+    fn new(slots: usize, width: usize, pool: &Pool) -> Option<Slab<T>> {
         if mem::needs_drop::<T>() || width == 0 || mem::size_of::<T>() == 0 {
             return None;
         }
         let bytes = slots.checked_mul(width)?.checked_mul(mem::size_of::<T>())?;
-        let ptr = NonNull::new(take(bytes, mem::align_of::<T>())?.cast::<T>())?;
+        let ptr = NonNull::new(pool.take(bytes, mem::align_of::<T>())?.cast::<T>())?;
         #[cfg(test)]
         LIVE.with(|n| n.set(n.get() + 1));
-        Some(Slab { ptr, bytes, width })
+        Some(Slab {
+            ptr,
+            bytes,
+            width,
+            pool: pool.clone(),
+        })
     }
 
     /// The first cell of `slot`.
@@ -81,12 +88,18 @@ impl<T> Drop for Slab<T> {
     fn drop(&mut self) {
         #[cfg(test)]
         LIVE.with(|n| n.set(n.get().wrapping_sub(1)));
-        unsafe { give_back(self.ptr.as_ptr().cast(), self.bytes, mem::align_of::<T>()) };
+        // The cells have no drop glue; the mapping is pooled or unmapped.
+        let mapping = Mapping {
+            ptr: self.ptr.cast(),
+            bytes: self.bytes,
+            align: mem::align_of::<T>(),
+        };
+        self.pool.put(mapping);
     }
 }
 
 /// A mapping the OS gave us: where, how big, and the alignment it was
-/// made for.
+/// made for. Unmapped when dropped.
 struct Mapping {
     ptr: NonNull<u8>,
     bytes: usize,
@@ -95,6 +108,21 @@ struct Mapping {
 
 // Only memory; whoever holds the `Mapping` owns it.
 unsafe impl Send for Mapping {}
+
+impl Mapping {
+    /// The address, leaving the mapping to the caller.
+    fn into_ptr(self) -> *mut u8 {
+        let ptr = self.ptr.as_ptr();
+        mem::forget(self);
+        ptr
+    }
+}
+
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        unsafe { unmap(self.ptr.as_ptr(), self.bytes, self.align) };
+    }
+}
 
 /// Mappings let go of most recently, kept for the next slab of their
 /// size: blocks decoded to be read, then dropped once compressed again,
@@ -111,8 +139,8 @@ struct MappingPool {
     max_bytes: usize,
 }
 
-impl MappingPool {
-    const fn new() -> Self {
+impl Default for MappingPool {
+    fn default() -> Self {
         if cfg!(target_os = "macos") {
             MappingPool {
                 kept: Vec::new(),
@@ -127,7 +155,9 @@ impl MappingPool {
             }
         }
     }
+}
 
+impl MappingPool {
     /// A kept mapping of exactly `bytes` and `align`, ready to use.
     fn take(&mut self, bytes: usize, align: usize) -> Option<Mapping> {
         let i = self
@@ -157,30 +187,31 @@ impl MappingPool {
     }
 }
 
-static POOL: std::sync::Mutex<MappingPool> = std::sync::Mutex::new(MappingPool::new());
+/// One terminal's kept mappings, shared by its storage, its compressed
+/// blocks and every slab made from it (a slab can outlive them all, in a
+/// row a reader still holds, and gives its mapping back here: the last to
+/// let go unmaps what's kept). Terminals don't share mappings, or a lock.
+#[derive(Clone, Default)]
+pub(crate) struct Pool(Arc<std::sync::Mutex<MappingPool>>);
 
-/// A mapping of `bytes`: one kept, or a new one.
-fn take(bytes: usize, align: usize) -> Option<*mut u8> {
-    if let Ok(mut pool) = POOL.lock() {
-        if let Some(m) = pool.take(bytes, align) {
-            return Some(m.ptr.as_ptr());
+impl Pool {
+    /// A mapping of `bytes`: one kept, or a new one.
+    fn take(&self, bytes: usize, align: usize) -> Option<*mut u8> {
+        if let Ok(mut pool) = self.0.lock() {
+            if let Some(m) = pool.take(bytes, align) {
+                return Some(m.into_ptr());
+            }
+        }
+        map(bytes, align)
+    }
+
+    /// Keep the mapping for `take`, or unmap it.
+    fn put(&self, m: Mapping) {
+        if let Ok(mut pool) = self.0.lock() {
+            // Full: handed back, and unmapped as it drops.
+            let _ = pool.put(m);
         }
     }
-    map(bytes, align)
-}
-
-/// Keep the mapping for `take`, or unmap it.
-unsafe fn give_back(ptr: *mut u8, bytes: usize, align: usize) {
-    let Some(ptr) = NonNull::new(ptr) else { return };
-    let m = Mapping { ptr, bytes, align };
-    let m = match POOL.lock() {
-        Ok(mut pool) => match pool.put(m) {
-            Ok(()) => return,
-            Err(m) => m,
-        },
-        Err(_) => m,
-    };
-    unmap(m.ptr.as_ptr(), m.bytes, m.align);
 }
 
 #[cfg(unix)]
@@ -240,22 +271,35 @@ unsafe fn unmap(ptr: *mut u8, bytes: usize, align: usize) {
 pub(crate) struct SlabCursor<T> {
     slab: Option<Arc<Slab<T>>>,
     next: usize,
+    pool: Pool,
 }
 
 impl<T> Default for SlabCursor<T> {
     fn default() -> Self {
+        SlabCursor::with_pool(Pool::default())
+    }
+}
+
+impl<T> SlabCursor<T> {
+    /// A cursor mapping its slabs through `pool`.
+    pub(crate) fn with_pool(pool: Pool) -> Self {
         SlabCursor {
             slab: None,
             next: 0,
+            pool,
         }
+    }
+
+    pub(crate) fn pool(&self) -> &Pool {
+        &self.pool
     }
 }
 
 // A copy of a storage takes its rows' cells as `Vec`s; its own cursor
-// starts on a slab of its own.
+// starts on a slab of its own, from the same pool.
 impl<T> Clone for SlabCursor<T> {
     fn clone(&self) -> Self {
-        SlabCursor::default()
+        SlabCursor::with_pool(self.pool.clone())
     }
 }
 
@@ -276,7 +320,7 @@ impl<T: Default> SlabCursor<T> {
             .as_ref()
             .is_some_and(|s| s.width == len && self.next < SLAB_ROWS);
         if !fits {
-            self.slab = Slab::new(SLAB_ROWS, len).map(Arc::new);
+            self.slab = Slab::new(SLAB_ROWS, len, &self.pool).map(Arc::new);
             self.next = 0;
         }
         let Some(slab) = &self.slab else {
@@ -623,6 +667,29 @@ mod tests {
         assert!(slab.upgrade().is_none());
         // A width of its own starts a slab too.
         assert_eq!(cursor.cells(3).len(), 3);
+    }
+
+    #[test]
+    fn a_pool_keeps_its_own_mappings() {
+        let kept = |pool: &Pool| pool.0.lock().unwrap().kept.len();
+        let (mut a, mut b) = (SlabCursor::<u64>::default(), SlabCursor::<u64>::default());
+        let rows: Vec<_> = (0..SLAB_ROWS).map(|_| a.cells(8)).collect();
+        let (pa, pb) = (a.pool().clone(), b.pool().clone());
+        drop(a);
+        drop(rows);
+        // The slab went back to the pool it came from, not another's.
+        assert_eq!((kept(&pa), kept(&pb)), (1, 0));
+        // And is the next slab of that size there.
+        let again = pa.take(SLAB_ROWS * 8 * 8, mem::align_of::<u64>()).unwrap();
+        assert_eq!(kept(&pa), 0);
+        drop(unsafe {
+            NonNull::new(again).map(|ptr| Mapping {
+                ptr,
+                bytes: SLAB_ROWS * 64,
+                align: 8,
+            })
+        });
+        assert_eq!(b.cells(8).len(), 8);
     }
 
     #[test]

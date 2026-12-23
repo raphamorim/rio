@@ -662,7 +662,7 @@ impl Storage<Square> {
                 return true;
             }
             let rows: Vec<&Row<Square>> = run.iter().map(|&j| &self.inner[j]).collect();
-            let block = Arc::new(compress::encode(&rows));
+            let block = Arc::new(compress::encode(&rows, self.slabs.pool()));
             for (at, &j) in run.iter().enumerate() {
                 let row = &mut self.inner[j];
                 row.inner = super::cells::Cells::new();

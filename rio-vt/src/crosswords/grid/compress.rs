@@ -28,7 +28,7 @@
 //! The style and extras ids a block's cells carry are kept beside it, so
 //! the tables' mark-and-sweep keeps them without decoding anything.
 
-use super::cells::SlabCursor;
+use super::cells::{Pool, SlabCursor};
 use super::marks::Marks;
 use super::row::{Row, RowFlags, SemanticPrompt};
 use crate::crosswords::square::Square;
@@ -109,7 +109,9 @@ pub(crate) struct Block<T> {
     pub(crate) data: Arc<Encoded>,
     /// The rows, decoded by the first read of any of them.
     cache: OnceLock<Box<[Row<T>]>>,
-    decode: fn(&Encoded) -> Box<[Row<T>]>,
+    decode: fn(&Encoded, &Pool) -> Box<[Row<T>]>,
+    /// Where the decoded rows' slabs are mapped from: the storage's.
+    pool: Pool,
 }
 
 impl<T> std::fmt::Debug for Block<T> {
@@ -132,7 +134,8 @@ impl<T> Block<T> {
         if let Some(rows) = transient_rows(self) {
             return rows;
         }
-        self.cache.get_or_init(|| (self.decode)(&self.data))
+        self.cache
+            .get_or_init(|| (self.decode)(&self.data, &self.pool))
     }
 
     /// Cells of the block's `at`th row, without decoding anything.
@@ -151,6 +154,7 @@ impl<T> Block<T> {
             data: self.data.clone(),
             cache: OnceLock::new(),
             decode: self.decode,
+            pool: self.pool.clone(),
         }
     }
 
@@ -193,11 +197,15 @@ thread_local! {
 }
 
 /// Compress `rows` (up to [`BLOCK_ROWS`], all resident) into one block.
-pub(crate) fn encode(rows: &[&Row<Square>]) -> Block<Square> {
-    SCRATCH.with(|scratch| encode_with(rows, &mut scratch.borrow_mut()))
+pub(crate) fn encode(rows: &[&Row<Square>], pool: &Pool) -> Block<Square> {
+    SCRATCH.with(|scratch| encode_with(rows, pool, &mut scratch.borrow_mut()))
 }
 
-fn encode_with(rows: &[&Row<Square>], scratch: &mut Scratch) -> Block<Square> {
+fn encode_with(
+    rows: &[&Row<Square>],
+    pool: &Pool,
+    scratch: &mut Scratch,
+) -> Block<Square> {
     debug_assert!(rows.len() <= BLOCK_ROWS);
     let cells: usize = rows.iter().map(|r| r.inner.len()).sum();
     let Scratch { bits, plane, lz4 } = scratch;
@@ -269,6 +277,7 @@ fn encode_with(rows: &[&Row<Square>], scratch: &mut Scratch) -> Block<Square> {
         }),
         cache: OnceLock::new(),
         decode: decode_squares,
+        pool: pool.clone(),
     }
 }
 
@@ -378,7 +387,8 @@ fn transient_rows<T>(block: &Block<T>) -> Option<&[Row<T>]> {
             t.index.get(&(key as usize)).copied()
         };
         let at = found.unwrap_or_else(|| {
-            let rows: Box<Box<[Row<T>]>> = Box::new((block.decode)(&block.data));
+            let rows: Box<Box<[Row<T>]>> =
+                Box::new((block.decode)(&block.data, &block.pool));
             t.decoded
                 .push((key, Box::into_raw(rows) as *mut (), drop_transient::<T>));
             let at = t.decoded.len() - 1;
@@ -402,17 +412,18 @@ thread_local! {
     pub(crate) static DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn decode_squares(data: &Encoded) -> Box<[Row<Square>]> {
+fn decode_squares(data: &Encoded, pool: &Pool) -> Box<[Row<Square>]> {
     #[cfg(test)]
     DECODES.with(|d| d.set(d.get() + 1));
     SCRATCH.with(|scratch| {
         let Scratch { bits, plane, .. } = &mut *scratch.borrow_mut();
-        decode_with(data, bits, plane)
+        decode_with(data, pool, bits, plane)
     })
 }
 
 fn decode_with(
     data: &Encoded,
+    pool: &Pool,
     bits: &mut Vec<u64>,
     plane: &mut Vec<u8>,
 ) -> Box<[Row<Square>]> {
@@ -449,7 +460,7 @@ fn decode_with(
     }
     // In a slab of the block's own, unmapped with the decoded copy:
     // reading history leaves nothing with the allocator.
-    let mut slabs = SlabCursor::default();
+    let mut slabs = SlabCursor::with_pool(pool.clone());
     let mut at = 0;
     data.rows
         .iter()
