@@ -1108,7 +1108,10 @@ impl<U: EventListener> Crosswords<U> {
     /// (origin mode's start at the margins). With `pending_wrap` and the
     /// cursor on the column before `right` (where printing wraps), the
     /// cell under it is written again, which puts the client's cursor in
-    /// the same spot with the same pending wrap.
+    /// the same spot with the same pending wrap. On the first column of a
+    /// wide character no margin lets it wait to wrap (the character
+    /// doesn't fit before it): it's placed without its pending wrap,
+    /// leaving the cells as they are.
     fn place_cursor(
         &self,
         out: &mut Out,
@@ -1122,7 +1125,7 @@ impl<U: EventListener> Crosswords<U> {
         let col = col.min(grid.columns() - 1);
         let to = (row - offset.0).max(0) + 1;
         let col_to = col.saturating_sub(offset.1) + 1;
-        if pending_wrap && col + 1 == right {
+        if pending_wrap && col + 1 == right && !on_wide_lead(grid, (row, col)) {
             let line = &grid[Line(row)][..];
             // Under a wide character the cursor is on its second column.
             let pair = line[col].is_spacer() && col > 0 && line[col - 1].is_wide();
@@ -1149,7 +1152,11 @@ impl<U: EventListener> Crosswords<U> {
         pending_wrap: bool,
     ) {
         let col = at.1.min(grid.columns() - 1);
-        if pending_wrap && col + 1 < grid.columns() && col >= 1 {
+        if pending_wrap
+            && col + 1 < grid.columns()
+            && col >= 1
+            && !on_wide_lead(grid, (at.0, col))
+        {
             self.place_cursor_at_margin(out, grid, (at.0, col), 0);
         } else {
             self.place_cursor(out, grid, at, (0, 0), grid.columns(), pending_wrap);
@@ -1358,7 +1365,8 @@ impl<U: EventListener> Crosswords<U> {
                 && col + 1 != right
                 && col >= 1
                 && margins.start == 0
-                && margins.end == cols =>
+                && margins.end == cols
+                && !on_wide_lead(grid, (row, col)) =>
             {
                 self.place_cursor_at_margin(out, grid, (row, col), offset.0);
                 if self.mode.contains(Mode::LEFT_RIGHT_MARGIN) {
@@ -1900,6 +1908,13 @@ fn wrap_onto(out: &mut Out, grid: &Grid<Square>, line: i32) -> usize {
 /// row's soft wrap, which writing its last cell again cleared. Where that
 /// cell is its own row's last too (one column, a wide character in two),
 /// it cleared that row's: on down the rows that wrap.
+/// Whether the cell at `at` (row clamped to the screen) is the first
+/// column of a wide character.
+fn on_wide_lead(grid: &Grid<Square>, (row, col): (i32, usize)) -> bool {
+    let row = row.clamp(0, grid.screen_lines() as i32 - 1);
+    grid[Line(row)][Column(col)].is_wide()
+}
+
 fn rewrap(out: &mut Out, grid: &Grid<Square>, mut row: i32) {
     let cols = grid.columns();
     while row >= 0
@@ -3630,6 +3645,24 @@ mod snapshot_tests {
     }
 
     #[test]
+    fn a_pending_wrap_on_a_wide_characters_first_column_keeps_the_cells() {
+        // The saved cursor waits to wrap on the first column of a wide
+        // character written after it was saved; then the cursor itself,
+        // restored there, with the margins at the screen edges and with
+        // its right margin there again.
+        let base = "\x1b[?69h\x1b[1;5sabcde\x1b7\x1b[?69l\x1b[1;5H\u{754C}\x1b[3;1H";
+        for tail in ["", "\x1b8", "\x1b[?69h\x1b[1;5s\x1b8"] {
+            let mut a = T::new(10, 4);
+            a.feed(format!("{base}{tail}").as_bytes());
+            let b = a.copy();
+            assert_eq!(cells(&a), cells(&b), "{tail:?}");
+            assert_eq!(a.text(), b.text());
+            assert_eq!(a.term.grid.saved_cursor.pos, b.term.grid.saved_cursor.pos);
+            assert_eq!(a.cursor().0, b.cursor().0);
+        }
+    }
+
+    #[test]
     fn a_saved_cursor_waits_to_wrap_at_a_right_margin() {
         // Saved (DECSC) while waiting to wrap at the right margin.
         let mut a = T::new(10, 4);
@@ -4478,6 +4511,17 @@ mod snapshot_tests {
                     cur.should_wrap && cur.pos.col.0 == 0 && g.columns() > 1
                 };
             if first(g, &g.saved_cursor) || first(ig, &ig.cursor) {
+                continue;
+            }
+            // Nor on the first column of a wide character, which doesn't
+            // fit before any right margin there (DECRC, after the cells
+            // under a saved cursor changed, can leave one).
+            let lead =
+                |g: &Grid<Square>, cur: &crate::crosswords::pos::Cursor<Square>| {
+                    let col = cur.pos.col.0.min(g.columns() - 1);
+                    cur.should_wrap && super::on_wide_lead(g, (cur.pos.row.0, col))
+                };
+            if lead(g, &g.saved_cursor) || lead(ig, &ig.cursor) || lead(g, c) {
                 continue;
             }
             // The cursor is placed after the margins are set, and setting
