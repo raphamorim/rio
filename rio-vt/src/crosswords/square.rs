@@ -139,6 +139,8 @@ bitflags! {
  /// Cell carries zero-width marks, stored in its row's `marks`.
         const GRAPHEME         = 1 << 3;
         const SEMANTIC_PROMPT  = 1 << 4;
+ /// Written under DECSCA 1: selective erase (DECSED, DECSEL) skips it.
+        const PROTECTED        = 1 << 5;
     }
 }
 
@@ -603,6 +605,20 @@ impl Square {
     #[inline]
     pub fn has_hyperlink(self) -> bool {
         self.contains_cell_flag(CellFlags::HYPERLINK)
+    }
+
+    #[inline]
+    pub fn is_protected(self) -> bool {
+        self.contains_cell_flag(CellFlags::PROTECTED)
+    }
+
+    #[inline]
+    pub fn set_protected(&mut self, on: bool) {
+        if on {
+            self.insert_cell_flag(CellFlags::PROTECTED);
+        } else {
+            self.remove_cell_flag(CellFlags::PROTECTED);
+        }
     }
 }
 

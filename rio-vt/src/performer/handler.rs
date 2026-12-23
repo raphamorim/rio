@@ -230,6 +230,16 @@ pub trait Handler {
     /// Clear screen.
     fn clear_screen(&mut self, _mode: ClearMode) {}
 
+    /// DECSCA: whether characters written from now on are protected from
+    /// selective erase.
+    fn set_character_protection(&mut self, _protected: bool) {}
+
+    /// DECSEL: clear the unprotected cells of the current line.
+    fn selective_clear_line(&mut self, _mode: LineClearMode) {}
+
+    /// DECSED: clear the unprotected cells of the screen.
+    fn selective_clear_screen(&mut self, _mode: ClearMode) {}
+
     /// Set tab stops at every `interval`.
     fn set_tabs(&mut self, _interval: u16) {}
 
@@ -1422,6 +1432,20 @@ impl<U: Handler> Perform for Performer<'_, U> {
 
                 handler.clear_screen(mode);
             }
+            ('J', [b'?']) => {
+                // DECSED (CSI ? Ps J) -- Selective Erase in Display.
+                let mode = match next_param_or(0) {
+                    0 => ClearMode::Below,
+                    1 => ClearMode::Above,
+                    2 => ClearMode::All,
+                    _ => {
+                        csi_unhandled!();
+                        return;
+                    }
+                };
+
+                handler.selective_clear_screen(mode);
+            }
             ('K', []) => {
                 let mode = match next_param_or(0) {
                     0 => LineClearMode::Right,
@@ -1434,6 +1458,20 @@ impl<U: Handler> Perform for Performer<'_, U> {
                 };
 
                 handler.clear_line(mode);
+            }
+            ('K', [b'?']) => {
+                // DECSEL (CSI ? Ps K) -- Selective Erase in Line.
+                let mode = match next_param_or(0) {
+                    0 => LineClearMode::Right,
+                    1 => LineClearMode::Left,
+                    2 => LineClearMode::All,
+                    _ => {
+                        csi_unhandled!();
+                        return;
+                    }
+                };
+
+                handler.selective_clear_line(mode);
             }
             ('k', [b' ']) => {
                 // SCP control.
@@ -1514,6 +1552,20 @@ impl<U: Handler> Perform for Performer<'_, U> {
                 };
 
                 handler.set_cursor_style(shape, cursor_style_id % 2 == 1);
+            }
+            ('q', [b'"']) => {
+                // DECSCA (CSI Ps " q) -- Select Character Protection
+                // Attribute.
+                let protected = match next_param_or(0) {
+                    0 | 2 => false,
+                    1 => true,
+                    _ => {
+                        csi_unhandled!();
+                        return;
+                    }
+                };
+
+                handler.set_character_protection(protected);
             }
             ('r', []) => {
                 let top = next_param_or(1) as usize;
@@ -2325,6 +2377,64 @@ mod tests {
                 self.sync_changes += 1;
             }
         }
+    }
+
+    /// Records the selective erase sequences (DECSCA, DECSED, DECSEL).
+    #[derive(Default)]
+    struct SelectiveEraseHandler {
+        calls: Vec<String>,
+    }
+
+    impl Handler for SelectiveEraseHandler {
+        fn set_character_protection(&mut self, protected: bool) {
+            self.calls.push(format!("protect {protected}"));
+        }
+
+        fn selective_clear_line(&mut self, mode: LineClearMode) {
+            self.calls.push(format!("DECSEL {mode:?}"));
+        }
+
+        fn selective_clear_screen(&mut self, mode: ClearMode) {
+            self.calls.push(format!("DECSED {mode:?}"));
+        }
+
+        fn clear_line(&mut self, mode: LineClearMode) {
+            self.calls.push(format!("EL {mode:?}"));
+        }
+
+        fn clear_screen(&mut self, mode: ClearMode) {
+            self.calls.push(format!("ED {mode:?}"));
+        }
+    }
+
+    #[test]
+    fn selective_erase_sequences_dispatch() {
+        let mut handler = SelectiveEraseHandler::default();
+        let mut processor = Processor::default();
+        processor.advance(
+            &mut handler,
+            b"\x1b[\"q\x1b[0\"q\x1b[1\"q\x1b[2\"q\x1b[3\"q\
+              \x1b[?J\x1b[?1J\x1b[?2J\x1b[?3J\
+              \x1b[?K\x1b[?1K\x1b[?2K\x1b[?3K\
+              \x1b[2J\x1b[2K",
+        );
+        assert_eq!(
+            handler.calls,
+            [
+                "protect false",
+                "protect false",
+                "protect true",
+                "protect false",
+                "DECSED Below",
+                "DECSED Above",
+                "DECSED All",
+                "DECSEL Right",
+                "DECSEL Left",
+                "DECSEL All",
+                "ED All",
+                "EL All",
+            ]
+        );
     }
 
     /// Captures Glyph Protocol replies, to observe `APC 2` dispatch.

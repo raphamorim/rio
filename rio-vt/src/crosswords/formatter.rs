@@ -260,6 +260,9 @@ struct Out<'w> {
     style_id: Option<StyleId>,
     /// The same for `link`: the extras id it came from.
     link_id: Option<u16>,
+    /// The client's pen protects what it writes from selective erase
+    /// (DECSCA 1).
+    protected: bool,
     /// OSC 8 is written ([`FormatOptions::hyperlinks`]); without it every
     /// link is none.
     hyperlinks: bool,
@@ -292,6 +295,7 @@ impl<'w> Out<'w> {
             link: None,
             style_id: None,
             link_id: None,
+            protected: false,
             hyperlinks: true,
             clustering: true,
             semantic: false,
@@ -407,6 +411,7 @@ impl<'w> Out<'w> {
     fn cell(&mut self, grid: &Grid<Square>, pos: Pos) -> usize {
         let square = grid[pos];
         self.content(square.semantic_content());
+        self.protect(square.is_protected());
         if self.hyperlinks {
             if square.has_hyperlink() {
                 let id = square.extras_id();
@@ -499,10 +504,13 @@ impl<'w> Out<'w> {
     }
 
     /// The ids of the style and link the client has, for a run of output
-    /// cells in them. None where they aren't known, or its content is
-    /// a prompt's.
+    /// cells in them. None where they aren't known, its content is a
+    /// prompt's, or its pen protects what it writes.
     #[inline]
     fn pen(&self) -> Option<(StyleId, Option<ExtrasId>)> {
+        if self.protected {
+            return None;
+        }
         let link = match &self.link {
             Some(_) => Some(self.link_id?),
             None => None,
@@ -540,6 +548,14 @@ impl<'w> Out<'w> {
         self.link = link;
     }
 
+    /// DECSCA: the client's pen protects what it writes, or not.
+    fn protect(&mut self, on: bool) {
+        if on != self.protected {
+            self.s.push_str(if on { "\x1b[1\"q" } else { "\x1b[0\"q" });
+            self.protected = on;
+        }
+    }
+
     /// Back to no link and the default style.
     fn plain(&mut self) {
         self.link(None);
@@ -551,6 +567,7 @@ impl<'w> Out<'w> {
     /// again, a link made up an id for would get a new one, and be a
     /// link of its own.
     fn unstyled(&mut self) {
+        self.protect(false);
         self.style_id = None;
         if self.style != Style::default() {
             self.s.push_str("\x1b[0m");
@@ -922,11 +939,11 @@ impl<U: EventListener> Crosswords<U> {
         // anew, so borrowing it costs nothing).
         if primary.cursor.should_wrap {
             // (Restoring brings back the link open when saved.)
-            let link = out.link.clone();
+            let (link, protected) = (out.link.clone(), out.protected);
             out.s.push_str("\x1b7");
             rewrap(out, primary, at.row.0);
             out.s.push_str("\x1b8");
-            out.link = link;
+            (out.link, out.protected) = (link, protected);
             out.link_id = None;
         }
         // Its semantic state, and a command's clock, before the alt
@@ -940,6 +957,7 @@ impl<U: EventListener> Crosswords<U> {
         // so its own go back to ASCII until its rows are written.
         out.style(primary.cursor.pending_style);
         out.link(cell_link(primary, &primary.cursor.template));
+        out.protect(primary.cursor.template.is_protected());
         for (_, intro) in line_drawing(&primary.cursor.charsets) {
             let _ = write!(out.s, "\x1b{intro}0");
         }
@@ -977,7 +995,7 @@ impl<U: EventListener> Crosswords<U> {
         // with its contents on the next.)
         let semantic = std::mem::replace(&mut out.semantic, false);
         // Leaving restores the pen (its link too) that entering saved.
-        let (style, link) = (out.style, out.link.clone());
+        let (style, link, protected) = (out.style, out.link.clone(), out.protected);
         out.s.push_str("\x1b[?1049h");
         write_keyboard_stack(
             &mut out.s,
@@ -990,6 +1008,7 @@ impl<U: EventListener> Crosswords<U> {
         out.s.push_str("\x1b[?1049l");
         (out.style, out.style_id) = (style, None);
         (out.link, out.link_id) = (link, None);
+        out.protected = protected;
         out.semantic = semantic;
     }
 
@@ -1299,6 +1318,7 @@ impl<U: EventListener> Crosswords<U> {
             out.style_id = None;
             out.link = saved_link;
             out.link_id = None;
+            out.protected = saved.template.is_protected();
             for (_, intro) in line_drawing(&saved.charsets) {
                 let _ = write!(out.s, "\x1b{intro}B");
             }
@@ -1354,6 +1374,7 @@ impl<U: EventListener> Crosswords<U> {
         let template = &cursor.template;
         out.style(cursor.pending_style);
         out.link(cell_link(grid, template));
+        out.protect(template.is_protected());
 
         // The cursor's style, if a program chose one, and its visibility.
         if !self.cursor_is_default {
@@ -1429,6 +1450,7 @@ fn has_saved_cursor(grid: &Grid<Square>) -> bool {
     saved.pos != Pos::default()
         || saved.pending_style != Style::default()
         || cell_link(grid, &saved.template).is_some()
+        || saved.template.is_protected()
         || line_drawing(&saved.charsets).next().is_some()
         || saved.should_wrap
         || grid.saved_origin
@@ -1440,6 +1462,7 @@ fn save_cursor(out: &mut Out, grid: &Grid<Square>) {
     let saved = &grid.saved_cursor;
     out.style(saved.pending_style);
     out.link(cell_link(grid, &saved.template));
+    out.protect(saved.template.is_protected());
     for (_, intro) in line_drawing(&saved.charsets) {
         let _ = write!(out.s, "\x1b{intro}0");
     }
@@ -3964,9 +3987,9 @@ mod snapshot_tests {
     }
 
     /// Every cell of the history and both screens: text, style, link,
-    /// soft wrap.
+    /// soft wrap, protection from selective erase.
     #[allow(clippy::type_complexity)]
-    fn cells(t: &T) -> Vec<(String, String, Style, Option<String>, bool)> {
+    fn cells(t: &T) -> Vec<(String, String, Style, Option<String>, bool, bool)> {
         let mut out = Vec::new();
         let mut grids = vec![&t.term.grid];
         if t.term.mode().contains(Mode::ALT_SCREEN) {
@@ -4033,7 +4056,22 @@ mod snapshot_tests {
                     let wrap = col + 1 == grid.columns()
                         && line + 1 < grid.screen_lines() as i32
                         && square.wrapline();
-                    out.push((format!("{line},{col}"), text, style, link, wrap));
+                    // A wide character's second half is erased or kept
+                    // with its first, whatever its own protection.
+                    let protected =
+                        if square.is_spacer() && col > 0 && row[col - 1].is_wide() {
+                            row[col - 1].is_protected()
+                        } else {
+                            square.is_protected()
+                        };
+                    out.push((
+                        format!("{line},{col}"),
+                        text,
+                        style,
+                        link,
+                        wrap,
+                        protected,
+                    ));
                 }
             }
         }
@@ -4204,6 +4242,11 @@ mod snapshot_tests {
             "\x1b[7m",
             "\x1b[4:3;58;5;9m",
             "\x1b[0m",
+            "\x1b[1\"q",
+            "\x1b[0\"q",
+            "\x1b[?K",
+            "\x1b[?1K",
+            "\x1b[?2J",
             "\x1b[K",
             "\x1b[1K",
             "\x1b[J",
@@ -4891,8 +4934,12 @@ mod snapshot_tests {
         let pen = |g: &Grid<Square>, c: &Cursor<Square>| {
             let link = cell_link(g, &c.template).map(|l| l.uri().to_owned());
             format!(
-                "{:?} wrap {} {:?} {:?} {link:?}",
-                c.pos, c.should_wrap, c.pending_style, c.charsets
+                "{:?} wrap {} {:?} {:?} {link:?} protected {}",
+                c.pos,
+                c.should_wrap,
+                c.pending_style,
+                c.charsets,
+                c.template.is_protected()
             )
         };
         let (g, ig) = (&term.grid, &term.inactive_grid);
@@ -4978,6 +5025,27 @@ mod snapshot_tests {
         // wouldn't wrap off the row above.
         resumes(1, 4, "x\u{1f1fa}\u{1f1f8}", "y");
         resumes(1, 4, "x\u{263a}\u{fe0f}", "y");
+    }
+
+    #[test]
+    fn protected_cells_and_pens_resume_as_they_were() {
+        // Protected cells among others, the pen protecting, and a saved
+        // cursor protecting while the pen doesn't.
+        resumes(8, 3, "ab\x1b[1\"qPROT\x1b[0\"qcd", "\x1b[1G\x1b[?2Kx");
+        resumes(
+            8,
+            3,
+            "\x1b[1\"q\x1b7\x1b[0\"qx\x1b[2;1H\x1b[1\"q",
+            "y\x1b8z\x1b[?J",
+        );
+        // The saved cursor waiting to wrap where the cursor does, which
+        // restoring brings back with its pen after the row's rewrite.
+        resumes(
+            5,
+            3,
+            "\x1b[1\"qabcdefghij\x1b7\x1b[0\"qk\x1b8\x1b[0\"q",
+            "l\x1b[H\x1b[?J",
+        );
     }
 
     #[test]
@@ -5104,6 +5172,11 @@ mod snapshot_tests {
             "\x1b[48;5;33m",
             "\x1b[7m",
             "\x1b[0m",
+            "\x1b[1\"q",
+            "\x1b[\"q",
+            "\x1b[?2K",
+            "\x1b[?J",
+            "\x1b[?1J",
             "\x1b[K",
             "\x1b[1K",
             "\x1b[J",

@@ -2159,6 +2159,44 @@ impl<U: EventListener> Crosswords<U> {
         }
     }
 
+    /// Selective erase (DECSED, DECSEL) of `left..right` on `line`: each
+    /// run of unprotected cells is cleared to `blank` as ED and EL clear
+    /// theirs, and protected cells (DECSCA 1) keep their content and
+    /// attributes. A wide character's second half goes with its first,
+    /// so a pair is erased or kept whole.
+    fn selective_erase_cells(
+        &mut self,
+        line: Line,
+        left: usize,
+        right: usize,
+        blank: crate::crosswords::square::Square,
+    ) {
+        let protected = |row: &[crate::crosswords::square::Square], col: usize| {
+            if row[col].is_spacer() && col > 0 && row[col - 1].is_wide() {
+                row[col - 1].is_protected()
+            } else {
+                row[col].is_protected()
+            }
+        };
+        let mut col = left;
+        while col < right {
+            if protected(&self.grid[line][..], col) {
+                col += 1;
+                continue;
+            }
+            let start = col;
+            while col < right && !protected(&self.grid[line][..], col) {
+                col += 1;
+            }
+            self.split_wide_seam(line, start, blank);
+            self.split_wide_seam(line, col, blank);
+            let row = &mut self.grid[line];
+            row.has_styles |= blank.carries_style();
+            row.fill_cells(start, col, blank);
+            self.clip_atlas_placements(line.0, line.0 + 1, start, col);
+        }
+    }
+
     /// Clear both halves of the wide pair with its lead at `col`,
     /// keeping each cell's WRAPLINE bit.
     fn clear_pair_preserving_wrapline(
@@ -5473,6 +5511,77 @@ impl<U: EventListener> Handler for Crosswords<U> {
     }
 
     #[inline]
+    fn set_character_protection(&mut self, protected: bool) {
+        self.grid.cursor.template.set_protected(protected);
+    }
+
+    #[inline]
+    fn selective_clear_line(&mut self, mode: LineClearMode) {
+        let bg = self.grid.template_style().bg;
+        let blank = self.grid.blank_with_bg(bg);
+        let point = self.grid.cursor.pos;
+
+        let (left, right) = match mode {
+            LineClearMode::Right if self.grid.cursor.should_wrap => return,
+            LineClearMode::Right => (point.col.0, self.grid.columns()),
+            LineClearMode::Left => (0, point.col.0 + 1),
+            LineClearMode::All => (0, self.grid.columns()),
+        };
+
+        self.damage.damage_line(point.row.0 as usize);
+        self.selective_erase_cells(point.row, left, right, blank);
+        let range = point.row..=point.row;
+        self.selection = self.selection.take().filter(|s| !s.intersects_range(range));
+        if !self.graphics.kitty_placements.is_empty() {
+            self.graphics.kitty_graphics_dirty = true;
+        }
+    }
+
+    #[inline]
+    fn selective_clear_screen(&mut self, mode: ClearMode) {
+        self.grid.sync_template_style();
+        let bg = self.grid.template_style().bg;
+        let blank = self.grid.blank_with_bg(bg);
+        let columns = self.grid.columns();
+        let screen_lines = self.grid.screen_lines() as i32;
+        let cursor = self.grid.cursor.pos;
+
+        // Unlike ED, nothing scrolls into history: the protected cells
+        // stay where they are.
+        let (rows, first, last) = match mode {
+            ClearMode::Above => (0..cursor.row.0, None, Some(cursor.col.0 + 1)),
+            ClearMode::Below => {
+                (cursor.row.0 + 1..screen_lines, Some(cursor.col.0), None)
+            }
+            ClearMode::All => (0..screen_lines, None, None),
+            ClearMode::Saved => return,
+        };
+        if let Some(left) = first {
+            self.selective_erase_cells(cursor.row, left, columns, blank);
+        }
+        for line in rows.clone() {
+            self.selective_erase_cells(Line(line), 0, columns, blank);
+        }
+        if let Some(right) = last {
+            self.selective_erase_cells(cursor.row, 0, right.min(columns), blank);
+        }
+
+        let damaged = match mode {
+            ClearMode::Above => 0..cursor.row.0 + 1,
+            ClearMode::Below => cursor.row.0..screen_lines,
+            _ => rows,
+        };
+        for line in damaged.clone() {
+            self.damage.damage_line(line as usize);
+        }
+        let range = Line(damaged.start)..Line(damaged.end);
+        self.selection = self.selection.take().filter(|s| !s.intersects_range(range));
+        if !self.graphics.kitty_placements.is_empty() {
+            self.graphics.kitty_graphics_dirty = true;
+        }
+    }
+
+    #[inline]
     fn set_scrolling_region(&mut self, top: usize, bottom: Option<usize>) {
         // Fallback to the last line as default.
         let bottom = bottom.unwrap_or_else(|| self.grid.screen_lines());
@@ -8595,7 +8704,7 @@ mod tests {
         let mut bytes = String::new();
         let ops = 1 + rng.below(6);
         for _ in 0..ops {
-            let op: String = match rng.below(26) {
+            let op: String = match rng.below(28) {
                 0..=5 => {
                     let n = 1 + rng.below(10);
                     (0..n)
@@ -8662,6 +8771,13 @@ mod tests {
                 23 => format!("\x1b[{}b", 1 + rng.below(5)),
                 24 => rng
                     .pick(&["\x1b[4h", "\x1b[4l", "\x1b[?6h", "\x1b[?6l"])
+                    .into(),
+                25 => rng.pick(&["\x1b[1\"q", "\x1b[0\"q"]).into(),
+                26 => rng
+                    .pick(&[
+                        "\x1b[?K", "\x1b[?1K", "\x1b[?2K", "\x1b[?J", "\x1b[?1J",
+                        "\x1b[?2J",
+                    ])
                     .into(),
                 _ => rng.pick(&["\x1b7", "\x1b8"]).into(),
             };
@@ -8752,6 +8868,120 @@ mod tests {
                 String::from_utf8_lossy(input).escape_debug()
             );
             assert_occ_contract(&cw, "deterministic");
+        }
+    }
+
+    /// Row `y` of `cw` as text, a never-written or erased cell as `.`.
+    fn row_text(cw: &Crosswords<VoidListener>, y: i32) -> String {
+        cw.grid[Line(y)][..]
+            .iter()
+            .map(|c| if c.c() == '\0' { '.' } else { c.c() })
+            .collect()
+    }
+
+    #[test]
+    fn decsel_erases_only_unprotected_cells() {
+        let line = "ab\x1b[1\"qCD\x1b[0\"qef";
+        let cases: &[(&str, &str)] = &[
+            ("\x1b[1G\x1b[?2K", "..CD......"),
+            ("\x1b[4G\x1b[?K", "abCD......"),
+            ("\x1b[5G\x1b[?1K", "..CD.f...."),
+            // Plain EL erases protected cells too.
+            ("\x1b[1G\x1b[2K", ".........."),
+            ("\x1b[4G\x1b[K", "abC......."),
+        ];
+        for (erase, want) in cases {
+            let (mut cw, mut parser) = small_term(10);
+            parser.advance(&mut cw, format!("{line}{erase}").as_bytes());
+            assert_eq!(row_text(&cw, 0), *want, "{}", erase.escape_debug());
+            assert_occ_contract(&cw, erase);
+        }
+    }
+
+    #[test]
+    fn decsed_erases_only_unprotected_cells() {
+        let rows = "\x1b[1;1Hab\x1b[1\"qP\x1b[0\"qcd\
+                    \x1b[2;1Hab\x1b[1\"qP\x1b[0\"qcd\
+                    \x1b[3;1Hab\x1b[1\"qP\x1b[0\"qcd\x1b[2;4H";
+        let cases: &[(&str, [&str; 3])] = &[
+            ("\x1b[?J", ["abPcd", "abP..", "..P.."]),
+            ("\x1b[?1J", ["..P..", "..P.d", "abPcd"]),
+            ("\x1b[?2J", ["..P..", "..P..", "..P.."]),
+            // Plain ED erases protected cells too.
+            ("\x1b[J", ["abPcd", "abP..", "....."]),
+            ("\x1b[2J", [".....", ".....", "....."]),
+        ];
+        for (erase, want) in cases {
+            let (mut cw, mut parser) = small_term(5);
+            parser.advance(&mut cw, format!("{rows}{erase}").as_bytes());
+            let got: Vec<String> = (0..3).map(|y| row_text(&cw, y)).collect();
+            assert_eq!(got, *want, "{}", erase.escape_debug());
+            assert_occ_contract(&cw, erase);
+        }
+        // Selective erase of the whole screen leaves it in place.
+        let (mut cw, mut parser) = small_term(5);
+        parser.advance(&mut cw, format!("{rows}\x1b[?2J").as_bytes());
+        assert_eq!(cw.grid.history_size(), 0);
+    }
+
+    #[test]
+    fn selective_erase_keeps_protected_attributes_and_wide_pairs() {
+        let (mut cw, mut parser) = small_term(10);
+        parser.advance(
+            &mut cw,
+            "\x1b[1\"q\x1b[31mX\x1b[0m\x1b[0\"qy\x1b[1G\x1b[?2K".as_bytes(),
+        );
+        let x = cw.grid[Line(0)][Column(0)];
+        assert_eq!(x.c(), 'X');
+        assert!(x.is_protected());
+        assert_eq!(
+            cw.grid.style_of(&x).fg,
+            crate::config::colors::AnsiColor::Named(
+                crate::config::colors::NamedColor::Red
+            )
+        );
+        assert_eq!(cw.grid[Line(0)][Column(1)].c(), '\0');
+
+        // A pair is erased or kept whole, from either half.
+        let (mut cw, mut parser) = small_term(10);
+        parser.advance(
+            &mut cw,
+            "a\x1b[1\"q\u{4e2d}\x1b[0\"q\u{4e2d}b\x1b[5G\x1b[?1K".as_bytes(),
+        );
+        let row = row_cells(&cw, 0);
+        assert_eq!(row[0].c(), '\0');
+        assert_eq!((row[1].c(), row[1].wide()), ('\u{4e2d}', Wide::Wide));
+        assert_eq!(row[2].wide(), Wide::Spacer);
+        assert_eq!((row[3].c(), row[3].wide()), ('\0', Wide::Narrow));
+        assert_eq!((row[4].c(), row[4].wide()), ('\0', Wide::Narrow));
+        assert_eq!(row[5].c(), 'b');
+        assert_occ_contract(&cw, "wide pairs");
+    }
+
+    #[test]
+    fn character_protection_is_part_of_the_pen() {
+        let cases: &[(&str, bool)] = &[
+            ("\x1b[1\"qA", true),
+            // SGR 0 leaves it.
+            ("\x1b[1\"q\x1b[0mA", true),
+            ("\x1b[1\"q\x1b[2\"qA", false),
+            ("\x1b[1\"q\x1b[\"qA", false),
+            // An invalid one is ignored.
+            ("\x1b[1\"q\x1b[3\"qA", true),
+            // DECSC and DECRC save and restore it.
+            ("\x1b[1\"q\x1b7\x1b[0\"q\x1b8A", true),
+            ("\x1b7\x1b[1\"q\x1b8A", false),
+            // RIS resets it.
+            ("\x1b[1\"q\x1bcA", false),
+            // Written over, a protected cell takes the pen's.
+            ("\x1b[1\"qB\x1b[0\"q\x1b[1GA", false),
+        ];
+        for (input, protected) in cases {
+            let (mut cw, mut parser) = small_term(10);
+            parser.advance(&mut cw, input.as_bytes());
+            let a = cw.grid[Line(0)][Column(0)];
+            assert_eq!(a.c(), 'A', "{}", input.escape_debug());
+            assert_eq!(a.is_protected(), *protected, "{}", input.escape_debug());
         }
     }
 
