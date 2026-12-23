@@ -4952,7 +4952,15 @@ impl<U: EventListener> Handler for Crosswords<U> {
             let line = self.grid.cursor.pos.row;
             let col = self.grid.cursor.pos.col.0;
             let right = self.horizontal_margins.end;
-            self.grid[line].insert_cells(col, right, width, Square::default());
+            if right < columns {
+                // As ICH: a wide char the shift cuts at the right margin
+                // goes blank.
+                if col + width < right {
+                    self.insert_cells_in_row(line, col, right, width);
+                }
+            } else {
+                self.grid[line].insert_cells(col, right, width, Square::default());
+            }
         }
 
         // Set the per-row kitty placeholder flag so the renderer can
@@ -13416,6 +13424,19 @@ mod tests {
         assert_eq!(cw.grid[Line(0)][Column(1)].wide(), Wide::Narrow);
         assert_eq!(cw.grid[Line(0)][Column(1)].c(), '\0');
         assert_eq!(screen_text(&cw), ["a     ", "   bcd"]);
+    }
+
+    #[test]
+    fn insert_mode_clears_a_wide_char_it_cuts_at_the_right_margin() {
+        // The pair at columns 3-4 shifts across the right margin (5).
+        let mut cw = new_term(8, 1);
+        let mut parser = crate::performer::handler::Processor::default();
+        parser.advance(&mut cw, "abc\u{754c}fg".as_bytes());
+        parser.advance(&mut cw, b"\x1b[?69h\x1b[1;5s\x1b[4h\x1b[1;2Hx");
+        for col in 0..8 {
+            assert!(!cw.grid[Line(0)][Column(col)].is_wide(), "column {col}");
+        }
+        assert_eq!(screen_text(&cw), ["axbc fg "]);
     }
 
     /// EL to the left of the cursor erases the lead of a pair the
