@@ -598,6 +598,7 @@ impl Storage<Square> {
         let mut resume = self.resume.take();
         let more = self.compress_rows(newest, max_blocks, &mut resume);
         self.resume = resume;
+        self.slabs.release_unused();
         // Idle (this is the embedder's pass): nothing decoded for a read is
         // kept resident for the next one.
         self.slabs.pool().settle();
@@ -627,7 +628,7 @@ impl Storage<Square> {
         }
 
         let live = self.live_counts();
-        self.unpack_and_drop_copies(&order, count, max_blocks.is_some(), &live);
+        self.unpack_sparse(&order, count, max_blocks.is_some(), &live);
 
         self.encode_from(order, count, 0, max_blocks, ring, resume)
     }
@@ -663,15 +664,26 @@ impl Storage<Square> {
         live
     }
 
+    /// Where, counting rows oldest first, the decoded blocks stay decoded:
+    /// a pass in steps (while someone may be looking) keeps the decoded
+    /// block just above the viewport: what's drawn reads a little past its
+    /// top (a search's matches running into it), and dropped it would be
+    /// decoded again by the next frame, and dropped again.
+    fn keep_decoded_from(count: usize, stepped: bool) -> usize {
+        if stepped {
+            count.saturating_sub(BLOCK_ROWS)
+        } else {
+            count
+        }
+    }
+
     /// The first part of a compression pass, over the rows oldest first
     /// (`order`, `count` of them): rows of a sparse block (per `live`) are
-    /// unpacked, and the decoded copies reads made go: rows point to a copy
-    /// of their block without. `stepped`: a pass in steps (while someone
-    /// may be looking) keeps the decoded block just above the viewport:
-    /// what's drawn reads a little past its top (a search's matches running
-    /// into it), and dropped it would be decoded again by the next frame,
-    /// and dropped again.
-    fn unpack_and_drop_copies(
+    /// unpacked, to be compressed again with the rows around them. (The
+    /// blocks reads decoded are unpacked as the encoding goes over them:
+    /// a decoded block doesn't keep its encoding, like Ghostty's decoded
+    /// pages, so it's encoded again, a block at a time, within the limit.)
+    fn unpack_sparse(
         &mut self,
         order: &impl Fn(usize) -> usize,
         count: usize,
@@ -681,63 +693,55 @@ impl Storage<Square> {
         let sparse = |data: *const compress::Encoded| {
             live.get(&data).is_some_and(|&(rows, of)| rows * 2 < of)
         };
-        let mut fresh: FxHashMap<*const Block<Square>, Arc<Block<Square>>> =
-            FxHashMap::default();
-        // The last block looked up: whether its rows are unpacked, or the
-        // copy they take.
-        type Seen = (*const Block<Square>, bool, Option<Arc<Block<Square>>>);
-        let mut prev: Option<Seen> = None;
-        let near = if stepped {
-            count.saturating_sub(BLOCK_ROWS)
-        } else {
-            count
-        };
+        // The last block looked up, and whether its rows are unpacked.
+        let mut prev: Option<(*const Block<Square>, bool)> = None;
+        let keep = Self::keep_decoded_from(count, stepped);
         for k in 0..count {
             let index = order(k);
             let row = &mut self.inner[index];
             let Some(block) = &row.packed else { continue };
-            if k >= near && block.is_decoded() {
+            if k >= keep && block.is_decoded() {
                 continue;
             }
             let key = Arc::as_ptr(block);
-            let (unpack, copy) = match &prev {
-                Some((k, unpack, copy)) if *k == key => (*unpack, copy.clone()),
+            let unpack = match prev {
+                Some((p, unpack)) if p == key => unpack,
                 _ => {
                     let unpack = sparse(Arc::as_ptr(&block.data));
-                    let copy = (!unpack && block.is_decoded()).then(|| {
-                        fresh
-                            .entry(key)
-                            .or_insert_with(|| Arc::new(block.without_cache()))
-                            .clone()
-                    });
-                    prev = Some((key, unpack, copy.clone()));
-                    (unpack, copy)
+                    prev = Some((key, unpack));
+                    unpack
                 }
             };
             if unpack {
                 row.unpack_into(&mut self.slabs);
-            } else if let Some(copy) = copy {
-                row.packed = Some(copy);
             }
         }
     }
 
     /// The run of plain rows starting at the `k`-th (oldest first), at most
-    /// a block of them, as their raw indices; `k` moves past them. Empty
-    /// when the row at `k` is compressed or has no cells (headroom).
+    /// a block of them, as their raw indices; `k` moves past them. The rows
+    /// of a decoded block before `keep` (see [`Self::keep_decoded_from`])
+    /// are unpacked into it. Empty when the row at `k` is compressed, or
+    /// has no cells (headroom).
     fn next_run(
-        &self,
+        &mut self,
         order: &impl Fn(usize) -> usize,
         count: usize,
+        keep: usize,
         k: &mut usize,
         run: &mut Vec<usize>,
     ) {
         run.clear();
         while *k < count && run.len() < BLOCK_ROWS {
             let index = order(*k);
-            let row = &self.inner[index];
-            if row.packed.is_some() || row.inner.is_empty() {
-                break;
+            let row = &mut self.inner[index];
+            match &row.packed {
+                Some(block) if block.is_decoded() && *k < keep => {
+                    row.unpack_into(&mut self.slabs);
+                }
+                Some(_) => break,
+                None if row.inner.is_empty() => break,
+                None => {}
             }
             run.push(index);
             *k += 1;
@@ -754,10 +758,11 @@ impl Storage<Square> {
         ring: (usize, usize, usize),
         resume: &mut Option<compress::Resume>,
     ) -> bool {
+        let keep = Self::keep_decoded_from(count, max_blocks.is_some());
         let mut made = 0;
         let mut run = Vec::with_capacity(BLOCK_ROWS);
         while k < count {
-            self.next_run(&order, count, &mut k, &mut run);
+            self.next_run(&order, count, keep, &mut k, &mut run);
             let full = run.len() == BLOCK_ROWS;
             let before_packed = k < count;
             if run.is_empty() || !(full || before_packed) {

@@ -329,6 +329,19 @@ impl<T> SlabCursor<T> {
     pub(crate) fn pool(&self) -> &Pool {
         &self.pool
     }
+
+    /// Let go of the slab being filled if no row uses it (rows unpacked
+    /// and compressed again leave it empty): its mapping goes back to the
+    /// pool instead of staying with the cursor.
+    pub(crate) fn release_unused(&mut self) {
+        if self
+            .slab
+            .as_ref()
+            .is_some_and(|s| Arc::strong_count(s) == 1)
+        {
+            self.slab = None;
+        }
+    }
 }
 
 // A copy of a storage takes its rows' cells as `Vec`s; its own cursor

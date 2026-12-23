@@ -69,8 +69,11 @@ enum Plane {
 /// A block's encoded rows and what reading them needs.
 #[derive(Debug)]
 pub(crate) struct Encoded {
-    /// The cells' byte planes, the lowest byte first.
-    planes: [Plane; 8],
+    /// The cells' byte planes, the lowest byte first. Freed once a read
+    /// decoded the block into its cache (see [`Block::rows`]): a decoded
+    /// block is held decoded or encoded, never both, so it never takes
+    /// more than its plain rows would.
+    planes: std::sync::Mutex<Option<[Plane; 8]>>,
     /// Cells in the block (the sum of the rows' lengths).
     cells: usize,
     rows: Box<[RowMeta]>,
@@ -81,10 +84,15 @@ pub(crate) struct Encoded {
 }
 
 impl Encoded {
+    fn planes(&self) -> std::sync::MutexGuard<'_, Option<[Plane; 8]>> {
+        self.planes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Heap bytes this block keeps.
     fn heap_bytes(&self) -> usize {
-        self.planes
+        self.planes()
             .iter()
+            .flatten()
             .map(|p| match p {
                 Plane::Same(_) => 0,
                 Plane::Lz4(b) | Plane::Raw(b) => b.len(),
@@ -134,8 +142,13 @@ impl<T> Block<T> {
         if let Some(rows) = transient_rows(self) {
             return rows;
         }
-        self.cache
-            .get_or_init(|| (self.decode)(&self.data, &self.pool))
+        let rows = self
+            .cache
+            .get_or_init(|| (self.decode)(&self.data, &self.pool));
+        // Decoded for good: its encoding goes (the next compression pass
+        // encodes the rows again, as they are by then).
+        *self.data.planes() = None;
+        rows
     }
 
     /// Cells of the block's `at`th row, without decoding anything.
@@ -146,16 +159,6 @@ impl<T> Block<T> {
     /// Whether a read decoded the rows.
     pub(crate) fn is_decoded(&self) -> bool {
         self.cache.get().is_some()
-    }
-
-    /// The same block without its decoded rows.
-    pub(crate) fn without_cache(&self) -> Block<T> {
-        Block {
-            data: self.data.clone(),
-            cache: OnceLock::new(),
-            decode: self.decode,
-            pool: self.pool.clone(),
-        }
     }
 
     /// How many rows were encoded in it.
@@ -269,7 +272,7 @@ fn encode_with(
         .collect();
     Block {
         data: Arc::new(Encoded {
-            planes,
+            planes: std::sync::Mutex::new(Some(planes)),
             cells,
             rows: meta,
             styles: styles.into_boxed_slice(),
@@ -428,20 +431,20 @@ fn decode_with(
     plane: &mut Vec<u8>,
 ) -> Box<[Row<Square>]> {
     let cells = data.cells;
+    let planes = data.planes();
+    let planes = planes
+        .as_ref()
+        .expect("a block's planes are kept until its rows are decoded for good");
     // The constant planes at once, then the others a plane at a time.
-    let same = data
-        .planes
-        .iter()
-        .enumerate()
-        .fold(0u64, |acc, (b, p)| match p {
-            Plane::Same(byte) => acc | (*byte as u64) << (8 * b),
-            Plane::Lz4(_) | Plane::Raw(_) => acc,
-        });
+    let same = planes.iter().enumerate().fold(0u64, |acc, (b, p)| match p {
+        Plane::Same(byte) => acc | (*byte as u64) << (8 * b),
+        Plane::Lz4(_) | Plane::Raw(_) => acc,
+    });
     bits.clear();
     bits.resize(cells, same);
     plane.clear();
     plane.resize(cells, 0);
-    for (b, p) in data.planes.iter().enumerate() {
+    for (b, p) in planes.iter().enumerate() {
         let bytes: &[u8] = match p {
             Plane::Same(_) => continue,
             Plane::Raw(raw) => raw,
@@ -710,7 +713,8 @@ mod tests {
         a.read_rows();
         let read = a.term.history_memory();
         assert!(read.decoded_bytes > 0, "{read:?}");
-        assert_eq!(read.compressed_bytes, m.compressed_bytes);
+        // A decoded block holds its rows or its encoding, not both.
+        assert!(read.compressed_bytes < m.compressed_bytes, "{read:?}");
         assert!(!a.term.compress_history(None));
         assert_eq!(a.term.history_memory(), m);
     }
