@@ -2431,6 +2431,15 @@ impl<U: EventListener> Crosswords<U> {
         self.grid.cursor.should_wrap = false;
     }
 
+    /// Move the cursor to the left margin on its row and drop a pending
+    /// wrap, as IL and DL do.
+    fn cursor_to_left_margin(&mut self) {
+        self.damage_cursor();
+        self.grid.cursor.pos.col = Column(self.horizontal_margins.start);
+        self.grid.cursor.should_wrap = false;
+        self.damage_cursor();
+    }
+
     /// [`Self::right_limit`] for a cursor at `col`.
     #[inline]
     fn right_limit_at(&self, col: usize) -> usize {
@@ -4332,6 +4341,7 @@ impl<U: EventListener> Handler for Crosswords<U> {
             && self.cursor_in_horizontal_margins()
         {
             self.scroll_up_relative(origin, lines);
+            self.cursor_to_left_margin();
         }
     }
 
@@ -4405,8 +4415,12 @@ impl<U: EventListener> Handler for Crosswords<U> {
     #[inline]
     fn insert_blank_lines(&mut self, lines: usize) {
         let origin = self.grid.cursor.pos.row;
-        if self.scroll_region.contains(&origin) && self.cursor_in_horizontal_margins() {
+        if lines > 0
+            && self.scroll_region.contains(&origin)
+            && self.cursor_in_horizontal_margins()
+        {
             self.scroll_down_relative(origin, lines);
+            self.cursor_to_left_margin();
         }
     }
 
@@ -13336,9 +13350,13 @@ mod tests {
             assert_eq!(screen_text(&cw), want, "{seq:?}");
             assert_eq!(cw.grid.history_size(), 0, "{seq:?}");
         }
-        // IL and DL from the cursor's row down.
-        let cw = margins_term(b"\x1b[2;5s\x1b[2;2H\x1b[L");
+        // IL and DL from the cursor's row down, and the cursor goes to
+        // the left margin.
+        let cw = margins_term(b"\x1b[2;5s\x1b[2;4H\x1b[L");
         assert_eq!(screen_text(&cw), ["abcdef", "g    l", "mhijkr", "snopqx"]);
+        assert_eq!(cw.grid.cursor.pos, Pos::new(Line(1), Column(1)));
+        let cw = margins_term(b"\x1b[2;5s\x1b[2;4H\x1b[M");
+        assert_eq!(cw.grid.cursor.pos, Pos::new(Line(1), Column(1)));
 
         // Outside the margins, LF at the bottom, RI at the top, IL and
         // DL do nothing.
@@ -13346,6 +13364,21 @@ mod tests {
         let cw = margins_term(b"\x1b[2;5s\x1b[4;1H\n\x1b[1;6H\x1bM\x1b[L\x1b[M");
         assert_eq!(screen_text(&cw), before);
         assert_eq!(cw.grid.cursor.pos, Pos::new(Line(0), Column(5)));
+    }
+
+    #[test]
+    fn il_and_dl_move_the_cursor_to_the_first_column() {
+        for seq in [&b"\x1b[L"[..], b"\x1b[M"] {
+            // From the middle of a row, and from a pending wrap.
+            let cw = columns_term(&[b"\x1b[2;4H", seq].concat());
+            assert_eq!(cw.grid.cursor.pos, Pos::new(Line(1), Column(0)), "{seq:?}");
+            let cw = columns_term(seq);
+            assert_eq!(cw.grid.cursor.pos, Pos::new(Line(3), Column(0)), "{seq:?}");
+            assert!(!cw.grid.cursor.should_wrap, "{seq:?}");
+            // Outside the scrolling region they do nothing.
+            let cw = columns_term(&[b"\x1b[2;3r\x1b[4;4H", seq].concat());
+            assert_eq!(cw.grid.cursor.pos, Pos::new(Line(3), Column(3)), "{seq:?}");
+        }
     }
 
     #[test]
