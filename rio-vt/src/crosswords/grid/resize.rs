@@ -145,12 +145,6 @@ impl Grid<Square> {
         }
 
         let mut rows = self.raw.take_all();
-        // Each row in a slot with room for the cells it's joined with
-        // (a buffer of its own, grown, is a small allocation the
-        // allocator keeps once it's compressed).
-        for row in &mut rows {
-            self.raw.rehome(row, columns);
-        }
         let old_len = rows.len();
         // Exact row tracking for image placements: rows are walked
         // oldest-first, and a row's absolute index is `base_abs +
@@ -742,11 +736,6 @@ impl Grid<Square> {
             self.total_lines_scrolled += (reversed.len() - cap) as u64;
         }
         reversed.truncate(cap);
-        // Cut rows into slots of their width (the old slabs go once all
-        // their rows left), the cut-off parts out of their own buffers.
-        for row in &mut reversed {
-            self.raw.rehome(row, columns);
-        }
         self.raw.replace_inner(reversed);
 
         // Clamp display offset in case some lines went off.

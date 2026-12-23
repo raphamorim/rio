@@ -682,13 +682,11 @@ mod tests {
         // And is the next slab of that size there.
         let again = pa.take(SLAB_ROWS * 8 * 8, mem::align_of::<u64>()).unwrap();
         assert_eq!(kept(&pa), 0);
-        drop(unsafe {
-            NonNull::new(again).map(|ptr| Mapping {
-                ptr,
-                bytes: SLAB_ROWS * 64,
-                align: 8,
-            })
-        });
+        drop(NonNull::new(again).map(|ptr| Mapping {
+            ptr,
+            bytes: SLAB_ROWS * 64,
+            align: 8,
+        }));
         assert_eq!(b.cells(8).len(), 8);
     }
 

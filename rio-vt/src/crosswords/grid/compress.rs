@@ -618,7 +618,7 @@ mod tests {
     }
 
     #[test]
-    fn a_column_resize_keeps_the_rows_in_slabs() {
+    fn a_column_resize_does_not_leak_slabs() {
         use crate::crosswords::grid::cells::live_slabs;
         // (That it reads the same: `a_column_resize_decompresses_then_
         // reflows_the_same`.)
@@ -629,8 +629,8 @@ mod tests {
         let compressed = live_slabs() - base;
         for cols in [45, 20, 33, 33, 70] {
             a.term.resize(CrosswordsSize::new(cols, 5));
-            assert!(all_in_slabs(&a), "{cols} columns");
-            // The old width's slabs went with their rows.
+            // Rows keep the buffers they have (a reflow copies nothing
+            // into slabs); the old width's slabs go with their rows.
             a.term.compress_history(None);
             let kept = live_slabs() - base;
             assert!(

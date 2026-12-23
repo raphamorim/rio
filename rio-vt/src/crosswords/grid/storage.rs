@@ -145,7 +145,6 @@ impl<T> Storage<T> {
         // first, so a repeated resize (a window drag) allocates nothing.
         let target = self.len + growage;
         if target > self.inner.len() {
-            self.rezero();
             self.refill_to(target, columns);
         }
         self.len += growage;
@@ -213,8 +212,6 @@ impl<T> Storage<T> {
         T: Clone + Default,
     {
         if self.len + additional_rows > self.inner.len() {
-            self.rezero();
-
             // Keep the scrollback over-allocation headroom (amortizes the
             // per-line growth as content scrolls into history), sourcing rows
             // from the recycle pool before allocating new ones.
@@ -226,8 +223,10 @@ impl<T> Storage<T> {
     }
 
     /// Grow `inner` up to `target` rows, reusing pooled row buffers first and
-    /// then bulk-allocating the remainder. Keeping the bulk `resize_with` for
-    /// the cold case preserves the fast path when the pool is empty.
+    /// then bulk-allocating the remainder. The new rows come last in ring
+    /// order. They go in at the ring's `zero` and `zero` moves up past them,
+    /// which shifts the rows after it once, where rotating the whole ring
+    /// to `zero == 0` first would move them all through a cycle.
     #[inline]
     fn refill_to(&mut self, target: usize, columns: usize)
     where
@@ -236,23 +235,27 @@ impl<T> Storage<T> {
         if self.inner.len() >= target {
             return;
         }
+        let add = target - self.inner.len();
 
-        self.inner.reserve(target - self.inner.len());
-        while self.inner.len() < target {
+        let mut rows = Vec::with_capacity(add);
+        while rows.len() < add {
             match self.free.pop() {
                 Some(mut row) => {
                     row.inner.move_into(&mut self.slabs, columns);
                     row.recycle(columns);
-                    self.inner.push(row);
+                    rows.push(row);
                 }
                 None => break,
             }
         }
+        let slabs = &mut self.slabs;
+        rows.resize_with(add, || Row::with_cells(slabs.cells(columns)));
 
-        if self.inner.len() < target {
-            let slabs = &mut self.slabs;
-            self.inner
-                .resize_with(target, || Row::with_cells(slabs.cells(columns)));
+        if self.zero == 0 {
+            self.inner.append(&mut rows);
+        } else {
+            self.inner.splice(self.zero..self.zero, rows);
+            self.zero += add;
         }
     }
 
@@ -485,13 +488,6 @@ impl<T: Clone + Default> Storage<T> {
     /// A blank row of `columns` cells, in a slab slot.
     pub(crate) fn new_row(&mut self, columns: usize) -> Row<T> {
         Row::with_cells(self.slabs.cells(columns))
-    }
-
-    /// Put `row`'s cells in a slab slot with room for `columns` (see
-    /// `Cells::move_into`): a reflow's rows, before they grow or once
-    /// they're cut.
-    pub(crate) fn rehome(&mut self, row: &mut Row<T>, columns: usize) {
-        row.inner.move_into(&mut self.slabs, columns);
     }
 }
 
@@ -857,8 +853,7 @@ mod tests {
         expected.inner.push(filled_row('\0'));
 
         assert_eq!(storage.visible_lines, expected.visible_lines);
-        assert_eq!(storage.inner, expected.inner);
-        assert_eq!(storage.zero, expected.zero);
+        assert_eq!(in_ring_order(&storage), expected.inner);
         assert_eq!(storage.len, expected.len);
     }
 
@@ -905,8 +900,7 @@ mod tests {
         expected.inner.push(filled_row('\0'));
 
         assert_eq!(storage.visible_lines, expected.visible_lines);
-        assert_eq!(storage.inner, expected.inner);
-        assert_eq!(storage.zero, expected.zero);
+        assert_eq!(in_ring_order(&storage), expected.inner);
         assert_eq!(storage.len, expected.len);
     }
 
@@ -1288,8 +1282,7 @@ mod tests {
         };
 
         assert_eq!(storage.len, expected_storage.len);
-        assert_eq!(storage.zero, expected_storage.zero);
-        assert_eq!(storage.inner, expected_storage.inner);
+        assert_eq!(in_ring_order(&storage), expected_storage.inner);
     }
 
     #[test]
@@ -1339,7 +1332,7 @@ mod tests {
 
         assert_eq!(storage.len, expected_storage.len);
         assert_eq!(storage.visible_lines, expected_storage.visible_lines);
-        assert_eq!(storage.zero, expected_storage.zero);
+        assert!(storage.inner.len() >= storage.len);
     }
 
     #[test]
@@ -1357,6 +1350,13 @@ mod tests {
         storage.rotate(2);
 
         assert!(storage.zero < storage.inner.len());
+    }
+
+    /// The rows in ring order, from `zero`: growing the ring may leave
+    /// `zero` anywhere, the order is what matters.
+    fn in_ring_order<T: Clone>(s: &Storage<T>) -> Vec<Row<T>> {
+        let n = s.inner.len();
+        (0..n).map(|i| s.inner[(s.zero + i) % n].clone()).collect()
     }
 
     fn filled_row(content: char) -> Row<char> {
