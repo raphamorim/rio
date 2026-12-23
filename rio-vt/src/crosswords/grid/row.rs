@@ -26,7 +26,8 @@ pub enum SemanticPrompt {
 }
 
 bitflags::bitflags! {
-    /// Rarely set per-row marks, packed so `Row` stays five words.
+    /// Rarely set per-row marks, packed into one byte (`Row` is guarded at
+    /// 64 bytes in `grid/mod.rs`).
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub struct RowFlags: u8 {
         /// Some cell holds a kitty Unicode placeholder (U+10EEEE); the
@@ -168,6 +169,7 @@ impl<T: Clone + Default> Row<T> {
     #[inline]
     pub fn copy_from(&mut self, src: &Self) {
         let src = src.resolved();
+        self.packed = None;
         self.inner.clone_from(&src.inner);
         self.occ = src.occ;
         self.flags = src.flags;
@@ -192,7 +194,7 @@ impl<T: Clone + Default> Row<T> {
 
     /// `recycle` without cells: a blank row for the storage's headroom, its
     /// buffer (if it kept one) left to the cells it gets when it's used.
-    pub fn recycle_blank(&mut self) {
+    pub(crate) fn recycle_blank(&mut self) {
         self.packed = None;
         self.inner.clear();
         self.occ = 0;
@@ -395,8 +397,8 @@ impl<T> Row<T> {
     {
         if let Some(block) = self.packed.take() {
             let row = &block.rows()[self.packed_at as usize];
-            self.inner = slabs.cells(row.inner.len());
-            self.inner.clone_from_slice(&row.inner);
+            // Written once: the slot isn't filled with defaults first.
+            self.inner = slabs.cells_with(row.inner.len(), |i| row.inner[i].clone());
             self.dirty = true;
         }
     }
@@ -635,7 +637,8 @@ impl<T> Row<T> {
     where
         T: GridSquare,
     {
-        self.inner.iter().all(GridSquare::is_empty)
+        // (A compressed row reads from its block, not its empty `inner`.)
+        self.resolved().inner.iter().all(GridSquare::is_empty)
     }
 }
 
