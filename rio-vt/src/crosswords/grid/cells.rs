@@ -85,33 +85,85 @@ impl<T> Drop for Slab<T> {
     }
 }
 
+/// A mapping the OS gave us: where, how big, and the alignment it was
+/// made for.
+struct Mapping {
+    ptr: NonNull<u8>,
+    bytes: usize,
+    align: usize,
+}
+
+// Only memory; whoever holds the `Mapping` owns it.
+unsafe impl Send for Mapping {}
+
 /// Mappings let go of most recently, kept for the next slab of their
 /// size: blocks decoded to be read, then dropped once compressed again,
-/// would otherwise fault in fresh pages on every read. On macOS a kept
-/// mapping's pages are marked reusable, which takes them off the
-/// footprint at once and back, usually without faulting, when it's used
-/// again; so more are kept there. Elsewhere a kept mapping stays
-/// resident, so a few.
-static KEPT: std::sync::Mutex<Vec<(usize, usize, usize)>> =
-    std::sync::Mutex::new(Vec::new());
-const KEEP: usize = if cfg!(target_os = "macos") { 64 } else { 8 };
-/// And at most this many bytes of them: a wide terminal's slabs are big.
-const KEEP_BYTES: usize = if cfg!(target_os = "macos") {
-    64 << 20
-} else {
-    16 << 20
-};
+/// would otherwise fault in fresh pages on every read.
+///
+/// On macOS a kept mapping's pages are marked reusable, which takes them
+/// off the footprint at once and back, usually without faulting, when it's
+/// used again (the two calls must pair); so more are kept there. Elsewhere
+/// a kept mapping stays resident, so a few, and at most `max_bytes`: a wide
+/// terminal's slabs are big.
+struct MappingPool {
+    kept: Vec<Mapping>,
+    max_count: usize,
+    max_bytes: usize,
+}
+
+impl MappingPool {
+    const fn new() -> Self {
+        if cfg!(target_os = "macos") {
+            MappingPool {
+                kept: Vec::new(),
+                max_count: 64,
+                max_bytes: 64 << 20,
+            }
+        } else {
+            MappingPool {
+                kept: Vec::new(),
+                max_count: 8,
+                max_bytes: 16 << 20,
+            }
+        }
+    }
+
+    /// A kept mapping of exactly `bytes` and `align`, ready to use.
+    fn take(&mut self, bytes: usize, align: usize) -> Option<Mapping> {
+        let i = self
+            .kept
+            .iter()
+            .position(|m| m.bytes == bytes && m.align == align)?;
+        let m = self.kept.swap_remove(i);
+        #[cfg(target_os = "macos")]
+        unsafe {
+            libc::madvise(m.ptr.as_ptr().cast(), m.bytes, libc::MADV_FREE_REUSE);
+        }
+        Some(m)
+    }
+
+    /// Keep `m` for `take`; hands it back when the pool is full.
+    fn put(&mut self, m: Mapping) -> Result<(), Mapping> {
+        let kept_bytes: usize = self.kept.iter().map(|k| k.bytes).sum();
+        if self.kept.len() >= self.max_count || kept_bytes + m.bytes > self.max_bytes {
+            return Err(m);
+        }
+        #[cfg(target_os = "macos")]
+        unsafe {
+            libc::madvise(m.ptr.as_ptr().cast(), m.bytes, libc::MADV_FREE_REUSABLE);
+        }
+        self.kept.push(m);
+        Ok(())
+    }
+}
+
+static POOL: std::sync::Mutex<MappingPool> = std::sync::Mutex::new(MappingPool::new());
 
 /// A mapping of `bytes`: one kept, or a new one.
 fn take(bytes: usize, align: usize) -> Option<*mut u8> {
-    if let Ok(mut kept) = KEPT.lock() {
-        if let Some(i) = kept.iter().position(|&(_, b, a)| b == bytes && a == align) {
-            let ptr = kept.swap_remove(i).0 as *mut u8;
-            #[cfg(target_os = "macos")]
-            unsafe {
-                libc::madvise(ptr.cast(), bytes, libc::MADV_FREE_REUSE);
-            }
-            return Some(ptr);
+    if let Ok(mut pool) = POOL.lock() {
+        if let Some(m) = pool.take(bytes, align) {
+            return Some(m.ptr.as_ptr());
         }
     }
     map(bytes, align)
@@ -119,17 +171,16 @@ fn take(bytes: usize, align: usize) -> Option<*mut u8> {
 
 /// Keep the mapping for `take`, or unmap it.
 unsafe fn give_back(ptr: *mut u8, bytes: usize, align: usize) {
-    if let Ok(mut kept) = KEPT.lock() {
-        if kept.len() < KEEP
-            && kept.iter().map(|k| k.1).sum::<usize>() + bytes <= KEEP_BYTES
-        {
-            #[cfg(target_os = "macos")]
-            libc::madvise(ptr.cast(), bytes, libc::MADV_FREE_REUSABLE);
-            kept.push((ptr as usize, bytes, align));
-            return;
-        }
-    }
-    unmap(ptr, bytes, align);
+    let Some(ptr) = NonNull::new(ptr) else { return };
+    let m = Mapping { ptr, bytes, align };
+    let m = match POOL.lock() {
+        Ok(mut pool) => match pool.put(m) {
+            Ok(()) => return,
+            Err(m) => m,
+        },
+        Err(_) => m,
+    };
+    unmap(m.ptr.as_ptr(), m.bytes, m.align);
 }
 
 #[cfg(unix)]
