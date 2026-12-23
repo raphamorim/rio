@@ -199,6 +199,10 @@ pub enum WindowEvent {
     /// - **iOS / Android / Web / Wayland:** Unsupported.
     Moved(PhysicalPosition<i32>),
 
+    /// An interactive move ended after crossing a Windows DPI boundary.
+    #[cfg(target_os = "windows")]
+    DpiMoveCompleted,
+
     /// The window has been requested to close.
     CloseRequested,
 

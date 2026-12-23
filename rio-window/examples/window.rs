@@ -353,6 +353,8 @@ impl ApplicationHandler<UserEvent> for Application {
                     info!("Window={window_id:?} unfocused");
                 }
             }
+            #[cfg(target_os = "windows")]
+            WindowEvent::DpiMoveCompleted => window.window.request_redraw(),
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 info!("Window={window_id:?} changed scale to {scale_factor}");
             }

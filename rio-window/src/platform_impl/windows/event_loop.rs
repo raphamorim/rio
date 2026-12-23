@@ -23,8 +23,9 @@ use windows_sys::Win32::Foundation::{
     GetLastError, FALSE, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_FAILED, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, MonitorFromRect, MonitorFromWindow, RedrawWindow,
-    ScreenToClient, ValidateRect, MONITORINFO, MONITOR_DEFAULTTONULL, RDW_INTERNALPAINT,
+    GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MonitorFromRect,
+    MonitorFromWindow, RedrawWindow, ScreenToClient, ValidateRect, MONITORINFO,
+    MONITOR_DEFAULTTONULL, RDW_INTERNALPAINT, RDW_INVALIDATE, RDW_NOERASE, RDW_UPDATENOW,
     SC_SCREENSAVE,
 };
 use windows_sys::Win32::System::Ole::RevokeDragDrop;
@@ -64,7 +65,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_GETMINMAXINFO, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT,
     WM_IME_STARTCOMPOSITION, WM_INPUT, WM_INPUT_DEVICE_CHANGE, WM_KEYDOWN, WM_KEYUP,
     WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
-    WM_MENUCHAR, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE,
+    WM_MENUCHAR, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVING, WM_NCACTIVATE,
     WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_PAINT, WM_POINTERDOWN,
     WM_POINTERUP, WM_POINTERUPDATE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
     WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WM_SIZING, WM_SYSCOMMAND, WM_SYSKEYDOWN,
@@ -1325,6 +1326,13 @@ unsafe fn public_window_callback_inner(
             result = ProcResult::Value(0);
         }
 
+        WM_MOVING => {
+            userdata
+                .window_state_lock()
+                .set_window_flags_in_place(|f| f.insert(WindowFlags::MARKER_MOVING));
+            result = ProcResult::Value(1);
+        }
+
         WM_EXITSIZEMOVE => {
             let mut state = userdata.window_state_lock();
             if state.dragging {
@@ -1332,9 +1340,21 @@ unsafe fn public_window_callback_inner(
                 unsafe { PostMessageW(window, WM_LBUTTONUP, 0, lparam) };
             }
 
+            let dpi_changed = mem::take(&mut state.dpi_changed_during_move);
             state.set_window_flags_in_place(|f| {
-                f.remove(WindowFlags::MARKER_IN_SIZE_MOVE)
+                f.remove(WindowFlags::MARKER_IN_SIZE_MOVE | WindowFlags::MARKER_MOVING)
             });
+            drop(state);
+
+            // A resize paint can be consumed inside the modal move loop before
+            // the final surface is ready. Queue a fresh paint without erasing it.
+            if dpi_changed {
+                userdata.send_event(Event::WindowEvent {
+                    window_id: RootWindowId(WindowId(window)),
+                    event: WindowEvent::DpiMoveCompleted,
+                });
+                unsafe { InvalidateRect(window, ptr::null(), 0) };
+            }
             result = ProcResult::Value(0);
         }
 
@@ -2445,6 +2465,13 @@ unsafe fn public_window_callback_inner(
                     return;
                 }
 
+                if window_state
+                    .window_flags()
+                    .contains(WindowFlags::MARKER_MOVING)
+                {
+                    window_state.dpi_changed_during_move = true;
+                }
+
                 let allow_resize = window_state.fullscreen.is_none()
                     && !window_state.window_flags().contains(WindowFlags::MAXIMIZED);
 
@@ -2502,6 +2529,7 @@ unsafe fn public_window_callback_inner(
                 },
             });
 
+            let default_inner_size = new_physical_inner_size;
             let new_physical_inner_size = *new_inner_size.lock().unwrap();
             drop(new_inner_size);
 
@@ -2520,8 +2548,15 @@ unsafe fn public_window_callback_inner(
                 }
             }
 
-            let new_outer_rect: RECT;
+            // During a live move, MonitorFromWindow can still identify the previous
+            // monitor. Nudging the window back there can trap it at the DPI boundary.
+            // Follow Windows' proposed bounds unless the client chose a different size.
+            let new_outer_rect = if window_flags.contains(WindowFlags::MARKER_MOVING)
+                && allow_resize
+                && new_physical_inner_size == default_inner_size
             {
+                suggested_rect
+            } else {
                 let suggested_ul = (
                     suggested_rect.left + margin_left,
                     suggested_rect.top + margin_top,
@@ -2567,7 +2602,7 @@ unsafe fn public_window_callback_inner(
                     unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONULL) };
                 let conservative_rect_monitor =
                     unsafe { MonitorFromRect(&conservative_rect, MONITOR_DEFAULTTONULL) };
-                new_outer_rect = if conservative_rect_monitor == new_dpi_monitor {
+                if conservative_rect_monitor == new_dpi_monitor {
                     conservative_rect
                 } else {
                     let get_monitor_rect = |monitor| {
@@ -2622,8 +2657,8 @@ unsafe fn public_window_callback_inner(
                     }
 
                     conservative_rect
-                };
-            }
+                }
+            };
 
             unsafe {
                 SetWindowPos(
@@ -2636,6 +2671,21 @@ unsafe fn public_window_callback_inner(
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 )
             };
+
+            // Paint the resized surface before returning to the modal move
+            // loop. Waiting for the next vsync can expose a blank frame.
+            if window_flags.contains(WindowFlags::MARKER_MOVING)
+                && !userdata.event_loop_runner.should_buffer()
+            {
+                unsafe {
+                    RedrawWindow(
+                        window,
+                        ptr::null(),
+                        ptr::null_mut(),
+                        RDW_INVALIDATE | RDW_NOERASE | RDW_UPDATENOW,
+                    );
+                }
+            }
 
             result = ProcResult::Value(0);
         }
