@@ -1,0 +1,578 @@
+//! What the grid hands out for a row: its cells (`RowCells`), a read view
+//! with the row's header and marks (`RowRef`), or a write view (`RowMut`)
+//! that keeps the header (`occ`, the dirty bit, the hints) in step with
+//! what's written. A row's header and its cells are kept apart by the
+//! storage (like Ghostty's row headers and page memory), so no `&Row`
+//! exists for a row in the grid.
+
+use super::marks::Marks;
+use super::row::{RowFlags, RowHdr, SemanticPrompt};
+use crate::crosswords::{Column, GridSquare};
+use std::cmp::{max, min};
+use std::ops::{
+    Deref, DerefMut, Index, IndexMut, Range, RangeFrom, RangeFull, RangeTo,
+    RangeToInclusive,
+};
+use std::slice;
+
+/// The cells of a row, as a slice indexed by [`Column`]. Writing through it
+/// leaves the header alone: take a [`RowMut`] for writes that keep `occ`
+/// precise (the storage's `IndexMut<Line>` marks the whole row written).
+#[repr(transparent)]
+pub struct RowCells<T>([T]);
+
+impl<T> RowCells<T> {
+    #[inline]
+    pub(crate) fn new(cells: &[T]) -> &RowCells<T> {
+        // SAFETY: `RowCells<T>` is `repr(transparent)` over `[T]`.
+        unsafe { &*(cells as *const [T] as *const RowCells<T>) }
+    }
+
+    #[inline]
+    pub(crate) fn new_mut(cells: &mut [T]) -> &mut RowCells<T> {
+        // SAFETY: as above.
+        unsafe { &mut *(cells as *mut [T] as *mut RowCells<T>) }
+    }
+}
+
+impl<T> Deref for RowCells<T> {
+    type Target = [T];
+
+    #[inline]
+    fn deref(&self) -> &[T] {
+        &self.0
+    }
+}
+
+impl<T> DerefMut for RowCells<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [T] {
+        &mut self.0
+    }
+}
+
+impl<'a, T> IntoIterator for &'a RowCells<T> {
+    type IntoIter = slice::Iter<'a, T>;
+    type Item = &'a T;
+
+    #[inline]
+    fn into_iter(self) -> slice::Iter<'a, T> {
+        self.0.iter()
+    }
+}
+
+/// `Index` and `IndexMut` by columns over a type's cells, the writes
+/// doing `$touch` first (given the column range's end, exclusive, or
+/// `None` for all the cells).
+macro_rules! column_index {
+    ($ty:ty, [$($g:tt)*], $self_:ident, $cells:expr, $cells_mut:expr, $touch:expr) => {
+        impl<$($g)*> Index<Column> for $ty {
+            type Output = T;
+
+            #[inline]
+            fn index(&$self_, index: Column) -> &T {
+                &$cells[index.0]
+            }
+        }
+
+        impl<$($g)*> IndexMut<Column> for $ty {
+            #[inline]
+            fn index_mut(&mut $self_, index: Column) -> &mut T {
+                let touch: fn(&mut Self, Option<usize>) = $touch;
+                touch($self_, Some(*index + 1));
+                &mut $cells_mut[index.0]
+            }
+        }
+
+        impl<$($g)*> Index<Range<Column>> for $ty {
+            type Output = [T];
+
+            #[inline]
+            fn index(&$self_, index: Range<Column>) -> &[T] {
+                &$cells[(index.start.0)..(index.end.0)]
+            }
+        }
+
+        impl<$($g)*> IndexMut<Range<Column>> for $ty {
+            #[inline]
+            fn index_mut(&mut $self_, index: Range<Column>) -> &mut [T] {
+                let touch: fn(&mut Self, Option<usize>) = $touch;
+                touch($self_, Some(*index.end));
+                &mut $cells_mut[(index.start.0)..(index.end.0)]
+            }
+        }
+
+        impl<$($g)*> Index<RangeTo<Column>> for $ty {
+            type Output = [T];
+
+            #[inline]
+            fn index(&$self_, index: RangeTo<Column>) -> &[T] {
+                &$cells[..(index.end.0)]
+            }
+        }
+
+        impl<$($g)*> IndexMut<RangeTo<Column>> for $ty {
+            #[inline]
+            fn index_mut(&mut $self_, index: RangeTo<Column>) -> &mut [T] {
+                let touch: fn(&mut Self, Option<usize>) = $touch;
+                touch($self_, Some(*index.end));
+                &mut $cells_mut[..(index.end.0)]
+            }
+        }
+
+        impl<$($g)*> Index<RangeFrom<Column>> for $ty {
+            type Output = [T];
+
+            #[inline]
+            fn index(&$self_, index: RangeFrom<Column>) -> &[T] {
+                &$cells[(index.start.0)..]
+            }
+        }
+
+        impl<$($g)*> IndexMut<RangeFrom<Column>> for $ty {
+            #[inline]
+            fn index_mut(&mut $self_, index: RangeFrom<Column>) -> &mut [T] {
+                let touch: fn(&mut Self, Option<usize>) = $touch;
+                touch($self_, None);
+                &mut $cells_mut[(index.start.0)..]
+            }
+        }
+
+        impl<$($g)*> Index<RangeFull> for $ty {
+            type Output = [T];
+
+            #[inline]
+            fn index(&$self_, _: RangeFull) -> &[T] {
+                &$cells[..]
+            }
+        }
+
+        impl<$($g)*> IndexMut<RangeFull> for $ty {
+            #[inline]
+            fn index_mut(&mut $self_, _: RangeFull) -> &mut [T] {
+                let touch: fn(&mut Self, Option<usize>) = $touch;
+                touch($self_, None);
+                &mut $cells_mut[..]
+            }
+        }
+
+        impl<$($g)*> Index<RangeToInclusive<Column>> for $ty {
+            type Output = [T];
+
+            #[inline]
+            fn index(&$self_, index: RangeToInclusive<Column>) -> &[T] {
+                &$cells[..=(index.end.0)]
+            }
+        }
+
+        impl<$($g)*> IndexMut<RangeToInclusive<Column>> for $ty {
+            #[inline]
+            fn index_mut(&mut $self_, index: RangeToInclusive<Column>) -> &mut [T] {
+                let touch: fn(&mut Self, Option<usize>) = $touch;
+                touch($self_, Some(*index.end + 1));
+                &mut $cells_mut[..=(index.end.0)]
+            }
+        }
+    };
+}
+pub(crate) use column_index;
+
+// The cells alone: writes leave no trace in a header.
+column_index!(RowCells<T>, [T], self, self.0, self.0, |_, _| {});
+
+/// A row for reading: its header (a copy), its cells and its marks.
+pub struct RowRef<'a, T> {
+    pub(crate) hdr: RowHdr,
+    pub(crate) cells: &'a [T],
+    pub(crate) marks: &'a Marks,
+}
+
+impl<T> Clone for RowRef<'_, T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for RowRef<'_, T> {}
+
+impl<'a, T> RowRef<'a, T> {
+    #[inline]
+    pub fn hdr(&self) -> RowHdr {
+        self.hdr
+    }
+
+    /// The cells, with the lifetime of the borrow of the grid.
+    #[inline]
+    pub fn cells(&self) -> &'a [T] {
+        self.cells
+    }
+
+    #[inline]
+    pub fn marks(&self) -> &'a Marks {
+        self.marks
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.cells.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.cells.is_empty()
+    }
+
+    #[inline]
+    pub fn last(&self) -> Option<&'a T> {
+        self.cells.last()
+    }
+
+    #[inline]
+    pub fn iter(&self) -> slice::Iter<'a, T> {
+        self.cells.iter()
+    }
+
+    #[inline]
+    pub(crate) fn occ(&self) -> usize {
+        self.hdr.occ()
+    }
+
+    #[inline]
+    pub fn dirty(&self) -> bool {
+        self.hdr.dirty()
+    }
+
+    #[inline]
+    pub fn has_extras(&self) -> bool {
+        self.hdr.has_extras()
+    }
+
+    #[inline]
+    pub fn has_styles(&self) -> bool {
+        self.hdr.has_styles()
+    }
+
+    #[inline]
+    pub fn semantic_prompt(&self) -> SemanticPrompt {
+        self.hdr.prompt()
+    }
+
+    #[inline]
+    pub fn flags(&self) -> RowFlags {
+        self.hdr.flags()
+    }
+
+    #[inline]
+    pub fn kitty_virtual_placeholder(&self) -> bool {
+        self.hdr.flags().contains(RowFlags::KITTY_VIRTUAL_PLACEHOLDER)
+    }
+
+    #[inline]
+    pub fn command_start(&self) -> bool {
+        self.hdr.flags().contains(RowFlags::COMMAND_START)
+    }
+
+    #[inline]
+    pub fn is_clear(&self) -> bool
+    where
+        T: GridSquare,
+    {
+        self.cells.iter().all(GridSquare::is_empty)
+    }
+}
+
+impl<'a, T> IntoIterator for RowRef<'a, T> {
+    type IntoIter = slice::Iter<'a, T>;
+    type Item = &'a T;
+
+    #[inline]
+    fn into_iter(self) -> slice::Iter<'a, T> {
+        self.cells.iter()
+    }
+}
+
+macro_rules! read_only_index {
+    ($ty:ty, [$($g:tt)*]) => {
+        impl<$($g)*> Index<Column> for $ty {
+            type Output = T;
+            #[inline]
+            fn index(&self, index: Column) -> &T {
+                &self.cells[index.0]
+            }
+        }
+        impl<$($g)*> Index<Range<Column>> for $ty {
+            type Output = [T];
+            #[inline]
+            fn index(&self, index: Range<Column>) -> &[T] {
+                &self.cells[(index.start.0)..(index.end.0)]
+            }
+        }
+        impl<$($g)*> Index<RangeTo<Column>> for $ty {
+            type Output = [T];
+            #[inline]
+            fn index(&self, index: RangeTo<Column>) -> &[T] {
+                &self.cells[..(index.end.0)]
+            }
+        }
+        impl<$($g)*> Index<RangeFrom<Column>> for $ty {
+            type Output = [T];
+            #[inline]
+            fn index(&self, index: RangeFrom<Column>) -> &[T] {
+                &self.cells[(index.start.0)..]
+            }
+        }
+        impl<$($g)*> Index<RangeFull> for $ty {
+            type Output = [T];
+            #[inline]
+            fn index(&self, _: RangeFull) -> &[T] {
+                &self.cells[..]
+            }
+        }
+        impl<$($g)*> Index<RangeToInclusive<Column>> for $ty {
+            type Output = [T];
+            #[inline]
+            fn index(&self, index: RangeToInclusive<Column>) -> &[T] {
+                &self.cells[..=(index.end.0)]
+            }
+        }
+    };
+}
+
+read_only_index!(RowRef<'_, T>, [T]);
+
+/// A row for writing: what's written through it keeps the header (`occ`,
+/// `fill_tail`, the dirty bit) in step.
+pub struct RowMut<'a, T> {
+    pub(crate) hdr: &'a mut RowHdr,
+    pub(crate) cells: &'a mut [T],
+    pub(crate) marks: &'a mut Marks,
+}
+
+impl<'a, T> RowMut<'a, T> {
+    #[inline]
+    pub fn hdr(&mut self) -> &mut RowHdr {
+        self.hdr
+    }
+
+    #[inline]
+    pub fn marks(&mut self) -> &mut Marks {
+        self.marks
+    }
+
+    #[inline]
+    pub fn as_ref(&self) -> RowRef<'_, T> {
+        RowRef {
+            hdr: *self.hdr,
+            cells: self.cells,
+            marks: self.marks,
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.cells.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.cells.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn occ(&self) -> usize {
+        self.hdr.occ()
+    }
+
+    #[inline]
+    pub(crate) fn set_occ(&mut self, occ: usize) {
+        self.hdr.set_occ(occ);
+    }
+
+    /// The row's header and a view of its cells, for what writes cells
+    /// itself and keeps the header right.
+    #[inline]
+    pub fn hdr_and_cells(&mut self) -> (&mut RowHdr, &mut [T]) {
+        (self.hdr, self.cells)
+    }
+
+    /// The last cell, the whole row counted as written.
+    #[inline]
+    pub fn last_mut(&mut self) -> Option<&mut T> {
+        self.touch(None);
+        self.cells.last_mut()
+    }
+
+    /// `end`: the columns that were written, from the start up to there
+    /// (`None`: all).
+    #[inline]
+    pub(crate) fn touch(&mut self, end: Option<usize>) {
+        match end {
+            Some(end) => {
+                self.hdr.set_occ(max(self.hdr.occ(), end));
+                if end >= self.cells.len() {
+                    self.hdr.or_fill_tail(true);
+                }
+            }
+            None => {
+                self.hdr.set_occ(self.cells.len());
+                self.hdr.or_fill_tail(true);
+            }
+        }
+        self.hdr.set_dirty(true);
+    }
+
+    /// Write `blank` to `start..end`, lowering `occ` when the tail is fill.
+    #[inline]
+    pub fn fill_cells(&mut self, start: usize, end: usize, blank: T)
+    where
+        T: Copy + Default + PartialEq + GridSquare,
+    {
+        let len = self.cells.len();
+        debug_assert!(start <= end && end <= len);
+        let occ = self.hdr.occ();
+        let lowers = blank.is_fill()
+            && (end == len || (end >= occ && self.cells[end] == blank));
+        let tail_was_blank = occ < len && self.cells[occ] == blank;
+        self.cells[start..end].fill(blank);
+        self.marks.clear_range(start, end);
+        self.hdr.set_dirty(true);
+        if end == len && end > start {
+            self.hdr.set_fill_tail(ends_with_fill(&[blank]));
+        }
+        self.hdr.set_occ(if !lowers {
+            max(occ, end)
+        } else if start <= occ || !tail_was_blank {
+            start
+        } else {
+            occ
+        });
+    }
+
+    /// Delete `count` cells at `start`, filling the right edge with `blank`.
+    #[inline]
+    pub fn delete_cells(&mut self, start: usize, count: usize, blank: T)
+    where
+        T: Copy + Default + PartialEq + GridSquare,
+    {
+        let len = self.cells.len();
+        debug_assert!(start <= len);
+        let count = count.min(len - start);
+        let occ = self.hdr.occ();
+        let tail_was_blank = occ == len || self.cells[occ] == blank;
+        self.cells.copy_within(start + count..len, start);
+        self.cells[len - count..].fill(blank);
+        self.marks.delete(start, count);
+        self.hdr.set_dirty(true);
+        if count > 0 {
+            self.hdr.set_fill_tail(ends_with_fill(&[blank]));
+        }
+        let shifted_end = if occ <= start {
+            occ
+        } else {
+            max(start, occ.saturating_sub(count))
+        };
+        self.hdr.set_occ(if !blank.is_fill() {
+            len
+        } else if tail_was_blank {
+            shifted_end
+        } else {
+            len - count
+        });
+    }
+
+    /// Insert `count` copies of `blank` at `start`, dropping cells past the end.
+    #[inline]
+    pub fn insert_cells(&mut self, start: usize, count: usize, blank: T)
+    where
+        T: Copy + PartialEq,
+    {
+        let len = self.cells.len();
+        debug_assert!(start <= len);
+        let count = count.min(len - start);
+        let occ = self.hdr.occ();
+        let tail_was_blank = occ < len && self.cells[occ] == blank;
+        self.cells.copy_within(start..len - count, start + count);
+        self.cells[start..start + count].fill(blank);
+        self.marks.insert(start, count, len);
+        self.hdr.set_fill_tail(true);
+        self.hdr.set_dirty(true);
+        self.hdr.set_occ(if occ > start {
+            min(len, occ + count)
+        } else if tail_was_blank {
+            occ
+        } else {
+            min(len, start + count)
+        });
+    }
+
+    /// Reset all cells in the row to the `template` cell.
+    #[inline]
+    pub fn reset(&mut self, template: &T)
+    where
+        T: Clone + GridSquare + PartialEq + Default,
+    {
+        debug_assert!(!self.cells.is_empty());
+
+        // The tail beyond `occ` holds at most two fill values: the last
+        // reset's fill, then defaults appended by `grow`. If both tail
+        // ends match what this reset writes, only the prefix needs work.
+        let len = self.cells.len();
+        let mut occ = self.hdr.occ();
+        if occ < len {
+            let mut probe = self.cells[occ].clone();
+            probe.reset(template);
+            if probe != self.cells[occ] || probe != self.cells[len - 1] {
+                occ = len;
+            }
+        }
+        if occ == len {
+            let mut proto = T::default();
+            proto.reset(template);
+            self.cells.fill(proto);
+        } else {
+            for item in &mut self.cells[0..occ] {
+                item.reset(template);
+            }
+        }
+        self.hdr.set_occ(0);
+        self.hdr.set_flags(RowFlags::empty());
+        self.hdr.set_has_extras(false);
+        self.hdr.set_has_styles(template.carries_style());
+        self.hdr.set_prompt(SemanticPrompt::None);
+        let mut proto = T::default();
+        proto.reset(template);
+        self.hdr
+            .set_fill_tail(ends_with_fill(std::slice::from_ref(&proto)));
+        self.hdr.set_dirty(true);
+        self.marks.clear();
+    }
+}
+
+#[inline]
+pub(crate) fn ends_with_fill<T: GridSquare + Default + PartialEq>(cells: &[T]) -> bool {
+    cells
+        .last()
+        .is_some_and(|cell| cell.is_fill() && *cell != T::default())
+}
+
+impl<'a, T> IntoIterator for RowMut<'a, T> {
+    type IntoIter = slice::IterMut<'a, T>;
+    type Item = &'a mut T;
+
+    #[inline]
+    fn into_iter(self) -> slice::IterMut<'a, T> {
+        self.hdr.set_occ(self.cells.len());
+        self.hdr.or_fill_tail(true);
+        self.hdr.set_dirty(true);
+        self.cells.iter_mut()
+    }
+}
+
+column_index!(
+    RowMut<'_, T>,
+    [T],
+    self,
+    self.cells,
+    self.cells,
+    |s, end| s.touch(end)
+);

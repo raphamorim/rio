@@ -5,6 +5,7 @@
 use crate::crosswords::grid::cells::{Cells, SlabCursor};
 use crate::crosswords::grid::compress::Block;
 use crate::crosswords::grid::marks::Marks;
+use crate::crosswords::grid::view::{column_index, RowMut, RowRef};
 use crate::crosswords::grid::GridSquare;
 use crate::crosswords::Column;
 use core::cmp::min;
@@ -74,11 +75,6 @@ impl RowHdr {
         } else {
             self.0 &= !bit;
         }
-    }
-
-    #[inline]
-    pub(crate) fn set_dirty(&mut self, on: bool) {
-        self.set(Self::DIRTY, on);
     }
 
     #[inline]
@@ -332,70 +328,53 @@ impl<T: Clone + Default> Row<T> {
     where
         T: GridSquare + PartialEq,
     {
-        debug_assert!(!self.inner.is_empty());
-
-        // The tail beyond `occ` holds at most two fill values: the last
-        // reset's fill, then defaults appended by `grow`. If both tail
-        // ends match what this reset writes, only the prefix needs work.
-        let len = self.inner.len();
-        let mut occ = self.occ();
-        if occ < len {
-            let mut probe = self.inner[occ].clone();
-            probe.reset(template);
-            if probe != self.inner[occ] || probe != self.inner[len - 1] {
-                occ = len;
-            }
-        }
-        if occ == len {
-            let mut proto = T::default();
-            proto.reset(template);
-            self.inner.fill(proto);
-        } else {
-            for item in &mut self.inner[0..occ] {
-                item.reset(template);
-            }
-        }
-        self.set_occ(0);
-        self.set_flags(RowFlags::empty());
-        self.set_has_extras(false);
-        self.set_has_styles(template.carries_style());
-        self.set_semantic_prompt(SemanticPrompt::None);
-        let mut proto = T::default();
-        proto.reset(template);
-        self.set_fill_tail(ends_with_fill(std::slice::from_ref(&proto)));
-        self.set_dirty(true);
-        self.marks.clear();
+        self.as_mut().reset(template);
     }
 }
 
-#[inline]
-fn ends_with_fill<T: GridSquare + Default + PartialEq>(cells: &[T]) -> bool {
-    cells
-        .last()
-        .is_some_and(|cell| cell.is_fill() && *cell != T::default())
-}
+use super::view::ends_with_fill;
 
 macro_rules! hdr_bit {
     ($($(#[$doc:meta])* $get:ident, $set:ident, $or:ident, $bit:ident;)*) => {
-        impl<T> Row<T> {
+        impl RowHdr {
             $(
                 $(#[$doc])*
                 #[inline]
-                pub fn $get(&self) -> bool {
-                    self.hdr.get(RowHdr::$bit)
+                pub fn $get(self) -> bool {
+                    self.get(RowHdr::$bit)
                 }
 
                 #[inline]
                 pub fn $set(&mut self, on: bool) {
-                    self.hdr.set(RowHdr::$bit, on);
+                    self.set(RowHdr::$bit, on);
                 }
 
                 /// `|=`: sets it if `on`, never clears it.
                 #[inline]
                 pub fn $or(&mut self, on: bool) {
                     if on {
-                        self.hdr.set(RowHdr::$bit, true);
+                        self.set(RowHdr::$bit, true);
                     }
+                }
+            )*
+        }
+
+        impl<T> Row<T> {
+            $(
+                #[inline]
+                pub fn $get(&self) -> bool {
+                    self.hdr.$get()
+                }
+
+                #[inline]
+                pub fn $set(&mut self, on: bool) {
+                    self.hdr.$set(on);
+                }
+
+                /// `|=`: sets it if `on`, never clears it.
+                #[inline]
+                pub fn $or(&mut self, on: bool) {
+                    self.hdr.$or(on);
                 }
             )*
         }
@@ -425,6 +404,29 @@ impl<T> Row<T> {
             packed_at: 0,
             packed: None,
             marks: Marks::default(),
+        }
+    }
+
+    /// A view of the row for reading.
+    #[inline]
+    pub fn as_ref(&self) -> RowRef<'_, T> {
+        let row = self.resolved();
+        RowRef {
+            hdr: self.hdr,
+            cells: &row.inner,
+            marks: &row.marks,
+        }
+    }
+
+    /// A view of the row for writing (a compressed row is unpacked first
+    /// by whoever hands out the `&mut Row`).
+    #[inline]
+    pub fn as_mut(&mut self) -> RowMut<'_, T> {
+        debug_assert!(self.packed.is_none());
+        RowMut {
+            hdr: &mut self.hdr,
+            cells: &mut self.inner,
+            marks: &mut self.marks,
         }
     }
 
@@ -604,9 +606,9 @@ impl<T> Row<T> {
 
     #[inline]
     pub fn last_mut(&mut self) -> Option<&mut T> {
-        self.set_occ(self.inner.len());
-        self.set_fill_tail(true);
-        self.set_dirty(true);
+        self.hdr.set_occ(self.inner.len());
+        self.hdr.set_fill_tail(true);
+        self.hdr.set_dirty(true);
         self.inner.last_mut()
     }
 
@@ -675,25 +677,7 @@ impl<T> Row<T> {
     where
         T: Copy + Default + PartialEq + GridSquare,
     {
-        let len = self.inner.len();
-        debug_assert!(start <= end && end <= len);
-        let occ = self.occ();
-        let lowers =
-            blank.is_fill() && (end == len || (end >= occ && self.inner[end] == blank));
-        let tail_was_blank = occ < len && self.inner[occ] == blank;
-        self.inner[start..end].fill(blank);
-        self.marks.clear_range(start, end);
-        self.set_dirty(true);
-        if end == len && end > start {
-            self.set_fill_tail(ends_with_fill(&[blank]));
-        }
-        self.set_occ(if !lowers {
-            max(occ, end)
-        } else if start <= occ || !tail_was_blank {
-            start
-        } else {
-            occ
-        });
+        self.as_mut().fill_cells(start, end, blank);
     }
 
     /// Delete `count` cells at `start`, filling the right edge with `blank`.
@@ -702,30 +686,7 @@ impl<T> Row<T> {
     where
         T: Copy + Default + PartialEq + GridSquare,
     {
-        let len = self.inner.len();
-        debug_assert!(start <= len);
-        let count = count.min(len - start);
-        let occ = self.occ();
-        let tail_was_blank = occ == len || self.inner[occ] == blank;
-        self.inner.copy_within(start + count..len, start);
-        self.inner[len - count..].fill(blank);
-        self.marks.delete(start, count);
-        self.set_dirty(true);
-        if count > 0 {
-            self.set_fill_tail(ends_with_fill(&[blank]));
-        }
-        let shifted_end = if occ <= start {
-            occ
-        } else {
-            max(start, occ.saturating_sub(count))
-        };
-        self.set_occ(if !blank.is_fill() {
-            len
-        } else if tail_was_blank {
-            shifted_end
-        } else {
-            len - count
-        });
+        self.as_mut().delete_cells(start, count, blank);
     }
 
     /// Insert `count` copies of `blank` at `start`, dropping cells past the end.
@@ -734,23 +695,7 @@ impl<T> Row<T> {
     where
         T: Copy + PartialEq,
     {
-        let len = self.inner.len();
-        debug_assert!(start <= len);
-        let count = count.min(len - start);
-        let occ = self.occ();
-        let tail_was_blank = occ < len && self.inner[occ] == blank;
-        self.inner.copy_within(start..len - count, start + count);
-        self.inner[start..start + count].fill(blank);
-        self.marks.insert(start, count, len);
-        self.set_fill_tail(true);
-        self.set_dirty(true);
-        self.set_occ(if occ > start {
-            min(len, occ + count)
-        } else if tail_was_blank {
-            occ
-        } else {
-            min(len, start + count)
-        });
+        self.as_mut().insert_cells(start, count, blank);
     }
 
     #[inline]
@@ -789,123 +734,15 @@ impl<'a, T> IntoIterator for &'a mut Row<T> {
 
     #[inline]
     fn into_iter(self) -> slice::IterMut<'a, T> {
-        self.set_occ(self.len());
-        self.set_fill_tail(true);
-        self.set_dirty(true);
-        self.inner.iter_mut()
+        self.as_mut().into_iter()
     }
 }
 
-impl<T> Index<Column> for Row<T> {
-    type Output = T;
-
-    #[inline]
-    fn index(&self, index: Column) -> &T {
-        &self.inner[index.0]
-    }
-}
-
-impl<T> IndexMut<Column> for Row<T> {
-    #[inline]
-    fn index_mut(&mut self, index: Column) -> &mut T {
-        self.set_occ(max(self.occ(), *index + 1));
-        self.or_fill_tail(*index + 1 >= self.inner.len());
-        self.set_dirty(true);
-        &mut self.inner[index.0]
-    }
-}
-
-impl<T> Index<Range<Column>> for Row<T> {
-    type Output = [T];
-
-    #[inline]
-    fn index(&self, index: Range<Column>) -> &[T] {
-        &self.inner[(index.start.0)..(index.end.0)]
-    }
-}
-
-impl<T> IndexMut<Range<Column>> for Row<T> {
-    #[inline]
-    fn index_mut(&mut self, index: Range<Column>) -> &mut [T] {
-        self.set_occ(max(self.occ(), *index.end));
-        self.or_fill_tail(*index.end >= self.inner.len());
-        self.set_dirty(true);
-        &mut self.inner[(index.start.0)..(index.end.0)]
-    }
-}
-
-impl<T> Index<RangeTo<Column>> for Row<T> {
-    type Output = [T];
-
-    #[inline]
-    fn index(&self, index: RangeTo<Column>) -> &[T] {
-        &self.inner[..(index.end.0)]
-    }
-}
-
-impl<T> IndexMut<RangeTo<Column>> for Row<T> {
-    #[inline]
-    fn index_mut(&mut self, index: RangeTo<Column>) -> &mut [T] {
-        self.set_occ(max(self.occ(), *index.end));
-        self.or_fill_tail(*index.end >= self.inner.len());
-        self.set_dirty(true);
-        &mut self.inner[..(index.end.0)]
-    }
-}
-
-impl<T> Index<RangeFrom<Column>> for Row<T> {
-    type Output = [T];
-
-    #[inline]
-    fn index(&self, index: RangeFrom<Column>) -> &[T] {
-        &self.inner[(index.start.0)..]
-    }
-}
-
-impl<T> IndexMut<RangeFrom<Column>> for Row<T> {
-    #[inline]
-    fn index_mut(&mut self, index: RangeFrom<Column>) -> &mut [T] {
-        self.set_occ(self.len());
-        self.set_fill_tail(true);
-        self.set_dirty(true);
-        &mut self.inner[(index.start.0)..]
-    }
-}
-
-impl<T> Index<RangeFull> for Row<T> {
-    type Output = [T];
-
-    #[inline]
-    fn index(&self, _: RangeFull) -> &[T] {
-        &self.inner[..]
-    }
-}
-
-impl<T> IndexMut<RangeFull> for Row<T> {
-    #[inline]
-    fn index_mut(&mut self, _: RangeFull) -> &mut [T] {
-        self.set_occ(self.len());
-        self.set_fill_tail(true);
-        self.set_dirty(true);
-        &mut self.inner[..]
-    }
-}
-
-impl<T> Index<RangeToInclusive<Column>> for Row<T> {
-    type Output = [T];
-
-    #[inline]
-    fn index(&self, index: RangeToInclusive<Column>) -> &[T] {
-        &self.inner[..=(index.end.0)]
-    }
-}
-
-impl<T> IndexMut<RangeToInclusive<Column>> for Row<T> {
-    #[inline]
-    fn index_mut(&mut self, index: RangeToInclusive<Column>) -> &mut [T] {
-        self.set_occ(max(self.occ(), *index.end));
-        self.or_fill_tail(*index.end + 1 >= self.inner.len());
-        self.set_dirty(true);
-        &mut self.inner[..=(index.end.0)]
-    }
-}
+column_index!(
+    Row<T>,
+    [T],
+    self,
+    self.inner,
+    self.inner,
+    |s, end| s.as_mut().touch(end)
+);

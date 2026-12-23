@@ -8,7 +8,10 @@ use std::ops::{Index, IndexMut};
 
 use super::cells::{Cells, SlabCursor};
 use super::compress::{self, Block, HistoryMemory, BLOCK_ROWS};
+use super::row::RowHdr;
+use super::view::{RowMut, RowRef};
 use super::{GridSquare, Row};
+use crate::crosswords::Column;
 use crate::crosswords::square::Square;
 use crate::crosswords::Line;
 use rustc_hash::FxHashMap;
@@ -514,6 +517,43 @@ impl<T> Storage<T> {
     }
 }
 
+impl<T> Storage<T> {
+    /// The row to read: its header, cells and marks (a compressed row's
+    /// cells are read from its block).
+    #[inline]
+    pub fn row(&self, line: Line) -> RowRef<'_, T> {
+        self[line].as_ref()
+    }
+
+    /// The row's header, without touching its cells (a compressed row
+    /// stays compressed).
+    #[inline]
+    pub fn hdr(&self, line: Line) -> RowHdr {
+        self.inner[self.compute_index(line)].hdr
+    }
+
+    /// The row's header to change, without touching its cells.
+    #[inline]
+    pub fn hdr_mut(&mut self, line: Line) -> &mut RowHdr {
+        let index = self.compute_index(line);
+        &mut self.inner[index].hdr
+    }
+}
+
+impl<T: Clone> Storage<T> {
+    /// The row to write; a compressed one is made plain first.
+    #[inline]
+    pub fn row_mut(&mut self, line: Line) -> RowMut<'_, T> {
+        self[line].as_mut()
+    }
+
+    /// The cell to write: the row's header follows (`occ`, the dirty bit).
+    #[inline]
+    pub fn cell_mut(&mut self, line: Line, column: Column) -> &mut T {
+        &mut self[line][column]
+    }
+}
+
 impl<T> Index<Line> for Storage<T> {
     type Output = Row<T>;
 
@@ -551,6 +591,13 @@ impl<T: Clone + Default> Storage<T> {
             row.discard_packed_into(&mut self.slabs);
         }
         row
+    }
+
+    /// [`Self::row_mut`] for a row to overwrite whole: a compressed one
+    /// comes back blank instead of decoded.
+    #[inline]
+    pub fn row_mut_discard(&mut self, line: Line) -> RowMut<'_, T> {
+        self.index_mut_discard(line).as_mut()
     }
 
     /// Make every compressed row plain again (before a column resize,

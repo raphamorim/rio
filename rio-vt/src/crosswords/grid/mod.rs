@@ -8,6 +8,7 @@ pub mod marks;
 pub mod resize;
 pub mod row;
 pub mod storage;
+pub mod view;
 
 #[cfg(test)]
 mod tests;
@@ -15,7 +16,8 @@ mod tests;
 use crate::crosswords::pos::Pos;
 use crate::crosswords::Cursor;
 use crate::crosswords::{Column, Line};
-use row::Row;
+use row::{Row, RowHdr};
+use view::{RowMut, RowRef};
 use std::cmp::{max, min};
 use std::ops::{Bound, Deref, Index, IndexMut, Range, RangeBounds};
 use storage::Storage;
@@ -1082,6 +1084,48 @@ impl<T: PartialEq> PartialEq for Grid<T> {
             && self.columns.eq(&other.columns)
             && self.lines.eq(&other.lines)
             && self.display_offset.eq(&other.display_offset)
+    }
+}
+
+impl<T> Grid<T> {
+    /// The row to read (see [`Storage::row`]).
+    #[inline]
+    pub fn row(&self, line: Line) -> RowRef<'_, T> {
+        self.raw.row(line)
+    }
+
+    /// The row's header, its cells left alone (see [`Storage::hdr`]).
+    #[inline]
+    pub fn hdr(&self, line: Line) -> RowHdr {
+        self.raw.hdr(line)
+    }
+
+    /// The row's header to change (see [`Storage::hdr_mut`]).
+    #[inline]
+    pub fn hdr_mut(&mut self, line: Line) -> &mut RowHdr {
+        self.raw.hdr_mut(line)
+    }
+}
+
+impl<T: Clone> Grid<T> {
+    /// The row to write (see [`Storage::row_mut`]).
+    #[inline]
+    pub fn row_mut(&mut self, line: Line) -> RowMut<'_, T> {
+        self.raw.row_mut(line)
+    }
+
+    /// The cell to write (see [`Storage::cell_mut`]).
+    #[inline]
+    pub fn cell_mut(&mut self, line: Line, column: Column) -> &mut T {
+        self.raw.cell_mut(line, column)
+    }
+}
+
+impl<T: Clone + Default> Grid<T> {
+    /// The row to overwrite whole (see [`Storage::row_mut_discard`]).
+    #[inline]
+    pub fn row_mut_discard(&mut self, line: Line) -> RowMut<'_, T> {
+        self.raw.row_mut_discard(line)
     }
 }
 
