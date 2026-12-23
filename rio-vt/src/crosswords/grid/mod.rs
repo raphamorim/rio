@@ -4,6 +4,7 @@
 
 pub mod cells;
 pub mod compress;
+pub mod marks;
 pub mod resize;
 pub mod row;
 pub mod storage;
@@ -36,6 +37,11 @@ pub trait GridSquare: Sized {
     fn carries_style(&self) -> bool {
         false
     }
+    /// A character-less blank, possibly colored: trimmed from a row's tail
+    /// on reflow and repeated to the new edge on grow.
+    fn is_fill(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -49,7 +55,7 @@ pub struct Grid<T> {
     /// Whether origin mode (DECOM) was set when `saved_cursor` was saved:
     /// DECSC saves it with the cursor and DECRC restores it. Per screen,
     /// like the saved cursor; off when nothing was saved.
-    pub saved_origin: bool,
+    pub(crate) saved_origin: bool,
 
     /// Lines in the grid. Each row holds a list of cells corresponding to the
     /// columns in that row.
@@ -398,13 +404,31 @@ impl<T: GridSquare + Default + PartialEq + Clone> Grid<T> {
 
     #[inline]
     pub fn scroll_down(&mut self, region: &Range<Line>, positions: usize) {
+        if self.scroll_down_unmarked(region, positions) {
+            self.mark_region_dirty(region);
+        }
+    }
+
+    #[inline]
+    pub fn mark_region_dirty(&mut self, region: &Range<Line>) {
+        self.raw
+            .mark_lines_dirty(region.start, (region.end.0 - region.start.0) as usize);
+    }
+
+    /// `scroll_down` leaving moved rows their own dirty bit. False when
+    /// the whole region was cleared.
+    pub fn scroll_down_unmarked(
+        &mut self,
+        region: &Range<Line>,
+        positions: usize,
+    ) -> bool {
         // When rotating the entire region, just reset everything.
         if region.end - region.start <= positions {
             for i in (region.start.0..region.end.0).map(Line::from) {
                 self.raw.index_mut_discard(i).reset(&self.cursor.template);
             }
 
-            return;
+            return false;
         }
 
         // Which implementation we can use depends on the existence of a scrollback history.
@@ -452,11 +476,7 @@ impl<T: GridSquare + Default + PartialEq + Clone> Grid<T> {
             }
         }
 
-        // See `scroll_up` for the rationale — `raw.swap` / `raw.rotate`
-        // don't propagate `Row::dirty` across line indices, so we mark
-        // the whole region dirty at the end.
-        self.raw
-            .mark_lines_dirty(region.start, (region.end.0 - region.start.0) as usize);
+        true
     }
 
     pub fn cursor_square(&mut self) -> &mut T {
@@ -471,16 +491,28 @@ impl<T: GridSquare + Default + PartialEq + Clone> Grid<T> {
         // Storage-level shifts below (`raw.swap`, `raw.rotate`) move
         // row content between line indices without going through
         // `IndexMut`, so the moved Row's `dirty` bit travels with the
-        // content rather than tracking the destination line. We mark
-        // the whole region dirty at the end so the snapshot picks up
-        // the post-scroll layout. Same fix for `scroll_down` below.
+        // content rather than tracking the destination line. The region
+        // is marked dirty after the move so the snapshot picks up the
+        // post-scroll layout. Full-screen scrolls skip this; the caller
+        // marks full damage, and the snapshot's full path copies rows
+        // regardless of the bit.
+        if self.scroll_up_unmarked(region, positions)
+            && (region.start.0 != 0 || region.end.0 as usize != self.screen_lines())
+        {
+            self.mark_region_dirty(region);
+        }
+    }
+
+    /// `scroll_up` leaving moved rows their own dirty bit. False when
+    /// the whole region was cleared.
+    pub fn scroll_up_unmarked(&mut self, region: &Range<Line>, positions: usize) -> bool {
         // When rotating the entire region with fixed lines at the top, just reset everything.
         if region.end - region.start <= positions && region.start != 0 {
             for i in (region.start.0..region.end.0).map(Line::from) {
                 self.raw.index_mut_discard(i).reset(&self.cursor.template);
             }
 
-            return;
+            return false;
         }
 
         // Only rotate the entire history if the active region starts at the top.
@@ -534,15 +566,7 @@ impl<T: GridSquare + Default + PartialEq + Clone> Grid<T> {
             self.raw.index_mut_discard(i).reset(&self.cursor.template);
         }
 
-        // Mark every row in the region dirty. Reset rows above already
-        // got `dirty = true` from `Row::reset`; the swap/rotate'd ones
-        // still have whatever bit they carried in via the source line.
-        // Full-screen scrolls skip this; the caller marks full damage,
-        // and the snapshot's full path copies rows regardless of the bit.
-        if region.start.0 != 0 || region.end.0 as usize != self.screen_lines() {
-            self.raw
-                .mark_lines_dirty(region.start, (region.end.0 - region.start.0) as usize);
-        }
+        true
     }
 
     pub fn clear_viewport(&mut self) {
@@ -702,7 +726,8 @@ impl<T> Grid<T> {
 }
 
 use crate::crosswords::square::Square;
-use crate::crosswords::style::{Style, StyleId};
+
+use crate::crosswords::style::{Style, StyleId, DEFAULT_STYLE_ID};
 
 impl Grid<Square> {
     /// Compress cold history (see `grid::compress`): the history rows
@@ -733,18 +758,24 @@ impl Grid<Square> {
     /// zero-width marks (combining accents, ZWJ joiners, variation selectors).
     ///
     /// Prefer this over [`Square::c`], which returns the base character alone
-    /// and so drops the marks. Reading the marks by hand also needs a guard
-    /// that is easy to miss: a background-only cell reuses the extras-id bits
-    /// for its color, so `extras_id()` on one yields a colour channel rather
-    /// than an id.
+    /// and so drops the marks.
     pub fn cell_text(&self, pos: Pos) -> impl Iterator<Item = char> + '_ {
         let square = self[pos];
-        let marks = square
-            .extras_id_checked()
-            .and_then(|id| self.extras_table.get(id))
-            .map(|extras| extras.zerowidth.as_slice())
-            .unwrap_or(&[]);
+        let marks = if square.has_grapheme() {
+            self[pos.row].marks.get(pos.col.0)
+        } else {
+            &[]
+        };
         std::iter::once(square.c()).chain(marks.iter().copied())
+    }
+
+    /// The zero-width marks attached to the cell at `pos`.
+    pub fn marks_at(&self, pos: Pos) -> &[char] {
+        if self[pos].has_grapheme() {
+            self[pos.row].marks.get(pos.col.0)
+        } else {
+            &[]
+        }
     }
 
     /// Free extras slots no longer referenced by any cell.
@@ -942,6 +973,9 @@ impl Grid<Square> {
     fn intern_style(&mut self, style: Style) -> StyleId {
         if self.style_set.should_sweep() {
             self.reclaim_styles();
+        }
+        if style == Style::default() {
+            return DEFAULT_STYLE_ID;
         }
         self.style_set.intern(style)
     }

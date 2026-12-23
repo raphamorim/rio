@@ -8,7 +8,7 @@ use std::ops::{Index, IndexMut};
 
 use super::cells::{Cells, SlabCursor};
 use super::compress::{self, Block, HistoryMemory, BLOCK_ROWS};
-use super::Row;
+use super::{GridSquare, Row};
 use crate::crosswords::square::Square;
 use crate::crosswords::Line;
 use rustc_hash::FxHashMap;
@@ -320,7 +320,7 @@ impl<T> Storage<T> {
     #[inline]
     pub fn grow_all_rows(&mut self, columns: usize)
     where
-        T: Clone + Default,
+        T: Clone + Default + PartialEq + GridSquare,
     {
         for row in &mut self.inner {
             row.unpack_into(&mut self.slabs);

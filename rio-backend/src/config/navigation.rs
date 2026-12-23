@@ -54,12 +54,6 @@ pub enum NavigationMode {
 impl Default for NavigationMode {
     /// The system's own tabs on macOS, Rio's tab strip elsewhere.
     fn default() -> NavigationMode {
-        #[cfg(target_os = "macos")]
-        {
-            NavigationMode::NativeTab
-        }
-
-        #[cfg(not(target_os = "macos"))]
         NavigationMode::Tab
     }
 }

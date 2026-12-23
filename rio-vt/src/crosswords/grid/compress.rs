@@ -29,7 +29,8 @@
 //! the tables' mark-and-sweep keeps them without decoding anything.
 
 use super::cells::SlabCursor;
-use super::row::{Row, SemanticPrompt};
+use super::marks::Marks;
+use super::row::{Row, RowFlags, SemanticPrompt};
 use crate::crosswords::square::Square;
 use std::sync::{Arc, OnceLock};
 
@@ -41,15 +42,16 @@ use std::sync::{Arc, OnceLock};
 pub const BLOCK_ROWS: usize = if cfg!(test) { 16 } else { 256 };
 
 /// What a compressed row needs besides its cells.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct RowMeta {
     len: u32,
     occ: u32,
-    kitty_virtual_placeholder: bool,
+    flags: RowFlags,
+    fill_tail: bool,
+    marks: Marks,
     has_extras: bool,
     has_styles: bool,
     semantic_prompt: SemanticPrompt,
-    command_start: bool,
 }
 
 /// One byte plane of a block's cells.
@@ -241,12 +243,13 @@ fn encode_with(rows: &[&Row<Square>], scratch: &mut Scratch) -> Block<Square> {
         .iter()
         .map(|r| RowMeta {
             len: r.inner.len() as u32,
-            occ: r.occ as u32,
-            kitty_virtual_placeholder: r.kitty_virtual_placeholder,
+            occ: r.occ() as u32,
+            flags: r.flags,
+            fill_tail: r.fill_tail,
+            marks: r.marks.clone(),
             has_extras: r.has_extras,
             has_styles: r.has_styles,
             semantic_prompt: r.semantic_prompt,
-            command_start: r.command_start,
         })
         .collect();
     Block {
@@ -439,12 +442,13 @@ fn decode_with(
             at += m.len as usize;
             Row {
                 inner,
-                occ: m.occ as usize,
-                kitty_virtual_placeholder: m.kitty_virtual_placeholder,
+                occ: m.occ as u16,
+                flags: m.flags,
+                fill_tail: m.fill_tail,
+                marks: m.marks.clone(),
                 has_extras: m.has_extras,
                 has_styles: m.has_styles,
                 semantic_prompt: m.semantic_prompt,
-                command_start: m.command_start,
                 // Read through a block, a row is always worth copying.
                 dirty: true,
                 packed: None,

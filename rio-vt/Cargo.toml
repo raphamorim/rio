@@ -99,3 +99,7 @@ harness = false
 [[bench]]
 name = "vt_snapshot"
 harness = false
+
+[[bench]]
+name = "vt_resize"
+harness = false

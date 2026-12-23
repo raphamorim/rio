@@ -21,7 +21,7 @@ use std::fmt::Write;
 
 // https://vt100.net/emu/dec_ansi_parser
 use super::osc;
-use super::parser::{OpenString, Params, ParamsIter, Parser, Perform, StringKind};
+use super::parser::{Continuation, Params, ParamsIter, Parser, Perform, StringKind};
 
 fn parse_sgr_color(params: &mut impl Iterator<Item = u16>) -> Option<AnsiColor> {
     match params.next() {
@@ -336,11 +336,6 @@ pub trait Handler {
         Ok(())
     }
     fn sixel_graphic_reset(&mut self) {}
-    /// Drop the Sixel graphic being parsed as if it had never begun:
-    /// unlike a reset, the shared palette is as it was before it.
-    fn sixel_graphic_abort(&mut self) {
-        self.sixel_graphic_reset();
-    }
     fn sixel_graphic_finish(&mut self) {}
 
     /// Insert a new graphic item into grid cells (for sixel/iTerm2).
@@ -572,6 +567,8 @@ const APC_RETAIN_BYTES: usize = 1024 * 1024;
 pub struct Processor {
     state: ProcessorState,
     parser: Parser,
+    /// Kept on request only ([`Processor::track_continuation`]).
+    continuation: Option<Continuation>,
 }
 
 impl Processor {
@@ -587,6 +584,39 @@ impl Processor {
     {
         let mut performer = Performer::new(&mut self.state, handler);
         self.parser.advance(&mut performer, bytes);
+        if let Some(continuation) = &mut self.continuation {
+            continuation.after_read(&self.parser, bytes);
+        }
+    }
+
+    /// Keep the bytes of the sequence the input so far ends inside, up to
+    /// `max_bytes` of them, for [`Processor::continuation`]. 0 stops it.
+    ///
+    /// Costs nothing inside a read: only one that ends inside a sequence
+    /// has its last bytes copied.
+    pub fn track_continuation(&mut self, max_bytes: usize) {
+        self.continuation =
+            (max_bytes > 0).then(|| Continuation::new(max_bytes, &self.parser));
+    }
+
+    /// The input that brings a fresh processor to where this one is inside
+    /// a sequence or a UTF-8 character: what to feed a terminal rebuilt
+    /// from a snapshot before the input still to come, so it can be taken
+    /// at any point, not between sequences only. Empty between them
+    /// ([`Processor::is_ground`]).
+    ///
+    /// Feeding it prints nothing and does nothing a second time: the C0
+    /// controls inside a control sequence, acted on when they came, are
+    /// left out.
+    ///
+    /// None inside a sequence longer than what is kept
+    /// ([`Processor::track_continuation`]), or when none is: wait for its
+    /// end, or drop it ([`Processor::abort_string`]).
+    pub fn continuation(&self) -> Option<Vec<u8>> {
+        match self.parser.open_string() {
+            None => Some(self.parser.partial_utf8().to_vec()),
+            Some(open) => self.continuation.as_ref()?.replay(open),
+        }
     }
 
     /// Whether the input so far ends between sequences: no escape
@@ -604,7 +634,7 @@ impl Processor {
     /// final byte) the input so far ends in, if it does. See
     /// [`Parser::open_string`].
     #[inline]
-    pub fn open_string(&self) -> Option<OpenString> {
+    pub fn open_string(&self) -> Option<StringKind> {
         self.parser.open_string()
     }
 
@@ -630,7 +660,7 @@ impl Processor {
         let apc = &mut self.state.apc_state;
         apc.overflowed = false;
         super::clear_or_release(&mut apc.buffer, APC_RETAIN_BYTES);
-        handler.sixel_graphic_abort();
+        handler.sixel_graphic_reset();
         Some(kind)
     }
 
