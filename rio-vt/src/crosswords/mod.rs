@@ -2125,7 +2125,9 @@ impl<U: EventListener> Crosswords<U> {
         if col >= columns {
             let last = Column(columns - 1);
             if matches!(self.grid[line][last].wide(), Wide::LeadingSpacer) {
-                self.grid[line][last].set_wide(Wide::Narrow);
+                let cell = &mut self.grid[line][last];
+                cell.set_wide(Wide::Narrow);
+                cell.set_protected(false);
             }
             return;
         }
@@ -2142,6 +2144,7 @@ impl<U: EventListener> Crosswords<U> {
             let prev = &mut self.grid[line - 1i32][last];
             if matches!(prev.wide(), Wide::LeadingSpacer) {
                 prev.set_wide(Wide::Narrow);
+                prev.set_protected(false);
                 if line.0 > 0 {
                     self.damage.damage_line((line.0 - 1) as usize);
                 }
@@ -2399,7 +2402,12 @@ impl<U: EventListener> Crosswords<U> {
         let wide = matches!(cursor_square.wide(), Wide::Wide);
         let point = self.grid.cursor.pos;
         if wide && point.col < self.grid.last_column() {
-            self.grid[point.row][point.col + 1].set_wide(Wide::Narrow);
+            // An orphaned spacer or padding cell stays a blank but drops
+            // the protection it took from the pair, so a selective erase
+            // reaches it.
+            let spacer = &mut self.grid[point.row][point.col + 1];
+            spacer.set_wide(Wide::Narrow);
+            spacer.set_protected(false);
         } else if point.col > 0 {
             self.grid[point.row][point.col - 1].clear();
         }
@@ -2409,6 +2417,7 @@ impl<U: EventListener> Crosswords<U> {
             let prev = &mut self.grid[point.row - 1i32][column];
             if matches!(prev.wide(), Wide::LeadingSpacer) {
                 prev.set_wide(Wide::Narrow);
+                prev.set_protected(false);
             }
         }
 
@@ -8956,6 +8965,27 @@ mod tests {
         assert_eq!((row[4].c(), row[4].wide()), ('\0', Wide::Narrow));
         assert_eq!(row[5].c(), 'b');
         assert_occ_contract(&cw, "wide pairs");
+
+        // Written over, a protected pair's first half leaves its second
+        // a blank that a selective erase reaches.
+        let (mut cw, mut parser) = small_term(10);
+        parser.advance(
+            &mut cw,
+            "\x1b[1\"q\x1b[41m\u{4e2d}\x1b[0m\x1b[0\"q\x1b[1Gx\x1b[?2K".as_bytes(),
+        );
+        assert_eq!(row_text(&cw, 0), "..........");
+        assert_occ_contract(&cw, "overwritten pair");
+
+        // A protected pair that wrapped, then is written over, erased,
+        // or cut loose by DCH, leaves the padding that closed the
+        // previous row a blank that a selective erase reaches.
+        for split in ["\x1b[2;1Hx", "\x1b[2;1H\x1b[X", "\x1b[1;1H\x1b[P"] {
+            let (mut cw, mut parser) = small_term(10);
+            let input = format!("\x1b[10G\x1b[1\"q\u{4e2d}\x1b[0\"q{split}\x1b[?2J");
+            parser.advance(&mut cw, input.as_bytes());
+            assert_eq!(row_text(&cw, 0), "..........", "{}", input.escape_debug());
+            assert_occ_contract(&cw, "wrapped pair");
+        }
     }
 
     #[test]
