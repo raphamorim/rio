@@ -580,9 +580,11 @@ mod tests {
 
     /// Every row slot of the grids in slabs: no row has a buffer of its own.
     fn all_in_slabs(t: &T) -> bool {
-        [&t.term.grid, &t.term.inactive_grid]
-            .iter()
-            .all(|g| g.raw.rows().all(|r| r.is_compressed() || r.inner.in_slab()))
+        [&t.term.grid, &t.term.inactive_grid].iter().all(|g| {
+            g.raw
+                .rows()
+                .all(|r| r.is_compressed() || r.inner.is_empty() || r.inner.in_slab())
+        })
     }
 
     #[test]
@@ -827,9 +829,15 @@ mod tests {
         a.term.compress_history(None);
         // What a frame reads past the viewport's top (a search running
         // into it): decoded.
-        let _ = a.term.grid[Line(-1)][Column(0)].c();
+        // (The newest few rows wait for a full block, so go up to one
+        // that was compressed.)
+        let mut line = -1;
+        while a.term.history_memory().decoded_bytes == 0 {
+            let _ = a.term.grid[Line(line)][Column(0)].c();
+            line -= 1;
+            assert!(line > -50, "{:?}", a.term.history_memory());
+        }
         let read = a.term.history_memory().decoded_bytes;
-        assert!(read > 0);
         while a.term.compress_history(Some(1)) {}
         // Not dropped for the next frame to decode again.
         assert_eq!(a.term.history_memory().decoded_bytes, read);

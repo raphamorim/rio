@@ -136,7 +136,7 @@ impl<T> Storage<T> {
         // Number of lines the buffer needs to grow.
         let growage = next - self.visible_lines;
 
-        let columns = self[Line(0)].len();
+        let columns = self.inner[self.compute_index(Line(0))].cell_count();
 
         // Grow by exactly what's needed. Unlike the scroll path, a resize
         // immediately follows this with a column reflow whose `take_all`
@@ -145,9 +145,11 @@ impl<T> Storage<T> {
         // first, so a repeated resize (a window drag) allocates nothing.
         let target = self.len + growage;
         if target > self.inner.len() {
-            self.refill_to(target, columns);
+            self.refill_to(target, columns, false);
         }
+        let from = self.len;
         self.len += growage;
+        self.ensure_cells(from, columns);
 
         // Update visible lines.
         self.visible_lines = next;
@@ -216,10 +218,53 @@ impl<T> Storage<T> {
             // per-line growth as content scrolls into history), sourcing rows
             // from the recycle pool before allocating new ones.
             let realloc_size = self.inner.len() + max(additional_rows, MAX_CACHE_SIZE);
-            self.refill_to(realloc_size, columns);
+            self.refill_to(realloc_size, columns, true);
         }
 
+        let from = self.len;
         self.len += additional_rows;
+        self.ensure_cells(from, columns);
+    }
+
+    /// Give the rows from the `from`th in ring order to `len` the cells
+    /// the ring's headroom rows come without: a row only costs memory
+    /// once it's in use.
+    #[inline]
+    fn ensure_cells(&mut self, from: usize, columns: usize)
+    where
+        T: Default,
+    {
+        self.ensure_range(from, self.len, columns);
+    }
+
+    /// The same for rows `from..to` in ring order.
+    #[inline]
+    fn ensure_range(&mut self, from: usize, to: usize, columns: usize)
+    where
+        T: Default,
+    {
+        let n = self.inner.len();
+        for i in from..to {
+            let row = &mut self.inner[(self.zero + i) % n];
+            if row.inner.is_empty() && row.packed.is_none() && columns > 0 {
+                row.inner = self.slabs.cells(columns);
+            }
+        }
+    }
+
+    /// After a rotation by `count`: the rows it brought into the lines in
+    /// use may be headroom ones, still without cells.
+    #[inline]
+    fn ensure_entrants(&mut self, count: isize, columns: usize)
+    where
+        T: Default,
+    {
+        let n = count.unsigned_abs().min(self.len);
+        if count < 0 {
+            self.ensure_range(0, n, columns);
+        } else {
+            self.ensure_range(self.len - n, self.len, columns);
+        }
     }
 
     /// Grow `inner` up to `target` rows, reusing pooled row buffers first and
@@ -228,7 +273,7 @@ impl<T> Storage<T> {
     /// which shifts the rows after it once, where rotating the whole ring
     /// to `zero == 0` first would move them all through a cycle.
     #[inline]
-    fn refill_to(&mut self, target: usize, columns: usize)
+    fn refill_to(&mut self, target: usize, columns: usize, lazy: bool)
     where
         T: Clone + Default,
     {
@@ -248,8 +293,13 @@ impl<T> Storage<T> {
                 None => break,
             }
         }
-        let slabs = &mut self.slabs;
-        rows.resize_with(add, || Row::with_cells(slabs.cells(columns)));
+        if lazy {
+            // Headroom: no cells until a row is used (`ensure_cells`).
+            rows.resize_with(add, Row::default);
+        } else {
+            let slabs = &mut self.slabs;
+            rows.resize_with(add, || Row::with_cells(slabs.cells(columns)));
+        }
 
         if self.zero == 0 {
             self.inner.append(&mut rows);
@@ -326,6 +376,10 @@ impl<T> Storage<T> {
         T: Clone + Default + PartialEq + GridSquare,
     {
         for row in &mut self.inner {
+            if row.inner.is_empty() && row.packed.is_none() {
+                // Headroom, still without cells.
+                continue;
+            }
             row.unpack_into(&mut self.slabs);
             // Into a slot that has the room, not a buffer of its own.
             row.inner.move_into(&mut self.slabs, columns);
@@ -342,6 +396,9 @@ impl<T> Storage<T> {
         T: Clone + Default,
     {
         for row in &mut self.inner {
+            if row.inner.is_empty() && row.packed.is_none() {
+                continue;
+            }
             row.unpack_into(&mut self.slabs);
             row.truncate_columns(columns);
         }
@@ -362,11 +419,16 @@ impl<T> Storage<T> {
 
     /// Rotate the grid, moving all lines up/down in history.
     #[inline]
-    pub fn rotate(&mut self, count: isize) {
+    pub fn rotate(&mut self, count: isize)
+    where
+        T: Default,
+    {
         debug_assert!(count.unsigned_abs() <= self.inner.len());
 
         let len = self.inner.len();
+        let columns = self.inner[self.zero].cell_count();
         self.zero = (self.zero as isize + count + len as isize) as usize % len;
+        self.ensure_entrants(count, columns);
     }
 
     /// Rotate all existing lines down in history.
@@ -375,8 +437,13 @@ impl<T> Storage<T> {
     ///
     /// [`rotate_left`]: https://doc.rust-lang.org/std/vec/struct.Vec.html#method.rotate_left
     #[inline]
-    pub fn rotate_down(&mut self, count: usize) {
+    pub fn rotate_down(&mut self, count: usize)
+    where
+        T: Default,
+    {
+        let columns = self.inner[self.zero].cell_count();
         self.zero = (self.zero + count) % self.inner.len();
+        self.ensure_entrants(count as isize, columns);
     }
 
     /// Update the raw storage buffer.
@@ -637,7 +704,9 @@ impl Storage<Square> {
             run.clear();
             while k < count && run.len() < BLOCK_ROWS {
                 let index = order(k);
-                if self.inner[index].packed.is_some() {
+                let row = &self.inner[index];
+                // Headroom rows have nothing to compress.
+                if row.packed.is_some() || row.inner.is_empty() {
                     break;
                 }
                 run.push(index);
@@ -739,6 +808,8 @@ impl Storage<Square> {
         for p in newest..self.inner.len() {
             let row = &self.inner[self.ring_index(p)];
             match &row.packed {
+                // Headroom rows hold nothing yet.
+                None if row.inner.is_empty() => {}
                 None => m.plain_rows += 1,
                 Some(block) => {
                     m.compressed_rows += 1;
@@ -1270,7 +1341,9 @@ mod tests {
             filled_row('5'),
         ];
         let expected_init_size = std::cmp::max(init_size, MAX_CACHE_SIZE);
-        expected_inner.append(&mut vec![filled_row('\0'); expected_init_size]);
+        // The rows now in use have cells; the headroom has none.
+        expected_inner.append(&mut vec![filled_row('\0'); init_size]);
+        expected_inner.append(&mut vec![Row::default(); expected_init_size - init_size]);
         let expected_storage = Storage {
             inner: expected_inner,
             zero: 0,
@@ -1350,6 +1423,32 @@ mod tests {
         storage.rotate(2);
 
         assert!(storage.zero < storage.inner.len());
+    }
+
+    /// The ring's headroom has no cells until its rows are in use, and a
+    /// grid scrolling through all of it never meets one without.
+    #[test]
+    fn headroom_rows_get_cells_when_they_come_into_use() {
+        let mut storage: Storage<crate::crosswords::square::Square> =
+            Storage::with_capacity(3, 4);
+        storage.initialize(1, 4);
+        let empty = |s: &Storage<crate::crosswords::square::Square>| {
+            s.inner.iter().filter(|r| r.inner.is_empty()).count()
+        };
+        assert_eq!(storage.len, 4);
+        assert_eq!(empty(&storage), MAX_CACHE_SIZE - 1);
+        // Scroll past all the headroom, one line at a time.
+        for _ in 0..3 * MAX_CACHE_SIZE {
+            storage.initialize(1, 4);
+            storage.rotate(-1);
+            let bottom = storage.compute_index(Line(2));
+            assert_eq!(storage.inner[bottom].len(), 4);
+        }
+        // The lines in use all have their cells.
+        for i in 0..storage.len {
+            let row = &storage.inner[(storage.zero + i) % storage.inner.len()];
+            assert_eq!(row.len(), 4, "row {i}");
+        }
     }
 
     /// The rows in ring order, from `zero`: growing the ring may leave

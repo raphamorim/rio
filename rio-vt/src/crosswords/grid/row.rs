@@ -321,6 +321,15 @@ fn ends_with_fill<T: GridSquare + Default + PartialEq>(cells: &[T]) -> bool {
 
 #[allow(clippy::len_without_is_empty)]
 impl<T> Row<T> {
+    /// How many cells the row has, a compressed one without decoding it.
+    #[inline]
+    pub(crate) fn cell_count(&self) -> usize {
+        match &self.packed {
+            Some(block) => block.data_len(self.packed_at as usize),
+            None => self.inner.len(),
+        }
+    }
+
     /// The row as it reads: a compressed one's cells come from its block
     /// (decoding it the first time). Every `&Row` the storage's `Index`
     /// hands out is already resolved; this is for rows reached otherwise.
