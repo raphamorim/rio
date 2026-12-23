@@ -54,6 +54,14 @@ struct RowMeta {
     semantic_prompt: SemanticPrompt,
 }
 
+/// The encoded block: its cells' byte planes (the lowest byte first) and
+/// what its rows need besides their cells.
+#[derive(Debug)]
+struct Body {
+    planes: [Plane; 8],
+    rows: Box<[RowMeta]>,
+}
+
 /// One byte plane of a block's cells.
 #[derive(Debug)]
 enum Plane {
@@ -69,14 +77,15 @@ enum Plane {
 /// A block's encoded rows and what reading them needs.
 #[derive(Debug)]
 pub(crate) struct Encoded {
-    /// The cells' byte planes, the lowest byte first. Freed once a read
-    /// decoded the block into its cache (see [`Block::rows`]): a decoded
-    /// block is held decoded or encoded, never both, so it never takes
-    /// more than its plain rows would.
-    planes: std::sync::Mutex<Option<[Plane; 8]>>,
+    /// What decoding needs: freed once a read decoded the block into its
+    /// cache (see [`Block::rows`]), the decoded rows carrying all of it. A
+    /// decoded block is held decoded or encoded, never both, so it never
+    /// takes more than its plain rows would.
+    body: std::sync::Mutex<Option<Body>>,
     /// Cells in the block (the sum of the rows' lengths).
     cells: usize,
-    rows: Box<[RowMeta]>,
+    /// Rows in the block.
+    row_count: usize,
     /// The non-default style ids and the extras ids its cells carry,
     /// sorted, for the tables' mark-and-sweep.
     pub(crate) styles: Box<[u16]>,
@@ -84,22 +93,24 @@ pub(crate) struct Encoded {
 }
 
 impl Encoded {
-    fn planes(&self) -> std::sync::MutexGuard<'_, Option<[Plane; 8]>> {
-        self.planes.lock().unwrap_or_else(|e| e.into_inner())
+    fn body(&self) -> std::sync::MutexGuard<'_, Option<Body>> {
+        self.body.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Heap bytes this block keeps.
     fn heap_bytes(&self) -> usize {
-        self.planes()
-            .iter()
-            .flatten()
-            .map(|p| match p {
-                Plane::Same(_) => 0,
-                Plane::Lz4(b) | Plane::Raw(b) => b.len(),
-            })
-            .sum::<usize>()
-            + self.rows.len() * std::mem::size_of::<RowMeta>()
-            + (self.styles.len() + self.extras.len()) * 2
+        let body = self.body.lock().unwrap_or_else(|e| e.into_inner());
+        let body = body.as_ref().map_or(0, |b| {
+            b.planes
+                .iter()
+                .map(|p| match p {
+                    Plane::Same(_) => 0,
+                    Plane::Lz4(b) | Plane::Raw(b) => b.len(),
+                })
+                .sum::<usize>()
+                + b.rows.len() * std::mem::size_of::<RowMeta>()
+        });
+        body + (self.styles.len() + self.extras.len()) * 2
     }
 }
 
@@ -125,7 +136,7 @@ pub(crate) struct Block<T> {
 impl<T> std::fmt::Debug for Block<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Block")
-            .field("rows", &self.data.rows.len())
+            .field("rows", &self.data.row_count)
             .field("bytes", &self.data.heap_bytes())
             .field("decoded", &self.cache.get().is_some())
             .finish()
@@ -147,13 +158,20 @@ impl<T> Block<T> {
             .get_or_init(|| (self.decode)(&self.data, &self.pool));
         // Decoded for good: its encoding goes (the next compression pass
         // encodes the rows again, as they are by then).
-        *self.data.planes() = None;
+        *self.data.body() = None;
         rows
     }
 
     /// Cells of the block's `at`th row, without decoding anything.
     pub(crate) fn data_len(&self, at: usize) -> usize {
-        self.data.rows[at].len as usize
+        if let Some(rows) = self.cache.get() {
+            return rows[at].inner.len();
+        }
+        let body = self.data.body();
+        let body = body
+            .as_ref()
+            .expect("an undecoded block keeps its rows' data");
+        body.rows[at].len as usize
     }
 
     /// Whether a read decoded the rows.
@@ -163,7 +181,7 @@ impl<T> Block<T> {
 
     /// How many rows were encoded in it.
     pub(crate) fn len(&self) -> usize {
-        self.data.rows.len()
+        self.data.row_count
     }
 
     /// Heap bytes the encoded block keeps, its decoded rows aside.
@@ -272,9 +290,9 @@ fn encode_with(
         .collect();
     Block {
         data: Arc::new(Encoded {
-            planes: std::sync::Mutex::new(Some(planes)),
+            body: std::sync::Mutex::new(Some(Body { planes, rows: meta })),
             cells,
-            rows: meta,
+            row_count: rows.len(),
             styles: styles.into_boxed_slice(),
             extras: extras.into_boxed_slice(),
         }),
@@ -431,10 +449,11 @@ fn decode_with(
     plane: &mut Vec<u8>,
 ) -> Box<[Row<Square>]> {
     let cells = data.cells;
-    let planes = data.planes();
-    let planes = planes
+    let body = data.body();
+    let body = body
         .as_ref()
-        .expect("a block's planes are kept until its rows are decoded for good");
+        .expect("a block's data is kept until its rows are decoded for good");
+    let planes = &body.planes;
     // The constant planes at once, then the others a plane at a time.
     let same = planes.iter().enumerate().fold(0u64, |acc, (b, p)| match p {
         Plane::Same(byte) => acc | (*byte as u64) << (8 * b),
@@ -465,7 +484,7 @@ fn decode_with(
     // reading history leaves nothing with the allocator.
     let mut slabs = SlabCursor::with_pool(pool.clone());
     let mut at = 0;
-    data.rows
+    body.rows
         .iter()
         .map(|m| {
             let row_bits = &bits[at..at + m.len as usize];
