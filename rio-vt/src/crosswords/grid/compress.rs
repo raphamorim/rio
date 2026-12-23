@@ -30,7 +30,7 @@
 
 use super::cells::{Pool, SlabCursor};
 use super::marks::Marks;
-use super::row::{Row, RowFlags, SemanticPrompt};
+use super::row::{Row, RowHdr};
 use crate::crosswords::square::Square;
 use std::sync::{Arc, OnceLock};
 
@@ -45,13 +45,8 @@ pub const BLOCK_ROWS: usize = if cfg!(test) { 16 } else { 256 };
 #[derive(Clone, Debug)]
 struct RowMeta {
     len: u32,
-    occ: u32,
-    flags: RowFlags,
-    fill_tail: bool,
+    hdr: RowHdr,
     marks: Marks,
-    has_extras: bool,
-    has_styles: bool,
-    semantic_prompt: SemanticPrompt,
 }
 
 /// The encoded block: its cells' byte planes (the lowest byte first) and
@@ -279,13 +274,8 @@ fn encode_with(
         .iter()
         .map(|r| RowMeta {
             len: r.inner.len() as u32,
-            occ: r.occ() as u32,
-            flags: r.flags,
-            fill_tail: r.fill_tail,
+            hdr: r.hdr,
             marks: r.marks.clone(),
-            has_extras: r.has_extras,
-            has_styles: r.has_styles,
-            semantic_prompt: r.semantic_prompt,
         })
         .collect();
     Block {
@@ -491,17 +481,13 @@ fn decode_with(
             let inner =
                 slabs.cells_with(row_bits.len(), |i| Square::from_raw(row_bits[i]));
             at += m.len as usize;
+            let mut hdr = m.hdr;
+            // Read through a block, a row is always worth copying.
+            hdr.set_dirty(true);
             Row {
                 inner,
-                occ: m.occ as u16,
-                flags: m.flags,
-                fill_tail: m.fill_tail,
+                hdr,
                 marks: m.marks.clone(),
-                has_extras: m.has_extras,
-                has_styles: m.has_styles,
-                semantic_prompt: m.semantic_prompt,
-                // Read through a block, a row is always worth copying.
-                dirty: true,
                 packed: None,
                 packed_at: 0,
             }

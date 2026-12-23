@@ -808,7 +808,7 @@ impl Grid<Square> {
     pub fn reclaim_extras(&mut self) {
         let live = self.collect_live_ids(
             |sq| sq.extras_id_checked(),
-            |row| !row.has_extras,
+            |row| !row.has_extras(),
             |b| &b.extras,
         );
         self.extras_table.sweep_unmarked(&live);
@@ -904,7 +904,7 @@ impl Grid<Square> {
     /// sweep can never affect rows copied on earlier frames.
     pub fn resolve_row_styles(&self, src: &Row<Square>, out: &mut Vec<Style>) {
         out.clear();
-        if !src.has_styles {
+        if !src.has_styles() {
             out.resize(src.inner.len(), Style::default());
             return;
         }
@@ -1001,7 +1001,7 @@ impl Grid<Square> {
                 sq.style_id_checked()
                     .filter(|&id| id != crate::crosswords::style::DEFAULT_STYLE_ID)
             },
-            |row| !row.has_styles,
+            |row| !row.has_styles(),
             |b| &b.styles,
         );
         // Scale the post-sweep re-arm floor with the walk cost, so a big
@@ -1013,7 +1013,7 @@ impl Grid<Square> {
         let walked_cells = self
             .raw
             .rows()
-            .filter(|row| row.has_styles)
+            .filter(|row| row.has_styles())
             .map(|row| row.inner.len())
             .sum::<usize>();
         let min_novel = (walked_cells / 256).min(u16::MAX as usize / 4);

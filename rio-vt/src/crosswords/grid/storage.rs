@@ -343,7 +343,7 @@ impl<T> Storage<T> {
         let mut idx = self.compute_index(start);
         let len = self.inner.len();
         for _ in 0..count {
-            self.inner[idx].dirty = true;
+            self.inner[idx].set_dirty(true);
             idx = if idx == 0 { len - 1 } else { idx - 1 };
         }
     }
@@ -352,14 +352,14 @@ impl<T> Storage<T> {
     /// row's own, read without decoding it.
     #[inline]
     pub fn is_dirty(&self, line: Line) -> bool {
-        self.inner[self.compute_index(line)].dirty
+        self.inner[self.compute_index(line)].dirty()
     }
 
     /// The OSC 133 mark of the row at `line`, read without decoding a
     /// compressed row (it keeps its mark).
     #[inline]
     pub fn semantic_prompt(&self, line: Line) -> super::row::SemanticPrompt {
-        self.inner[self.compute_index(line)].semantic_prompt
+        self.inner[self.compute_index(line)].semantic_prompt()
     }
 
     /// Set the dirty bit of the row at `line` as it is stored: a
@@ -367,7 +367,7 @@ impl<T> Storage<T> {
     #[inline]
     pub fn set_dirty(&mut self, line: Line, dirty: bool) {
         let index = self.compute_index(line);
-        self.inner[index].dirty = dirty;
+        self.inner[index].set_dirty(dirty);
     }
 
     /// Iterate every stored row. Order is the raw ring order, not logical line
@@ -1498,10 +1498,10 @@ mod tests {
             used.inner.iter().all(|c| *c == char::default()),
             "a recycled row is blank"
         );
-        assert_eq!(used.occ, 0);
+        assert_eq!(used.occ(), 0);
         for row in &storage.inner[304..] {
             assert!(row.inner.is_empty(), "headroom has no cells yet");
-            assert_eq!(row.occ, 0);
+            assert_eq!(row.occ(), 0);
         }
     }
 

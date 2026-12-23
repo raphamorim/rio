@@ -292,7 +292,7 @@ impl RenderableContent {
         let mut marked = false;
         for (row, _) in self.shaped_cursor.into_iter().chain(cursor) {
             if let Some(visible) = self.visible_rows.get_mut(row as usize) {
-                visible.dirty = true;
+                visible.set_dirty(true);
                 marked = true;
             }
         }
@@ -438,7 +438,7 @@ mod pipeline_tests {
     }
 
     fn any_visible_row_dirty(term: &Crosswords<VoidListener>) -> bool {
-        visible_range(term).any(|y| term.grid[Line(y)].dirty)
+        visible_range(term).any(|y| term.grid[Line(y)].dirty())
     }
 
     /// The renderer's per-panel state: the real snapshot plus the
@@ -486,7 +486,7 @@ mod pipeline_tests {
                 .content
                 .visible_rows
                 .iter()
-                .filter(|row| row.dirty)
+                .filter(|row| row.dirty())
                 .count();
             // The rows the cursor cell reshapes, as screen::render
             // marks them before it takes the rows.
@@ -517,7 +517,7 @@ mod pipeline_tests {
                     self.painted.iter_mut().zip(visible_rows).enumerate()
                 {
                     *painted = row_text(row, cols);
-                    row.dirty = false;
+                    row.set_dirty(false);
                     self.rebuilt.push(y);
                 }
                 return;
@@ -531,11 +531,11 @@ mod pipeline_tests {
                     for (y, (painted, row)) in
                         self.painted.iter_mut().zip(visible_rows).enumerate()
                     {
-                        if !row.dirty {
+                        if !row.dirty() {
                             continue;
                         }
                         *painted = row_text(row, cols);
-                        row.dirty = false;
+                        row.set_dirty(false);
                         self.rebuilt.push(y);
                     }
                 }
@@ -560,7 +560,7 @@ mod pipeline_tests {
         frame.consume(&mut term, &mut None);
         assert_eq!(frame.painted, grid_text(&term), "the first frame is full");
         assert!(
-            frame.content.visible_rows.iter().all(|row| !row.dirty),
+            frame.content.visible_rows.iter().all(|row| !row.dirty()),
             "a full rebuild leaves no row marked"
         );
 

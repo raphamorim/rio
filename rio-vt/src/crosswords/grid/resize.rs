@@ -184,17 +184,17 @@ impl Grid<Square> {
                 history_rows -= 1;
             }
 
-            if row.semantic_prompt != SemanticPrompt::None {
-                if row.semantic_prompt == SemanticPrompt::Prompt
-                    || last_row.semantic_prompt == SemanticPrompt::None
+            if row.semantic_prompt() != SemanticPrompt::None {
+                if row.semantic_prompt() == SemanticPrompt::Prompt
+                    || last_row.semantic_prompt() == SemanticPrompt::None
                 {
-                    last_row.semantic_prompt = row.semantic_prompt;
+                    last_row.set_semantic_prompt(row.semantic_prompt());
                 }
-                row.semantic_prompt = SemanticPrompt::PromptContinuation;
+                row.set_semantic_prompt(SemanticPrompt::PromptContinuation);
             }
             if row.command_start() {
-                row.flags.remove(RowFlags::COMMAND_START);
-                last_row.flags.insert(RowFlags::COMMAND_START);
+                row.remove_flags(RowFlags::COMMAND_START);
+                last_row.insert_flags(RowFlags::COMMAND_START);
             }
 
             // Remove wrap flag before appending additional cells.
@@ -513,8 +513,8 @@ impl Grid<Square> {
                 cursor_in_buffered = false;
 
                 row.append_front(buffered, buffered_cell_marks);
-                if buffered_marked && row.semantic_prompt == SemanticPrompt::None {
-                    row.semantic_prompt = SemanticPrompt::PromptContinuation;
+                if buffered_marked && row.semantic_prompt() == SemanticPrompt::None {
+                    row.set_semantic_prompt(SemanticPrompt::PromptContinuation);
                 }
             }
 
@@ -599,7 +599,7 @@ impl Grid<Square> {
 
                 // A row cut from a prompt's row continues that prompt,
                 // as it would have printed at this width (see `wrapline`).
-                let marked = row.semantic_prompt != SemanticPrompt::None;
+                let marked = row.semantic_prompt() != SemanticPrompt::None;
                 new_raw.push(row);
                 if let Some(r) = remap.as_mut() {
                     // This push consumed `columns` cells of the
@@ -688,7 +688,7 @@ impl Grid<Square> {
                     row = Row::from_vec(wrapped, occ);
                     row.marks = wrapped_marks;
                     if marked {
-                        row.semantic_prompt = SemanticPrompt::PromptContinuation;
+                        row.set_semantic_prompt(SemanticPrompt::PromptContinuation);
                     }
 
                     if i < self.display_offset {

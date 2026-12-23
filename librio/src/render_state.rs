@@ -424,7 +424,7 @@ impl RenderState {
         if shaped_cursor != self.shaped_cursor {
             for (line, _) in self.shaped_cursor.into_iter().chain(shaped_cursor) {
                 if let Some(row) = self.rows.get_mut(line) {
-                    row.dirty = true;
+                    row.set_dirty(true);
                 }
             }
             self.shaped_cursor = shaped_cursor;
@@ -505,12 +505,12 @@ impl RenderState {
     }
 
     pub fn row_dirty(&self, line: usize) -> bool {
-        self.rows.get(line).map(|row| row.dirty).unwrap_or(false)
+        self.rows.get(line).map(|row| row.dirty()).unwrap_or(false)
     }
 
     pub fn reset_dirty(&mut self) {
         for row in &mut self.rows {
-            row.dirty = false;
+            row.set_dirty(false);
         }
         self.scroll = None;
     }
@@ -1082,6 +1082,6 @@ fn add_scroll(
 fn mark_rows_dirty(rows: &mut [Row<Square>], start: usize, end: usize) {
     let end = end.min(rows.len());
     for row in &mut rows[start.min(end)..end] {
-        row.dirty = true;
+        row.set_dirty(true);
     }
 }
