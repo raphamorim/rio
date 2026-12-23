@@ -1184,11 +1184,9 @@ mod tests {
     }
 
     #[test]
-    fn scrolling_back_keeps_a_bounded_number_of_blocks_decoded() {
+    fn a_compression_pass_drops_what_scrolling_back_decoded() {
         use crate::crosswords::grid::Scroll;
         let (mut a, mut b) = twins(30, 5, 4_000, 3_500);
-        let blocks = a.packed() / super::BLOCK_ROWS;
-        assert!(blocks > 16, "{blocks}");
         let read_screen = |t: &T| {
             let g = &t.term.grid;
             let off = g.display_offset() as i32;
@@ -1196,29 +1194,17 @@ mod tests {
                 std::hint::black_box(&g[crate::crosswords::pos::Line(y - off)]);
             }
         };
-        // Bytes of one decoded block, as the stats count them.
-        a.term.scroll_display(Scroll::Top);
-        read_screen(&a);
-        let one = a.term.history_memory().decoded_bytes.max(1);
-        a.term.scroll_display(Scroll::Bottom);
-        let mut peak = 0;
         while a.term.grid.display_offset() < a.term.grid.history_size() {
             a.term.scroll_display(Scroll::PageUp);
             read_screen(&a);
-            peak = peak.max(a.term.history_memory().decoded_bytes);
         }
-        // About DECODED_KEEP blocks, plus the one the last step read and
-        // the ones around the viewport: not the whole history.
-        assert!(peak > 0);
-        assert!(
-            peak < one * (crate::crosswords::grid::Grid::<
-                crate::crosswords::square::Square,
-            >::DECODED_KEEP
-                + 4)
-                + 1,
-            "peak {peak} bytes, {one} for the first"
-        );
+        assert!(a.term.history_memory().decoded_bytes > 0);
+        // Scrolling leaves them for the owner's next pass to drop.
+        a.term.scroll_display(Scroll::Bottom);
+        a.term.compress_history(None);
+        assert_eq!(a.term.history_memory().decoded_bytes, 0);
         // And it reads the same as the twin that never scrolled.
+        a.term.scroll_display(Scroll::Top);
         b.term.scroll_display(Scroll::Top);
         assert_eq!(
             a.term.format(FormatOptions::plain().with_scrollback(true)),

@@ -785,65 +785,6 @@ impl Storage<Square> {
         false
     }
 
-    /// Drop the decoded copies of all but the `keep` decoded blocks nearest
-    /// the viewport (`view`: its rows, counted up from the bottom line),
-    /// on either side of it, so scrolling back through history and
-    /// stopping doesn't leave it all decoded: the caches are bounded
-    /// without waiting for a compression pass. Rows keep their compressed
-    /// blocks; only the decoded rows go. The viewport's own are kept.
-    pub(crate) fn trim_decoded(&mut self, view: std::ops::Range<usize>, keep: usize) {
-        let top = self.inner.len();
-        // Each decoded block with its distance from the viewport: the
-        // nearest of its rows.
-        let mut near: FxHashMap<*const Block<Square>, usize> = FxHashMap::default();
-        let mut last: *const Block<Square> = std::ptr::null();
-        for p in 0..top {
-            let row = &self.inner[self.ring_index(p)];
-            let Some(block) = &row.packed else { continue };
-            let key = Arc::as_ptr(block);
-            if !block.is_decoded() {
-                continue;
-            }
-            let d = if p < view.start {
-                view.start - p
-            } else if p >= view.end {
-                p + 1 - view.end
-            } else {
-                0
-            };
-            if key == last && d >= near[&key] {
-                continue;
-            }
-            last = key;
-            near.entry(key)
-                .and_modify(|e| *e = (*e).min(d))
-                .or_insert(d);
-        }
-        if near.len() <= keep {
-            return;
-        }
-        let mut order: Vec<(usize, *const Block<Square>)> =
-            near.into_iter().map(|(k, d)| (d, k)).collect();
-        order.sort_unstable();
-        // The copies without decoded rows the rows of the far ones take.
-        let mut drop: FxHashMap<*const Block<Square>, Option<Arc<Block<Square>>>> = order
-            [keep..]
-            .iter()
-            .filter(|&&(d, _)| d > 0)
-            .map(|&(_, k)| (k, None))
-            .collect();
-        for p in 0..top {
-            let index = self.ring_index(p);
-            let row = &mut self.inner[index];
-            let Some(block) = &row.packed else { continue };
-            let Some(copy) = drop.get_mut(&Arc::as_ptr(block)) else {
-                continue;
-            };
-            let copy = copy.get_or_insert_with(|| Arc::new(block.without_cache()));
-            row.packed = Some(copy.clone());
-        }
-    }
-
     /// What the rows from `newest` up to the top of the ring take,
     /// compressed and not.
     pub(crate) fn memory_from(&self, newest: usize) -> HistoryMemory {

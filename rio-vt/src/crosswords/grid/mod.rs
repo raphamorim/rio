@@ -74,9 +74,6 @@ pub struct Grid<T> {
     /// updates this offset accordingly.
     display_offset: usize,
 
-    /// The display offset at the last trim of decoded history blocks.
-    trimmed_at: usize,
-
     /// Maximum number of lines in history.
     max_scroll_limit: usize,
 
@@ -352,7 +349,6 @@ impl<T: GridSquare + Default + PartialEq + Clone> Grid<T> {
             reflow_remap: None,
             semantic: Default::default(),
             display_offset: 0,
-            trimmed_at: 0,
             saved_cursor: Cursor::default(),
             saved_origin: false,
             cursor: Cursor::default(),
@@ -660,7 +656,6 @@ impl<T> Grid<T> {
 
         // Reset display offset.
         self.display_offset = 0;
-        self.trimmed_at = 0;
     }
 
     /// This is used only for initializing after loading ref-tests.
@@ -740,23 +735,6 @@ use crate::crosswords::style::{Style, StyleId, DEFAULT_STYLE_ID};
 const _: () = assert!(std::mem::size_of::<Row<Square>>() == 8 * 8);
 
 impl Grid<Square> {
-    /// Decoded history blocks kept near the viewport while scrolling
-    /// back (about 245 KB each at 120 columns); the rest of what reads
-    /// decoded is dropped, whole blocks of scrolling at a time.
-    const DECODED_KEEP: usize = 8;
-
-    /// Bound the decoded copies reads leave: once the viewport has moved a
-    /// block of rows since the last trim, drop the ones far from it.
-    pub(crate) fn trim_decoded_after_scroll(&mut self) {
-        if self.display_offset.abs_diff(self.trimmed_at) < compress::BLOCK_ROWS {
-            return;
-        }
-        self.trimmed_at = self.display_offset;
-        let first = self.display_offset;
-        self.raw
-            .trim_decoded(first..first + self.screen_lines(), Self::DECODED_KEEP);
-    }
-
     /// Compress cold history (see `grid::compress`): the history rows
     /// above the viewport, and the rows the ring keeps past the history
     /// for a later grow, a block of rows at a time, at most `max_blocks`

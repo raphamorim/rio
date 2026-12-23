@@ -987,7 +987,6 @@ impl<U: EventListener> Crosswords<U> {
     pub fn scroll_display(&mut self, scroll: Scroll) {
         let old_display_offset = self.grid.display_offset();
         self.grid.scroll_display(scroll);
-        self.grid.trim_decoded_after_scroll();
         self.event_proxy
             .send_event(RioEvent::MouseCursorDirty, self.window_id);
 
@@ -1467,14 +1466,12 @@ impl<U: EventListener> Crosswords<U> {
     /// again. Nothing else changes: text, snapshots, search and selection
     /// read the same.
     ///
-    /// What reads decode is bounded: a snapshot, a copy or a search over
-    /// more than 512 lines decodes into a scratch freed when it returns;
-    /// other reads (what's drawn, vi motions, short searches) fill the
-    /// blocks' caches, and scrolling through [`Crosswords::scroll_display`]
-    /// drops all but the 8 blocks nearest the viewport, once it has moved a
-    /// block of rows. (A caller of the grid's own `scroll_display` gets no
-    /// such trim.) A call here drops the rest, except that a pass in steps
-    /// (`max_blocks`) keeps the block just above the viewport decoded.
+    /// What reads decode: a snapshot, a copy or a search decodes into a
+    /// scratch freed when it returns; other reads (what's drawn, vi
+    /// motions) fill the blocks' caches, which stay until a call here
+    /// drops them (scrolling back through history leaves them to the
+    /// owner's next pass), except that a pass in steps (`max_blocks`)
+    /// keeps the block just above the viewport decoded.
     /// A column resize decodes all the history to reflow it, and leaves it
     /// plain until this is called again.
     ///
