@@ -4317,12 +4317,14 @@ impl<U: EventListener> Handler for Crosswords<U> {
 
     #[inline]
     fn move_down_and_cr(&mut self, rows: usize) {
-        self.move_vertically(rows as i32, Column(0));
+        self.move_vertically(rows as i32, self.grid.cursor.pos.col);
+        self.carriage_return();
     }
 
     #[inline]
     fn move_up_and_cr(&mut self, lines: usize) {
-        self.move_vertically(-(lines as i32), Column(0));
+        self.move_vertically(-(lines as i32), self.grid.cursor.pos.col);
+        self.carriage_return();
     }
 
     #[inline]
@@ -13293,6 +13295,19 @@ mod tests {
             pos(&[&base[..], b"\x1b[2;3H\x1b[1d"].concat()),
             Pos::new(Line(1), Column(3))
         );
+        // CNL and CPL go to the column CR would.
+        let cnl =
+            |seq: &[u8]| margins_term(&[b"\x1b[3;5s", seq].concat()).grid.cursor.pos;
+        assert_eq!(cnl(b"\x1b[2;4H\x1b[E"), Pos::new(Line(2), Column(2)));
+        assert_eq!(cnl(b"\x1b[2;4H\x1b[F"), Pos::new(Line(0), Column(2)));
+        assert_eq!(cnl(b"\x1b[2;1H\x1b[E"), Pos::new(Line(2), Column(0)));
+        assert_eq!(
+            cnl(b"\x1b[?6h\x1b[2;2H\x1b[E"),
+            Pos::new(Line(2), Column(2))
+        );
+        let cw = columns_term(b"\x1b[2;4H\x1b[E");
+        assert_eq!(cw.grid.cursor.pos, Pos::new(Line(2), Column(0)));
+
         // CHA in origin mode, margins or not, keeps the row.
         let cw = columns_term(b"\x1b[2;4r\x1b[?6h\x1b[3G");
         assert_eq!(cw.grid.cursor.pos, Pos::new(Line(1), Column(2)));
