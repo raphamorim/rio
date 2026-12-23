@@ -278,6 +278,8 @@ type Decoded = (*const (), *mut (), unsafe fn(*mut ()));
 struct Transient {
     depth: usize,
     decoded: Vec<Decoded>,
+    /// Where each block (by address) is in `decoded`.
+    index: rustc_hash::FxHashMap<usize, usize>,
     /// The last one looked up: a read stays in a block for its rows.
     last: usize,
 }
@@ -319,6 +321,7 @@ pub(crate) unsafe fn transient_reads<R>(f: impl FnOnce() -> R) -> R {
                     return Vec::new();
                 }
                 t.last = 0;
+                t.index.clear();
                 std::mem::take(&mut t.decoded)
             });
             for (_, rows, drop) in decoded {
@@ -365,13 +368,15 @@ fn transient_rows<T>(block: &Block<T>) -> Option<&[Row<T>]> {
         let found = if t.decoded.get(last).is_some_and(|e| e.0 == key) {
             Some(last)
         } else {
-            t.decoded.iter().rposition(|e| e.0 == key)
+            t.index.get(&(key as usize)).copied()
         };
         let at = found.unwrap_or_else(|| {
             let rows: Box<Box<[Row<T>]>> = Box::new((block.decode)(&block.data));
             t.decoded
                 .push((key, Box::into_raw(rows) as *mut (), drop_transient::<T>));
-            t.decoded.len() - 1
+            let at = t.decoded.len() - 1;
+            t.index.insert(key as usize, at);
+            at
         });
         t.last = at;
         let rows = t.decoded[at].1 as *const Box<[Row<T>]>;
@@ -1144,6 +1149,49 @@ mod tests {
         }
         assert!(a.packed() > 500);
         assert_eq!(a.read(), b.read());
+    }
+
+    #[test]
+    fn scrolling_back_keeps_a_bounded_number_of_blocks_decoded() {
+        use crate::crosswords::grid::Scroll;
+        let (mut a, mut b) = twins(30, 5, 4_000, 3_500);
+        let blocks = a.packed() / super::BLOCK_ROWS;
+        assert!(blocks > 16, "{blocks}");
+        let read_screen = |t: &T| {
+            let g = &t.term.grid;
+            let off = g.display_offset() as i32;
+            for y in 0..g.screen_lines() as i32 {
+                std::hint::black_box(&g[crate::crosswords::pos::Line(y - off)]);
+            }
+        };
+        // Bytes of one decoded block, as the stats count them.
+        a.term.scroll_display(Scroll::Top);
+        read_screen(&a);
+        let one = a.term.history_memory().decoded_bytes.max(1);
+        a.term.scroll_display(Scroll::Bottom);
+        let mut peak = 0;
+        while a.term.grid.display_offset() < a.term.grid.history_size() {
+            a.term.scroll_display(Scroll::PageUp);
+            read_screen(&a);
+            peak = peak.max(a.term.history_memory().decoded_bytes);
+        }
+        // About DECODED_KEEP blocks, plus the one the last step read and
+        // the ones around the viewport: not the whole history.
+        assert!(peak > 0);
+        assert!(
+            peak < one * (crate::crosswords::grid::Grid::<
+                crate::crosswords::square::Square,
+            >::DECODED_KEEP
+                + 4)
+                + 1,
+            "peak {peak} bytes, {one} for the first"
+        );
+        // And it reads the same as the twin that never scrolled.
+        b.term.scroll_display(Scroll::Top);
+        assert_eq!(
+            a.term.format(FormatOptions::plain().with_scrollback(true)),
+            b.term.format(FormatOptions::plain().with_scrollback(true))
+        );
     }
 
     /// Every match of `re`, left to right from the top of the history.

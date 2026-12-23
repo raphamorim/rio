@@ -987,6 +987,7 @@ impl<U: EventListener> Crosswords<U> {
     pub fn scroll_display(&mut self, scroll: Scroll) {
         let old_display_offset = self.grid.display_offset();
         self.grid.scroll_display(scroll);
+        self.grid.trim_decoded_after_scroll();
         self.event_proxy
             .send_event(RioEvent::MouseCursorDirty, self.window_id);
 

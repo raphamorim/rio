@@ -95,6 +95,12 @@ impl<T> Drop for Slab<T> {
 static KEPT: std::sync::Mutex<Vec<(usize, usize, usize)>> =
     std::sync::Mutex::new(Vec::new());
 const KEEP: usize = if cfg!(target_os = "macos") { 64 } else { 8 };
+/// And at most this many bytes of them: a wide terminal's slabs are big.
+const KEEP_BYTES: usize = if cfg!(target_os = "macos") {
+    64 << 20
+} else {
+    16 << 20
+};
 
 /// A mapping of `bytes`: one kept, or a new one.
 fn take(bytes: usize, align: usize) -> Option<*mut u8> {
@@ -114,7 +120,9 @@ fn take(bytes: usize, align: usize) -> Option<*mut u8> {
 /// Keep the mapping for `take`, or unmap it.
 unsafe fn give_back(ptr: *mut u8, bytes: usize, align: usize) {
     if let Ok(mut kept) = KEPT.lock() {
-        if kept.len() < KEEP {
+        if kept.len() < KEEP
+            && kept.iter().map(|k| k.1).sum::<usize>() + bytes <= KEEP_BYTES
+        {
             #[cfg(target_os = "macos")]
             libc::madvise(ptr.cast(), bytes, libc::MADV_FREE_REUSABLE);
             kept.push((ptr as usize, bytes, align));
