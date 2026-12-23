@@ -67,7 +67,7 @@ impl<U: EventListener> Crosswords<U> {
             let prompt = self.prompt_start_at_or_above(above);
             let out = self.command_output_from(prompt, above, false)?;
             let ran = out.output.is_some()
-                || prompt.is_some_and(|(line, _)| self.grid[line].command_start());
+                || prompt.is_some_and(|(line, _)| self.grid.hdr(line).command_start());
             match prompt {
                 Some((line, _)) if !ran => current = line,
                 _ => return Some(out),
@@ -98,7 +98,7 @@ impl<U: EventListener> Crosswords<U> {
         // is when the whole prompt has.
         self.command_started_at.is_some()
             && prompt.is_none_or(|(line, complete)| {
-                !complete || self.grid[line].command_start()
+                !complete || self.grid.hdr(line).command_start()
             })
     }
 
@@ -140,7 +140,7 @@ impl<U: EventListener> Crosswords<U> {
         let bottom = self.grid.bottommost_line();
         let mut row_line = line;
         loop {
-            let row = &self.grid[row_line];
+            let row = self.grid.row(row_line);
             if let Some(col) = (0..columns).find(|&col| {
                 row[Column(col)].semantic_content() != SemanticContent::Output
             }) {
@@ -160,7 +160,7 @@ impl<U: EventListener> Crosswords<U> {
         let mut start: Option<Pos> = None;
         let mut end = Pos::default();
         'rows: for line in (from.row.0..=last.0).map(Line) {
-            let row = &self.grid[line];
+            let row = self.grid.row(line);
             let col_start = if line == from.row { from.col.0 } else { 0 };
             for col in col_start..columns {
                 let pos = Pos::new(line, Column(col));
@@ -185,7 +185,7 @@ impl<U: EventListener> Crosswords<U> {
         }
         let mut start = start?;
 
-        let row = &self.grid[start.row];
+        let row = self.grid.row(start.row);
         if (0..start.col.0)
             .all(|col| row[Column(col)].semantic_content() == SemanticContent::Output)
         {
@@ -197,7 +197,7 @@ impl<U: EventListener> Crosswords<U> {
 
     pub(crate) fn prompt_start_at_or_above(&self, line: Line) -> Option<(Line, bool)> {
         let top = self.grid.topmost_line();
-        let mark = |line: Line| self.grid[line].semantic_prompt();
+        let mark = |line: Line| self.grid.hdr(line).semantic_prompt();
         let mut line = line;
         while line >= top {
             match mark(line) {
@@ -220,7 +220,7 @@ impl<U: EventListener> Crosswords<U> {
 
     fn next_prompt_start(&self, line: Line) -> Option<Line> {
         let bottom = self.grid.bottommost_line();
-        let mark = |line: Line| self.grid[line].semantic_prompt();
+        let mark = |line: Line| self.grid.hdr(line).semantic_prompt();
         let mut line = line;
         if mark(line) != SemanticPrompt::None {
             while line < bottom && mark(line + 1) == SemanticPrompt::PromptContinuation {
@@ -270,7 +270,7 @@ mod tests {
     /// Rows carrying a prompt mark, oldest first.
     fn marks(cw: &Crosswords<VoidListener>) -> Vec<(i32, SemanticPrompt)> {
         (cw.grid.topmost_line().0..=cw.grid.bottommost_line().0)
-            .map(|line| (line, cw.grid[Line(line)].semantic_prompt()))
+            .map(|line| (line, cw.grid.hdr(Line(line)).semantic_prompt()))
             .filter(|(_, mark)| *mark != SemanticPrompt::None)
             .collect()
     }
@@ -352,7 +352,7 @@ mod tests {
         for _ in 0..4 {
             cw.scroll_to_prompt(false);
             let top = -(cw.grid.display_offset() as i32);
-            stops.push(cw.grid[Line(top)].semantic_prompt());
+            stops.push(cw.grid.hdr(Line(top)).semantic_prompt());
         }
         assert!(
             stops.iter().all(|&m| m == SemanticPrompt::Prompt),
@@ -411,8 +411,11 @@ mod tests {
 
         let mut cw = term(10, 6, 100);
         feed(&mut cw, "<A>$ <B>echo\r\n<C>0123456789<D><A>$ <B>");
-        assert_eq!(cw.grid[Line(1)].semantic_prompt(), SemanticPrompt::None);
-        assert_eq!(cw.grid[Line(2)].semantic_prompt(), SemanticPrompt::Prompt);
+        assert_eq!(cw.grid.hdr(Line(1)).semantic_prompt(), SemanticPrompt::None);
+        assert_eq!(
+            cw.grid.hdr(Line(2)).semantic_prompt(),
+            SemanticPrompt::Prompt
+        );
         assert_eq!(last_text(&cw).as_deref(), Some("0123456789"));
     }
 
@@ -468,7 +471,7 @@ mod tests {
             &mut cw,
             "<A>\x1b]8;;http://a\x07$ <B>x\x1b]8;;\x07ye\u{301}",
         );
-        let row = &cw.grid[Line(0)];
+        let row = cw.grid.row(Line(0));
         assert_eq!(row[Column(0)].semantic_content(), SemanticContent::Prompt);
         assert!(row[Column(0)].has_hyperlink());
         assert_eq!(row[Column(2)].semantic_content(), SemanticContent::Input);
@@ -485,7 +488,7 @@ mod tests {
     fn tags_cells_by_content() {
         let mut cw = term(20, 5, 100);
         feed(&mut cw, "<A>$ <B>ls\r\n<C>out");
-        let row0 = &cw.grid[Line(0)];
+        let row0 = cw.grid.row(Line(0));
         assert_eq!(row0[Column(0)].semantic_content(), SemanticContent::Prompt);
         assert_eq!(row0[Column(2)].semantic_content(), SemanticContent::Input);
         assert_eq!(row0[Column(5)].semantic_content(), SemanticContent::Output);
@@ -493,8 +496,11 @@ mod tests {
             cw.grid[Line(1)][Column(0)].semantic_content(),
             SemanticContent::Output
         );
-        assert_eq!(cw.grid[Line(0)].semantic_prompt(), SemanticPrompt::Prompt);
-        assert_eq!(cw.grid[Line(1)].semantic_prompt(), SemanticPrompt::None);
+        assert_eq!(
+            cw.grid.hdr(Line(0)).semantic_prompt(),
+            SemanticPrompt::Prompt
+        );
+        assert_eq!(cw.grid.hdr(Line(1)).semantic_prompt(), SemanticPrompt::None);
     }
 
     #[test]
@@ -544,7 +550,10 @@ mod tests {
         let out = cw.last_command_output().unwrap();
         assert_eq!(out.prompt, Some(Line(0)));
         assert_eq!(out.output, None);
-        assert_eq!(cw.grid[Line(1)].semantic_prompt(), SemanticPrompt::Prompt);
+        assert_eq!(
+            cw.grid.hdr(Line(1)).semantic_prompt(),
+            SemanticPrompt::Prompt
+        );
     }
 
     #[test]
@@ -568,11 +577,11 @@ mod tests {
             "<A>user@host\r\n<Ps>$ <B>echo 0123456789\r\n<C>0123456789\r\n<D><A>$ <B>",
         );
         assert_eq!(
-            cw.grid[Line(1)].semantic_prompt(),
+            cw.grid.hdr(Line(1)).semantic_prompt(),
             SemanticPrompt::PromptContinuation
         );
         assert_eq!(
-            cw.grid[Line(2)].semantic_prompt(),
+            cw.grid.hdr(Line(2)).semantic_prompt(),
             SemanticPrompt::PromptContinuation
         );
         let out = cw.last_command_output().unwrap();

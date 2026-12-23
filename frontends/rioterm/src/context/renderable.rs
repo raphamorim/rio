@@ -389,7 +389,6 @@ mod pipeline_tests {
     //! fails here instead of as stale glyphs in someone's editor.
     use super::RenderableContent;
     use rio_backend::ansi::CursorShape;
-    use rio_backend::crosswords::grid::row::Row;
     use rio_backend::crosswords::pos::{Column, Line};
     use rio_backend::crosswords::square::Square;
     use rio_backend::crosswords::{Crosswords, CrosswordsSize};
@@ -410,7 +409,10 @@ mod pipeline_tests {
         )
     }
 
-    fn row_text(row: &Row<Square>, cols: usize) -> String {
+    fn row_text<R: std::ops::Index<Column, Output = Square> + ?Sized>(
+        row: &R,
+        cols: usize,
+    ) -> String {
         (0..cols)
             .map(|c| {
                 let ch = row[Column(c)].c();
@@ -438,7 +440,7 @@ mod pipeline_tests {
     }
 
     fn any_visible_row_dirty(term: &Crosswords<VoidListener>) -> bool {
-        visible_range(term).any(|y| term.grid[Line(y)].dirty())
+        visible_range(term).any(|y| term.grid.hdr(Line(y)).dirty())
     }
 
     /// The renderer's per-panel state: the real snapshot plus the

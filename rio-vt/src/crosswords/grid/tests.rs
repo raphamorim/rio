@@ -27,25 +27,25 @@ fn scroll_up() {
     grid.scroll_up(&(Line(0)..Line(10)), 2);
 
     assert_eq!(grid[Line(0)][Column(0)], 2);
-    assert_eq!(grid[Line(0)].occ(), 1);
+    assert_eq!(grid.hdr(Line(0)).occ(), 1);
     assert_eq!(grid[Line(1)][Column(0)], 3);
-    assert_eq!(grid[Line(1)].occ(), 1);
+    assert_eq!(grid.hdr(Line(1)).occ(), 1);
     assert_eq!(grid[Line(2)][Column(0)], 4);
-    assert_eq!(grid[Line(2)].occ(), 1);
+    assert_eq!(grid.hdr(Line(2)).occ(), 1);
     assert_eq!(grid[Line(3)][Column(0)], 5);
-    assert_eq!(grid[Line(3)].occ(), 1);
+    assert_eq!(grid.hdr(Line(3)).occ(), 1);
     assert_eq!(grid[Line(4)][Column(0)], 6);
-    assert_eq!(grid[Line(4)].occ(), 1);
+    assert_eq!(grid.hdr(Line(4)).occ(), 1);
     assert_eq!(grid[Line(5)][Column(0)], 7);
-    assert_eq!(grid[Line(5)].occ(), 1);
+    assert_eq!(grid.hdr(Line(5)).occ(), 1);
     assert_eq!(grid[Line(6)][Column(0)], 8);
-    assert_eq!(grid[Line(6)].occ(), 1);
+    assert_eq!(grid.hdr(Line(6)).occ(), 1);
     assert_eq!(grid[Line(7)][Column(0)], 9);
-    assert_eq!(grid[Line(7)].occ(), 1);
+    assert_eq!(grid.hdr(Line(7)).occ(), 1);
     assert_eq!(grid[Line(8)][Column(0)], 0); // was 0.
-    assert_eq!(grid[Line(8)].occ(), 0);
+    assert_eq!(grid.hdr(Line(8)).occ(), 0);
     assert_eq!(grid[Line(9)][Column(0)], 0); // was 1.
-    assert_eq!(grid[Line(9)].occ(), 0);
+    assert_eq!(grid.hdr(Line(9)).occ(), 0);
 }
 
 // Scroll down moves lines downward.
@@ -59,25 +59,25 @@ fn scroll_down() {
     grid.scroll_down(&(Line(0)..Line(10)), 2);
 
     assert_eq!(grid[Line(0)][Column(0)], 0); // was 8.
-    assert_eq!(grid[Line(0)].occ(), 0);
+    assert_eq!(grid.hdr(Line(0)).occ(), 0);
     assert_eq!(grid[Line(1)][Column(0)], 0); // was 9.
-    assert_eq!(grid[Line(1)].occ(), 0);
+    assert_eq!(grid.hdr(Line(1)).occ(), 0);
     assert_eq!(grid[Line(2)][Column(0)], 0);
-    assert_eq!(grid[Line(2)].occ(), 1);
+    assert_eq!(grid.hdr(Line(2)).occ(), 1);
     assert_eq!(grid[Line(3)][Column(0)], 1);
-    assert_eq!(grid[Line(3)].occ(), 1);
+    assert_eq!(grid.hdr(Line(3)).occ(), 1);
     assert_eq!(grid[Line(4)][Column(0)], 2);
-    assert_eq!(grid[Line(4)].occ(), 1);
+    assert_eq!(grid.hdr(Line(4)).occ(), 1);
     assert_eq!(grid[Line(5)][Column(0)], 3);
-    assert_eq!(grid[Line(5)].occ(), 1);
+    assert_eq!(grid.hdr(Line(5)).occ(), 1);
     assert_eq!(grid[Line(6)][Column(0)], 4);
-    assert_eq!(grid[Line(6)].occ(), 1);
+    assert_eq!(grid.hdr(Line(6)).occ(), 1);
     assert_eq!(grid[Line(7)][Column(0)], 5);
-    assert_eq!(grid[Line(7)].occ(), 1);
+    assert_eq!(grid.hdr(Line(7)).occ(), 1);
     assert_eq!(grid[Line(8)][Column(0)], 6);
-    assert_eq!(grid[Line(8)].occ(), 1);
+    assert_eq!(grid.hdr(Line(8)).occ(), 1);
     assert_eq!(grid[Line(9)][Column(0)], 7);
-    assert_eq!(grid[Line(9)].occ(), 1);
+    assert_eq!(grid.hdr(Line(9)).occ(), 1);
 }
 
 #[test]
@@ -91,25 +91,25 @@ fn scroll_down_with_history() {
     grid.scroll_down(&(Line(0)..Line(10)), 2);
 
     assert_eq!(grid[Line(0)][Column(0)], 0); // was 8.
-    assert_eq!(grid[Line(0)].occ(), 0);
+    assert_eq!(grid.hdr(Line(0)).occ(), 0);
     assert_eq!(grid[Line(1)][Column(0)], 0); // was 9.
-    assert_eq!(grid[Line(1)].occ(), 0);
+    assert_eq!(grid.hdr(Line(1)).occ(), 0);
     assert_eq!(grid[Line(2)][Column(0)], 0);
-    assert_eq!(grid[Line(2)].occ(), 1);
+    assert_eq!(grid.hdr(Line(2)).occ(), 1);
     assert_eq!(grid[Line(3)][Column(0)], 1);
-    assert_eq!(grid[Line(3)].occ(), 1);
+    assert_eq!(grid.hdr(Line(3)).occ(), 1);
     assert_eq!(grid[Line(4)][Column(0)], 2);
-    assert_eq!(grid[Line(4)].occ(), 1);
+    assert_eq!(grid.hdr(Line(4)).occ(), 1);
     assert_eq!(grid[Line(5)][Column(0)], 3);
-    assert_eq!(grid[Line(5)].occ(), 1);
+    assert_eq!(grid.hdr(Line(5)).occ(), 1);
     assert_eq!(grid[Line(6)][Column(0)], 4);
-    assert_eq!(grid[Line(6)].occ(), 1);
+    assert_eq!(grid.hdr(Line(6)).occ(), 1);
     assert_eq!(grid[Line(7)][Column(0)], 5);
-    assert_eq!(grid[Line(7)].occ(), 1);
+    assert_eq!(grid.hdr(Line(7)).occ(), 1);
     assert_eq!(grid[Line(8)][Column(0)], 6);
-    assert_eq!(grid[Line(8)].occ(), 1);
+    assert_eq!(grid.hdr(Line(8)).occ(), 1);
     assert_eq!(grid[Line(9)][Column(0)], 7);
-    assert_eq!(grid[Line(9)].occ(), 1);
+    assert_eq!(grid.hdr(Line(9)).occ(), 1);
 }
 
 // Test that GridIterator works.
@@ -496,7 +496,7 @@ fn extras_reclaim_keeps_ids_of_hidden_cached_rows() {
         glyph: Some(1),
     });
     grid[Line(3)][Column(0)].set_extras_id(Some(id));
-    grid[Line(3)].set_has_extras(true);
+    grid.hdr_mut(Line(3)).set_has_extras(true);
     let dead = grid.alloc_extras(Extras {
         hyperlink: None,
         glyph: Some(2),
@@ -607,7 +607,7 @@ fn resolver_fast_path_matches_slow_path() {
     styled[Column(2)].set_style_id(id);
     styled.set_has_styles(true);
     let mut out = Vec::new();
-    grid.resolve_row_styles(&styled, &mut out);
+    grid.resolve_row_styles(styled.as_ref(), &mut out);
     assert_eq!(out.len(), 5);
     assert_eq!(out[0], Style::default());
     assert_eq!(out[1].fg, AnsiColor::Named(NamedColor::Blue));
@@ -618,7 +618,7 @@ fn resolver_fast_path_matches_slow_path() {
     // Unstyled row: the fast path must be indistinguishable.
     let plain: Row<Square> = Row::new(3);
     let mut fast = Vec::new();
-    grid.resolve_row_styles(&plain, &mut fast);
+    grid.resolve_row_styles(plain.as_ref(), &mut fast);
     assert_eq!(fast, vec![Style::default(); 3]);
 }
 
@@ -750,7 +750,7 @@ fn prev_on_a_stale_position_ends_instead_of_panicking() {
     // forward walk pays for no such row, since none exists today: past
     // its end it stops like any stale position.
     let mut grid = Grid::<Square>::new(2, 5, 0);
-    grid.raw[Line(0)].shrink(3);
+    grid.raw.row_at_mut(Line(0)).shrink(3);
     let mut it = grid.iter_from(Pos::new(Line(1), Column(0)));
     assert_eq!(it.prev().map(|i| i.pos), Some(Pos::new(Line(0), Column(2))));
     assert!(it.next().is_none());
@@ -768,7 +768,7 @@ fn fill(grid: &mut Grid<Square>, line: i32, text: &str, wrap: bool) {
 }
 
 fn text_of(grid: &Grid<Square>, line: i32) -> String {
-    let row = &grid[Line(line)];
+    let row = grid.row(Line(line));
     (0..row.len())
         .map(|c| row[Column(c)].c())
         .collect::<String>()

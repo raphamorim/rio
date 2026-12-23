@@ -9,7 +9,6 @@ use crate::crosswords::grid::view::{column_index, RowMut, RowRef};
 use crate::crosswords::grid::GridSquare;
 use crate::crosswords::Column;
 use core::cmp::min;
-use std::cmp::max;
 use std::ops::{Index, IndexMut, Range, RangeFrom, RangeFull, RangeTo, RangeToInclusive};
 use std::sync::Arc;
 use std::{ptr, slice};
@@ -78,7 +77,37 @@ impl RowHdr {
     }
 
     #[inline]
-    pub(crate) fn prompt(self) -> SemanticPrompt {
+    pub fn semantic_prompt(self) -> SemanticPrompt {
+        self.prompt()
+    }
+
+    #[inline]
+    pub fn set_semantic_prompt(&mut self, prompt: SemanticPrompt) {
+        self.set_prompt(prompt);
+    }
+
+    #[inline]
+    pub fn kitty_virtual_placeholder(self) -> bool {
+        self.get(Self::KITTY)
+    }
+
+    #[inline]
+    pub fn command_start(self) -> bool {
+        self.get(Self::COMMAND_START)
+    }
+
+    #[inline]
+    pub fn insert_flags(&mut self, flags: RowFlags) {
+        self.set_flags(self.flags() | flags);
+    }
+
+    #[inline]
+    pub fn remove_flags(&mut self, flags: RowFlags) {
+        self.set_flags(self.flags() - flags);
+    }
+
+    #[inline]
+    pub fn prompt(self) -> SemanticPrompt {
         match (self.0 & Self::PROMPT) >> Self::PROMPT_SHIFT {
             1 => SemanticPrompt::Prompt,
             2 => SemanticPrompt::PromptContinuation,
@@ -87,7 +116,7 @@ impl RowHdr {
     }
 
     #[inline]
-    pub(crate) fn set_prompt(&mut self, prompt: SemanticPrompt) {
+    pub fn set_prompt(&mut self, prompt: SemanticPrompt) {
         let bits = match prompt {
             SemanticPrompt::None => 0,
             SemanticPrompt::Prompt => 1,
@@ -98,7 +127,7 @@ impl RowHdr {
 
     /// The rarely set marks ([`RowFlags`]).
     #[inline]
-    pub(crate) fn flags(self) -> RowFlags {
+    pub fn flags(self) -> RowFlags {
         let mut flags = RowFlags::empty();
         flags.set(RowFlags::KITTY_VIRTUAL_PLACEHOLDER, self.get(Self::KITTY));
         flags.set(RowFlags::COMMAND_START, self.get(Self::COMMAND_START));
@@ -106,7 +135,7 @@ impl RowHdr {
     }
 
     #[inline]
-    pub(crate) fn set_flags(&mut self, flags: RowFlags) {
+    pub fn set_flags(&mut self, flags: RowFlags) {
         self.set(
             Self::KITTY,
             flags.contains(RowFlags::KITTY_VIRTUAL_PLACEHOLDER),
@@ -115,12 +144,12 @@ impl RowHdr {
     }
 
     #[inline]
-    pub(crate) fn occ(self) -> usize {
+    pub fn occ(self) -> usize {
         (self.0 & Self::OCC) as usize
     }
 
     #[inline]
-    pub(crate) fn set_occ(&mut self, occ: usize) {
+    pub fn set_occ(&mut self, occ: usize) {
         debug_assert!(occ <= u16::MAX as usize);
         self.0 = (self.0 & !Self::OCC) | occ as u64;
     }
@@ -212,16 +241,29 @@ impl<T: Clone + Default> Row<T> {
     /// flag on the source row, not on the destination buffer.
     #[inline]
     pub fn copy_from(&mut self, src: &Self) {
-        let src = src.resolved();
+        self.copy_from_ref(src.as_ref());
+    }
+
+    /// [`Self::copy_from`] a row of the grid.
+    #[inline]
+    pub fn copy_from_ref(&mut self, src: RowRef<'_, T>) {
         self.packed = None;
-        self.inner.clone_from(&src.inner);
-        self.set_occ(src.occ());
-        self.set_flags(src.flags());
-        self.set_has_extras(src.has_extras());
-        self.set_has_styles(src.has_styles());
-        self.set_semantic_prompt(src.semantic_prompt());
-        self.set_fill_tail(src.fill_tail());
-        self.marks.copy_from(&src.marks);
+        self.inner.clone_from_slice_of(src.cells);
+        self.hdr.set_occ(src.hdr.occ());
+        self.hdr.set_flags(src.hdr.flags());
+        self.hdr.set_has_extras(src.hdr.has_extras());
+        self.hdr.set_has_styles(src.hdr.has_styles());
+        self.hdr.set_prompt(src.hdr.prompt());
+        self.hdr.set_fill_tail(src.hdr.fill_tail());
+        self.marks.copy_from(src.marks);
+    }
+
+    /// A row of its own with a copy of `src`'s cells, header and marks.
+    pub fn from_ref(src: RowRef<'_, T>) -> Row<T> {
+        let mut row = Row::default();
+        row.copy_from_ref(src);
+        row.hdr.set_dirty(src.hdr.dirty());
+        row
     }
 
     /// Reset a recycled row back to a blank `columns`-wide row, reusing the
@@ -738,11 +780,6 @@ impl<'a, T> IntoIterator for &'a mut Row<T> {
     }
 }
 
-column_index!(
-    Row<T>,
-    [T],
-    self,
-    self.inner,
-    self.inner,
-    |s, end| s.as_mut().touch(end)
-);
+column_index!(Row<T>, [T], self, self.inner, self.inner, |s, end| s
+    .as_mut()
+    .touch(end));

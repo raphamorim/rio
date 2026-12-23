@@ -35,6 +35,30 @@ impl<T> RowCells<T> {
     }
 }
 
+impl<T> RowCells<T> {
+    /// Whether every cell is empty.
+    #[inline]
+    pub fn is_clear(&self) -> bool
+    where
+        T: GridSquare,
+    {
+        self.0.iter().all(GridSquare::is_empty)
+    }
+}
+
+impl<T: PartialEq> PartialEq for RowCells<T> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl<T: std::fmt::Debug> std::fmt::Debug for RowCells<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 impl<T> Deref for RowCells<T> {
     type Target = [T];
 
@@ -233,11 +257,6 @@ impl<'a, T> RowRef<'a, T> {
     }
 
     #[inline]
-    pub(crate) fn occ(&self) -> usize {
-        self.hdr.occ()
-    }
-
-    #[inline]
     pub fn dirty(&self) -> bool {
         self.hdr.dirty()
     }
@@ -264,7 +283,9 @@ impl<'a, T> RowRef<'a, T> {
 
     #[inline]
     pub fn kitty_virtual_placeholder(&self) -> bool {
-        self.hdr.flags().contains(RowFlags::KITTY_VIRTUAL_PLACEHOLDER)
+        self.hdr
+            .flags()
+            .contains(RowFlags::KITTY_VIRTUAL_PLACEHOLDER)
     }
 
     #[inline]
@@ -278,6 +299,15 @@ impl<'a, T> RowRef<'a, T> {
         T: GridSquare,
     {
         self.cells.iter().all(GridSquare::is_empty)
+    }
+}
+
+impl<T> Deref for RowRef<'_, T> {
+    type Target = RowHdr;
+
+    #[inline]
+    fn deref(&self) -> &RowHdr {
+        &self.hdr
     }
 }
 
@@ -378,16 +408,6 @@ impl<'a, T> RowMut<'a, T> {
         self.cells.is_empty()
     }
 
-    #[inline]
-    pub(crate) fn occ(&self) -> usize {
-        self.hdr.occ()
-    }
-
-    #[inline]
-    pub(crate) fn set_occ(&mut self, occ: usize) {
-        self.hdr.set_occ(occ);
-    }
-
     /// The row's header and a view of its cells, for what writes cells
     /// itself and keeps the header right.
     #[inline]
@@ -430,8 +450,8 @@ impl<'a, T> RowMut<'a, T> {
         let len = self.cells.len();
         debug_assert!(start <= end && end <= len);
         let occ = self.hdr.occ();
-        let lowers = blank.is_fill()
-            && (end == len || (end >= occ && self.cells[end] == blank));
+        let lowers =
+            blank.is_fill() && (end == len || (end >= occ && self.cells[end] == blank));
         let tail_was_blank = occ < len && self.cells[occ] == blank;
         self.cells[start..end].fill(blank);
         self.marks.clear_range(start, end);
@@ -553,6 +573,22 @@ pub(crate) fn ends_with_fill<T: GridSquare + Default + PartialEq>(cells: &[T]) -
     cells
         .last()
         .is_some_and(|cell| cell.is_fill() && *cell != T::default())
+}
+
+impl<T> Deref for RowMut<'_, T> {
+    type Target = RowHdr;
+
+    #[inline]
+    fn deref(&self) -> &RowHdr {
+        self.hdr
+    }
+}
+
+impl<T> DerefMut for RowMut<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut RowHdr {
+        self.hdr
+    }
 }
 
 impl<'a, T> IntoIterator for RowMut<'a, T> {

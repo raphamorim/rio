@@ -659,15 +659,15 @@ pub trait LineLength {
     fn line_length(&self) -> Column;
 }
 
-impl LineLength for Row<Square> {
+impl LineLength for [Square] {
     fn line_length(&self) -> Column {
         let mut length = Column(0);
 
-        if self[Column(self.len() - 1)].wrapline() {
+        if self[self.len() - 1].wrapline() {
             return Column(self.len());
         }
 
-        for (index, cell) in self[..].iter().rev().enumerate() {
+        for (index, cell) in self.iter().rev().enumerate() {
             if cell.c() != '\0' || cell.has_extras() || cell.has_grapheme() {
                 length = Column(self.len() - index);
                 break;
@@ -675,6 +675,18 @@ impl LineLength for Row<Square> {
         }
 
         length
+    }
+}
+
+impl LineLength for crate::crosswords::grid::view::RowRef<'_, Square> {
+    fn line_length(&self) -> Column {
+        self.cells().line_length()
+    }
+}
+
+impl LineLength for Row<Square> {
+    fn line_length(&self) -> Column {
+        self.inner.line_length()
     }
 }
 

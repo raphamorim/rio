@@ -9,10 +9,10 @@ use std::ops::{Index, IndexMut};
 use super::cells::{Cells, SlabCursor};
 use super::compress::{self, Block, HistoryMemory, BLOCK_ROWS};
 use super::row::RowHdr;
-use super::view::{RowMut, RowRef};
+use super::view::{RowCells, RowMut, RowRef};
 use super::{GridSquare, Row};
-use crate::crosswords::Column;
 use crate::crosswords::square::Square;
+use crate::crosswords::Column;
 use crate::crosswords::Line;
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
@@ -522,7 +522,20 @@ impl<T> Storage<T> {
     /// cells are read from its block).
     #[inline]
     pub fn row(&self, line: Line) -> RowRef<'_, T> {
-        self[line].as_ref()
+        self.row_at(line).as_ref()
+    }
+
+    /// Replace the row at `line` (tests).
+    #[cfg(test)]
+    pub(crate) fn set_row(&mut self, line: Line, row: Row<T>) {
+        let index = self.compute_index(line);
+        self.inner[index] = row;
+    }
+
+    /// The row at `line`, a compressed one read from its block.
+    #[inline]
+    pub(crate) fn row_at(&self, line: Line) -> &Row<T> {
+        self.inner[self.compute_index(line)].resolved()
     }
 
     /// The row's header, without touching its cells (a compressed row
@@ -544,36 +557,48 @@ impl<T: Clone> Storage<T> {
     /// The row to write; a compressed one is made plain first.
     #[inline]
     pub fn row_mut(&mut self, line: Line) -> RowMut<'_, T> {
-        self[line].as_mut()
+        self.row_at_mut(line).as_mut()
+    }
+
+    /// The row at `line` to change, a compressed one made plain first.
+    #[inline]
+    pub(crate) fn row_at_mut(&mut self, line: Line) -> &mut Row<T> {
+        let index = self.compute_index(line);
+        if self.inner[index].is_compressed() {
+            self.unpack_at(index);
+        }
+        &mut self.inner[index]
     }
 
     /// The cell to write: the row's header follows (`occ`, the dirty bit).
     #[inline]
     pub fn cell_mut(&mut self, line: Line, column: Column) -> &mut T {
-        &mut self[line][column]
+        &mut self.row_at_mut(line)[column]
     }
 }
 
 impl<T> Index<Line> for Storage<T> {
-    type Output = Row<T>;
+    type Output = RowCells<T>;
 
-    /// The row, a compressed one read from its block.
+    /// The row's cells, a compressed row read from its block.
     #[inline]
-    fn index(&self, index: Line) -> &Self::Output {
-        let index = self.compute_index(index);
-        self.inner[index].resolved()
+    fn index(&self, index: Line) -> &RowCells<T> {
+        RowCells::new(&self.row_at(index).inner)
     }
 }
 
 impl<T: Clone> IndexMut<Line> for Storage<T> {
-    /// The row to change, a compressed one made plain first.
+    /// The row's cells to change, a compressed row made plain first. The
+    /// header takes the whole row as written (`occ` the width, the dirty
+    /// bit): a write that keeps `occ` precise goes through [`Self::row_mut`]
+    /// or [`Self::cell_mut`].
     #[inline]
-    fn index_mut(&mut self, index: Line) -> &mut Self::Output {
-        let index = self.compute_index(index);
-        if self.inner[index].is_compressed() {
-            self.unpack_at(index);
-        }
-        &mut self.inner[index]
+    fn index_mut(&mut self, index: Line) -> &mut RowCells<T> {
+        let row = self.row_at_mut(index);
+        row.hdr.set_occ(row.inner.len());
+        row.hdr.or_fill_tail(true);
+        row.hdr.set_dirty(true);
+        RowCells::new_mut(&mut row.inner)
     }
 }
 
@@ -894,15 +919,15 @@ mod tests {
     fn indexing() {
         let mut storage = Storage::<char>::with_capacity(3, 1);
 
-        storage[Line(0)] = filled_row('0');
-        storage[Line(1)] = filled_row('1');
-        storage[Line(2)] = filled_row('2');
+        storage.set_row(Line(0), filled_row('0'));
+        storage.set_row(Line(1), filled_row('1'));
+        storage.set_row(Line(2), filled_row('2'));
 
         storage.zero += 1;
 
-        assert_eq!(storage[Line(0)], filled_row('2'));
-        assert_eq!(storage[Line(1)], filled_row('0'));
-        assert_eq!(storage[Line(2)], filled_row('1'));
+        assert_eq!(*storage.row_at(Line(0)), filled_row('2'));
+        assert_eq!(*storage.row_at(Line(1)), filled_row('0'));
+        assert_eq!(*storage.row_at(Line(2)), filled_row('1'));
     }
 
     #[test]

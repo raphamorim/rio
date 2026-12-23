@@ -536,7 +536,7 @@ impl<T: event::EventListener> Crosswords<T> {
                 Wide::LeadingSpacer => (pos.row + 1, 0),
                 _ => (pos.row, pos.col.0),
             };
-            out.extend_from_slice(self.grid[row].marks.get(col));
+            out.extend_from_slice(self.grid.row(row).marks().get(col));
         }
         if direction == Direction::Left {
             out.reverse();

@@ -17,10 +17,10 @@ use crate::crosswords::pos::Pos;
 use crate::crosswords::Cursor;
 use crate::crosswords::{Column, Line};
 use row::{Row, RowHdr};
-use view::{RowMut, RowRef};
 use std::cmp::{max, min};
 use std::ops::{Bound, Deref, Index, IndexMut, Range, RangeBounds};
 use storage::Storage;
+use view::{RowCells, RowMut, RowRef};
 
 #[derive(Debug, Copy, Clone)]
 pub enum Scroll {
@@ -769,7 +769,7 @@ impl Grid<Square> {
     pub fn cell_text(&self, pos: Pos) -> impl Iterator<Item = char> + '_ {
         let square = self[pos];
         let marks = if square.has_grapheme() {
-            self[pos.row].marks.get(pos.col.0)
+            self.row(pos.row).marks().get(pos.col.0)
         } else {
             &[]
         };
@@ -779,7 +779,7 @@ impl Grid<Square> {
     /// The zero-width marks attached to the cell at `pos`.
     pub fn marks_at(&self, pos: Pos) -> &[char] {
         if self[pos].has_grapheme() {
-            self[pos.row].marks.get(pos.col.0)
+            self.row(pos.row).marks().get(pos.col.0)
         } else {
             &[]
         }
@@ -904,17 +904,17 @@ impl Grid<Square> {
     /// style; their color travels inline in the cell itself. Snapshots
     /// carry these resolved values instead of ids, so id reuse by the
     /// sweep can never affect rows copied on earlier frames.
-    pub fn resolve_row_styles(&self, src: &Row<Square>, out: &mut Vec<Style>) {
+    pub fn resolve_row_styles(&self, src: RowRef<'_, Square>, out: &mut Vec<Style>) {
         out.clear();
         if !src.has_styles() {
-            out.resize(src.inner.len(), Style::default());
+            out.resize(src.len(), Style::default());
             return;
         }
         // One lookup per change of style id, one write per cell: a row
         // is a handful of runs, and the lookup costs more than the write.
         let mut last_id = None;
         let mut last_style = Style::default();
-        out.extend(src.inner.iter().map(|sq| {
+        out.extend(src.iter().map(|sq| {
             let id = sq.style_id_checked();
             if id != last_id {
                 last_id = id;
@@ -1130,17 +1130,17 @@ impl<T: Clone + Default> Grid<T> {
 }
 
 impl<T> Index<Line> for Grid<T> {
-    type Output = Row<T>;
+    type Output = RowCells<T>;
 
     #[inline]
-    fn index(&self, index: Line) -> &Row<T> {
+    fn index(&self, index: Line) -> &RowCells<T> {
         &self.raw[index]
     }
 }
 
 impl<T: Clone> IndexMut<Line> for Grid<T> {
     #[inline]
-    fn index_mut(&mut self, index: Line) -> &mut Row<T> {
+    fn index_mut(&mut self, index: Line) -> &mut RowCells<T> {
         &mut self.raw[index]
     }
 }
@@ -1150,14 +1150,14 @@ impl<T> Index<Pos> for Grid<T> {
 
     #[inline]
     fn index(&self, pos: Pos) -> &T {
-        &self[pos.row][pos.col]
+        &self.raw[pos.row][pos.col]
     }
 }
 
 impl<T: Clone> IndexMut<Pos> for Grid<T> {
     #[inline]
     fn index_mut(&mut self, pos: Pos) -> &mut T {
-        &mut self[pos.row][pos.col]
+        self.raw.cell_mut(pos.row, pos.col)
     }
 }
 
@@ -1332,12 +1332,12 @@ impl<'a, T> GridIterator<'a, T> {
         if pos.row.0 >= screen_lines || pos.row < self.grid.topmost_line() {
             return None;
         }
-        let row = &self.grid[pos.row];
+        let row = self.grid.row(pos.row);
         if pos.col.0 >= row.len() {
             return None;
         }
         Some(Indexed {
-            square: &row[pos.col],
+            square: &row.cells()[pos.col.0],
             pos,
         })
     }

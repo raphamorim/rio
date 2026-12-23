@@ -636,6 +636,19 @@ impl<T: Clone> Clone for Cells<T> {
     }
 }
 
+impl<T: Clone> Cells<T> {
+    /// `clone_from`, from a slice: reuses the buffer.
+    #[inline]
+    pub fn clone_from_slice_of(&mut self, source: &[T]) {
+        self.ensure(source.len());
+        let vec: &mut Vec<T> = &mut self.vec;
+        let (init, tail) = source.split_at(vec.len().min(source.len()));
+        vec.truncate(init.len());
+        vec.clone_from_slice(init);
+        vec.extend_from_slice(tail);
+    }
+}
+
 impl<T: PartialEq> PartialEq for Cells<T> {
     #[inline]
     fn eq(&self, other: &Self) -> bool {

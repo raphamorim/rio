@@ -824,7 +824,7 @@ mod tests {
         let offset = g.display_offset() as i32;
         for line in -offset..0 {
             let idx_row = &g[Line(line)];
-            assert!(!idx_row.inner.is_empty(), "line {line} on screen");
+            assert!(!idx_row.is_empty(), "line {line} on screen");
         }
         let m = a.term.history_memory();
         assert!(m.plain_rows >= 40, "{m:?}");
@@ -1376,7 +1376,7 @@ mod tests {
 
     #[test]
     fn a_writer_that_reads_the_terminal_keeps_what_it_read() {
-        use crate::crosswords::grid::row::Row;
+        use crate::crosswords::grid::view::RowCells;
         use crate::crosswords::square::Square;
         use std::io;
         // The caller's `io::Write`, run while a snapshot streams: it may
@@ -1384,7 +1384,7 @@ mod tests {
         struct Peek<'a> {
             t: &'a Crosswords<VoidListener>,
             line: Line,
-            kept: Option<&'a Row<Square>>,
+            kept: Option<&'a RowCells<Square>>,
         }
         impl io::Write for Peek<'_> {
             fn write(&mut self, b: &[u8]) -> io::Result<usize> {

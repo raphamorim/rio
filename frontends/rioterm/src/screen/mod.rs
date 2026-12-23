@@ -5082,7 +5082,9 @@ impl Screen<'_> {
                 }
                 let any = !dirty_lines.is_empty();
                 for line in dirty_lines {
-                    terminal.grid[rio_backend::crosswords::pos::Line(line)]
+                    terminal
+                        .grid
+                        .hdr_mut(rio_backend::crosswords::pos::Line(line))
                         .set_dirty(true);
                 }
                 drop(terminal);
