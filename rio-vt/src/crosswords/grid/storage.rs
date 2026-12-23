@@ -474,6 +474,9 @@ impl<T: Clone + Default> Storage<T> {
     /// which rewrites every row).
     pub fn decompress_all(&mut self) {
         self.resume = None;
+        // The spare rows past `len` go to the pool first (as `take_all`
+        // would do): decoding them would be wasted.
+        self.truncate();
         for row in &mut self.inner {
             row.unpack_into(&mut self.slabs);
         }

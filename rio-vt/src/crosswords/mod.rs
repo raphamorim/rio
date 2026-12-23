@@ -1846,7 +1846,8 @@ impl<U: EventListener> Crosswords<U> {
         }
         let offset = self.grid.display_offset() as i32;
         for y in start..end {
-            self.grid[Line(y as i32 - offset)].dirty = true;
+            // The stored bit: a compressed row stays compressed.
+            self.grid.raw.set_dirty(Line(y as i32 - offset), true);
             self.damage.damage_line(y);
         }
     }
