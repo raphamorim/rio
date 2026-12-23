@@ -28,9 +28,11 @@
 //! commands' `C` and `D` reach its host too (as commands that took no
 //! time).
 //!
-//! Not carried: palette changes (OSC 4/10/11; the client keeps its theme),
-//! the title stack, images, and a half-parsed escape sequence (that is the
-//! parser's, not the terminal's). Cells never written stay so: the
+//! Not carried: palette changes (OSC 4/10/11/12; the client keeps its
+//! theme) unless [`FormatOptions::palette`] asks for them,
+//! the title stack, images, and what is the parser's: a half-read escape
+//! sequence (`Processor::continuation`) and the character REP repeats
+//! (`Processor::preceding_char`). Cells never written stay so: the
 //! client's cursor steps over them, and a link around them stays one
 //! link. A tab's `\t` (kept where it started, so
 //! copying text gives the tab back) is written as a blank: written raw it
@@ -65,10 +67,14 @@ use crate::crosswords::grid::{Dimensions, Grid, GridSquare};
 use crate::crosswords::pos::{
     CharsetIndex, Charsets, Column, Line, Pos, StandardCharset,
 };
-use crate::crosswords::square::{ContentTag, Hyperlink, SemanticContent, Square, Wide};
+use crate::crosswords::square::{
+    ContentTag, ExtrasId, Hyperlink, SemanticContent, Square, Wide,
+};
 use crate::crosswords::style::{Style, StyleFlags, StyleId};
 use crate::crosswords::Mode;
 use crate::event::EventListener;
+use crate::grapheme_lut::{class_of, is_break_lut, start_state};
+use rio_unicode::grapheme::GraphemeClass;
 use std::fmt::Write as _;
 use std::io;
 
@@ -104,6 +110,11 @@ pub struct FormatOptions {
     /// and the primary screen under an active alt screen. Without it only
     /// the cursor's position and visibility are restored.
     pub state: bool,
+    /// `Vt`: the colors programs set (OSC 4 palette entries, OSC 10/11/12
+    /// foreground, background and cursor). Off in every preset: a client
+    /// keeps its own theme. A checkpoint (a terminal rebuilt in place of
+    /// this one, such as after a server restart) wants them.
+    pub palette: bool,
 }
 
 impl FormatOptions {
@@ -116,6 +127,7 @@ impl FormatOptions {
             unwrap: true,
             hyperlinks: false,
             state: false,
+            palette: false,
         }
     }
 
@@ -128,6 +140,7 @@ impl FormatOptions {
             unwrap: false,
             hyperlinks: false,
             state: false,
+            palette: false,
         }
     }
 
@@ -141,6 +154,7 @@ impl FormatOptions {
             unwrap: true,
             hyperlinks: true,
             state: true,
+            palette: false,
         }
     }
 
@@ -166,6 +180,11 @@ impl FormatOptions {
 
     pub fn with_state(mut self, on: bool) -> Self {
         self.state = on;
+        self
+    }
+
+    pub fn with_palette(mut self, on: bool) -> Self {
+        self.palette = on;
         self
     }
 }
@@ -244,6 +263,8 @@ struct Out<'w> {
     /// OSC 8 is written ([`FormatOptions::hyperlinks`]); without it every
     /// link is none.
     hyperlinks: bool,
+    /// Grapheme clustering (mode 2027) is on in the client.
+    clustering: bool,
     /// OSC 133 is written ([`FormatOptions::state`]): what each cell holds
     /// (prompt, input, output), the rows' prompt marks, and where commands
     /// started.
@@ -272,6 +293,7 @@ impl<'w> Out<'w> {
             style_id: None,
             link_id: None,
             hyperlinks: true,
+            clustering: true,
             semantic: false,
             content: SemanticContent::Output,
             clear_eol: false,
@@ -378,9 +400,12 @@ impl<'w> Out<'w> {
         }
     }
 
-    /// One of `grid`'s cells: its link, its style, then its text.
+    /// The cell of `grid` at `pos`, or a blank in its style and link where
+    /// the client can't make it ([`columns`]), which keeps the columns
+    /// where they are; how many the client's cursor moves.
     #[inline]
-    fn cell(&mut self, grid: &Grid<Square>, square: Square, pos: Pos) {
+    fn cell(&mut self, grid: &Grid<Square>, pos: Pos) -> usize {
+        let square = grid[pos];
         self.content(square.semantic_content());
         if self.hyperlinks {
             if square.has_hyperlink() {
@@ -408,15 +433,82 @@ impl<'w> Out<'w> {
             }
             self.style_id = id;
         }
-        if square.has_grapheme() {
-            // Combining marks live in the row's marks.
-            for c in grid.cell_text(pos) {
-                self.s.push(visible(c));
-            }
-        } else {
-            let c = square.c();
-            self.s.push(visible(c));
+        // What fits in a byte takes one column and joins nothing.
+        if square.c() <= '\u{ff}'
+            && square.wide() == Wide::Narrow
+            && !square.has_grapheme()
+        {
+            self.s.push(visible(square.c()));
+            return 1;
         }
+        let Some(columns) = columns(grid, pos) else {
+            self.s.push(' ');
+            return 1;
+        };
+        self.text(grid, pos);
+        columns
+    }
+
+    /// The characters of the cell at `pos`, each in the grapheme
+    /// clustering mode (2027) in which the client makes the same cell of
+    /// them: the first without clustering where it would join the cell
+    /// before, the others in the one that joins them to it and leaves it
+    /// as wide. That is the client's own, but for cells put next to each
+    /// other or made in the other mode.
+    fn text(&mut self, grid: &Grid<Square>, pos: Pos) {
+        let square = grid[pos];
+        let first = visible(square.c());
+        let mut on = self.clustering;
+        // (Without it only a character of no width joins, and no cell
+        // begins with one.)
+        if on && left_of(grid, pos).is_some_and(|at| Cluster::of(grid, at).joins(first)) {
+            on = self.switch_clustering(false);
+        }
+        self.s.push(first);
+        let mut cluster = Cluster::new(first);
+        let marks = grid.marks_at(pos);
+        let room = grid.columns() > 1;
+        let mut wide = is_wide_char(first);
+        for (i, &mark) in marks.iter().enumerate() {
+            // Wider than the cell only where VS15 narrows it after.
+            let may_widen = square.is_wide() || marks[i + 1..].contains(&VS15);
+            let best = [self.clustering, !self.clustering]
+                .into_iter()
+                .filter_map(|on| Some((on, cluster.wide_with(mark, on, wide)? && room)))
+                .filter(|&(_, wide)| !wide || may_widen)
+                .min_by_key(|&(_, wide)| wide != square.is_wide());
+            let Some((mode, now_wide)) = best else {
+                continue;
+            };
+            wide = now_wide;
+            if mode != on {
+                on = self.switch_clustering(mode);
+            }
+            self.s.push(mark);
+            cluster.add(mark);
+        }
+        if on != self.clustering {
+            self.switch_clustering(self.clustering);
+        }
+    }
+
+    fn switch_clustering(&mut self, on: bool) -> bool {
+        self.s
+            .push_str(if on { "\x1b[?2027h" } else { "\x1b[?2027l" });
+        on
+    }
+
+    /// The ids of the style and link the client has, for a run of output
+    /// cells in them. None where they aren't known, or its content is
+    /// a prompt's.
+    #[inline]
+    fn pen(&self) -> Option<(StyleId, Option<ExtrasId>)> {
+        let link = match &self.link {
+            Some(_) => Some(self.link_id?),
+            None => None,
+        };
+        let output = self.content == SemanticContent::Output;
+        Some((self.style_id.filter(|_| output)?, link))
     }
 
     fn style(&mut self, style: Style) {
@@ -467,38 +559,149 @@ impl<'w> Out<'w> {
     }
 }
 
-/// Whether `row[at]` is half of a wide character whose other half is gone:
-/// a spacer with no wide character before it, or a wide character with no
-/// spacer after it (the last column has no room for one).
-fn broken_half(row: &[Square], at: usize) -> bool {
-    let square = row[at];
-    if square.is_spacer() {
-        at == 0 || !row[at - 1].is_wide()
-    } else if square.is_wide() {
-        at + 1 >= row.len() || !row[at + 1].is_spacer()
-    } else {
-        false
+/// How many columns the client gives the cell at `pos`, written as it is:
+/// two for a wide character with its second half after it, also where the
+/// cell lost its own width. None for one it can't make: half of a pair
+/// that lost its other half (inserting or deleting characters can split
+/// one), the blank a wide character left where it didn't fit (it makes
+/// that itself), and a wide emoji VS15 made narrow in the last column,
+/// where the pair it starts as doesn't fit.
+#[inline]
+fn columns(grid: &Grid<Square>, pos: Pos) -> Option<usize> {
+    let row = &grid[pos.row][..];
+    let at = pos.col.0;
+    let pair = || (at + 1 < row.len() && row[at + 1].is_spacer()).then_some(2);
+    match row[at].wide() {
+        Wide::Wide => pair(),
+        Wide::Spacer | Wide::LeadingSpacer => None,
+        Wide::Narrow if narrowed(grid, pos) => (at + 1 < row.len()).then_some(1),
+        Wide::Narrow if is_wide_char(row[at].c()) => pair(),
+        Wide::Narrow => Some(1),
     }
 }
 
-/// Whether the client gets a wide character at `row[at]` from the rows
-/// written (see `write_rows`): a wide character with its second half
-/// after it, or a character it gives two columns in a narrow cell with an
-/// orphaned second half after it, which it then takes.
-fn written_wide(row: &[Square], at: usize) -> bool {
-    let square = row[at];
-    let next_spacer = at + 1 < row.len() && row[at + 1].is_spacer();
-    match square.wide() {
-        Wide::Wide => next_spacer,
-        Wide::Narrow => next_spacer && squeezed(square.c()),
-        _ => false,
-    }
+/// Whether the client makes the cell wide, over the next one, before VS15
+/// narrows it. (In one column nothing widens.)
+#[inline]
+fn narrowed(grid: &Grid<Square>, pos: Pos) -> bool {
+    let marks = grid.marks_at(pos);
+    marks.contains(&VS15)
+        && grid.columns() > 1
+        && (is_wide_char(grid[pos].c()) || marks.iter().any(|&m| is_wide_char(m)))
 }
 
 /// A character the client gives two columns.
-fn squeezed(c: char) -> bool {
+#[inline]
+fn is_wide_char(c: char) -> bool {
     c as u32 >= 0x80 && crate::codepoint_width::codepoint_width(c as u32) == Some(2)
 }
+
+/// The cell the client's cursor comes from as it writes the one at `pos`,
+/// which it joins a character to: the one before it, at the end of the
+/// row above where that one wraps.
+fn left_of(grid: &Grid<Square>, pos: Pos) -> Option<Pos> {
+    let (line, mut col) = if pos.col > 0 {
+        (pos.row, pos.col.0 - 1)
+    } else {
+        let last = grid.columns() - 1;
+        let above = pos.row - 1i32;
+        if above < grid.topmost_line() || !grid[above][Column(last)].wrapline() {
+            return None;
+        }
+        (above, last)
+    };
+    let row = &grid[line][..];
+    while col > 0 && (row[col].is_spacer() || row[col].is_leading_spacer()) {
+        col -= 1;
+    }
+    Some(Pos::new(line, Column(col)))
+}
+
+/// The grapheme cluster a client has in a cell, as it takes characters.
+#[derive(Clone, Copy)]
+struct Cluster {
+    first: char,
+    last: char,
+    /// Where the break rules are after `last`.
+    class: u8,
+    state: u8,
+}
+
+impl Cluster {
+    #[inline]
+    fn new(first: char) -> Self {
+        let class = class_of(first);
+        Self {
+            first,
+            last: first,
+            class,
+            state: start_state(class),
+        }
+    }
+
+    #[inline]
+    fn of(grid: &Grid<Square>, pos: Pos) -> Self {
+        let mut cluster = Self::new(visible(grid[pos].c()));
+        for &mark in grid.marks_at(pos) {
+            cluster.add(mark);
+        }
+        cluster
+    }
+
+    /// `first` and `marks`, where with clustering `on` or off they all join
+    /// in a cell that ends up `columns` wide, and is never wider.
+    #[inline]
+    fn whole(first: char, marks: &[char], on: bool, columns: usize) -> Option<Self> {
+        let mut cluster = Self::new(first);
+        let mut wide = is_wide_char(first);
+        for &mark in marks {
+            if wide && columns == 1 {
+                return None;
+            }
+            wide = cluster.wide_with(mark, on, wide)?;
+            cluster.add(mark);
+        }
+        (wide == (columns == 2)).then_some(cluster)
+    }
+
+    #[inline]
+    fn add(&mut self, c: char) {
+        let class = class_of(c);
+        is_break_lut(self.class, class, &mut self.state);
+        self.class = class;
+        self.last = c;
+    }
+
+    /// Whether `c` joins it, with clustering on.
+    #[inline]
+    fn joins(&self, c: char) -> bool {
+        c > '\u{ff}' && !is_break_lut(self.class, class_of(c), &mut self.state.clone())
+    }
+
+    /// Whether its cell, `wide` or not so far, is wide once `c` has come
+    /// with clustering `on` or off. None where `c` doesn't join it, or is
+    /// dropped.
+    fn wide_with(&self, c: char, on: bool, wide: bool) -> Option<bool> {
+        let no_width = crate::codepoint_width::codepoint_width(c as u32) == Some(0);
+        let selector = matches!(c, VS15 | VS16);
+        if !on {
+            let emoji = class_of(self.first) == GraphemeClass::ExtPic as u8;
+            return (no_width && (emoji || !selector)).then_some(wide);
+        }
+        if !self.joins(c) || selector && !super::vs_is_valid_base(self.last, c) {
+            return None;
+        }
+        Some(match c {
+            VS15 => false,
+            VS16 => true,
+            _ => wide || !no_width,
+        })
+    }
+}
+
+/// The variation selectors that make an emoji text, narrow, and back.
+const VS15: char = '\u{fe0e}';
+const VS16: char = '\u{fe0f}';
 
 /// What a cell's character is written as: a cell never written is a
 /// blank, and so is one holding a control character (the `\t` a tab
@@ -630,6 +833,8 @@ impl<U: EventListener> Crosswords<U> {
             return;
         }
         out.hyperlinks = opts.hyperlinks;
+        // (Without the state, the client's own: a fresh one's is on.)
+        out.clustering = !opts.state || self.mode.contains(Mode::GRAPHEME_CLUSTER);
         out.semantic = opts.state;
         // Reset, home, clear so the snapshot renders on a fresh client.
         // (ED 0 from the top, not ED 2: on the primary screen that scrolls
@@ -660,10 +865,14 @@ impl<U: EventListener> Crosswords<U> {
         }
         // Grapheme clustering decides how the rows' characters are split
         // into cells and how wide each is: set before them (the other
-        // modes come after, see `write_state`). Rows written while it was
-        // the other way are parsed as it is now.
+        // modes come after, see `write_state`). A cell made while it was
+        // the other way is written in that way (`Out::text`).
         if opts.state && !self.mode.contains(Mode::GRAPHEME_CLUSTER) {
             out.s.push_str("\x1b[?2027l");
+        }
+
+        if opts.palette {
+            self.write_palette(out);
         }
 
         let alt = opts.state && self.mode.contains(Mode::ALT_SCREEN);
@@ -711,16 +920,11 @@ impl<U: EventListener> Crosswords<U> {
         // the next row's first cell over itself to wrap again, and come
         // back through the saved cursor (entering the alt screen saves it
         // anew, so borrowing it costs nothing).
-        let rows = primary.screen_lines() as i32;
-        let row = at.row.0;
-        if primary.cursor.should_wrap
-            && row + 1 < rows
-            && primary[Line(row)][Column(primary.columns() - 1)].wrapline()
-        {
+        if primary.cursor.should_wrap {
             // (Restoring brings back the link open when saved.)
             let link = out.link.clone();
             out.s.push_str("\x1b7");
-            rewrap_cell(out, primary, row);
+            rewrap(out, primary, at.row.0);
             out.s.push_str("\x1b8");
             out.link = link;
             out.link_id = None;
@@ -763,16 +967,9 @@ impl<U: EventListener> Crosswords<U> {
     /// back the cursor entering saved, the home position).
     fn write_alt_state(&self, out: &mut Out) {
         let alt = &self.inactive_grid;
-        let saved = &alt.saved_cursor;
-        let saved_link = cell_link(alt, &saved.template);
         let keyboard = self.inactive_keyboard_mode_idx != 0
             || self.inactive_keyboard_mode_stack.iter().any(|&f| f != 0);
-        let cursor = saved.pos != Pos::default()
-            || saved.pending_style != Style::default()
-            || saved_link.is_some()
-            || line_drawing(&saved.charsets).next().is_some()
-            || saved.should_wrap
-            || alt.saved_origin;
+        let cursor = has_saved_cursor(alt);
         if !keyboard && !cursor {
             return;
         }
@@ -788,15 +985,7 @@ impl<U: EventListener> Crosswords<U> {
             self.inactive_keyboard_mode_idx,
         );
         if cursor {
-            if alt.saved_origin {
-                out.s.push_str("\x1b[?6h");
-            }
-            let at = (saved.pos.row.0, saved.pos.col.0);
-            self.place_cursor(out, alt, at, 0, saved.should_wrap);
-            self.save_cursor(out, saved, saved_link);
-            if alt.saved_origin {
-                out.s.push_str("\x1b[?6l");
-            }
+            self.write_saved_cursor(out, alt);
         }
         out.s.push_str("\x1b[?1049l");
         (out.style, out.style_id) = (style, None);
@@ -887,158 +1076,7 @@ impl<U: EventListener> Crosswords<U> {
             let continues = wrapped;
             wrapped = wraps;
             if let Some(end) = end {
-                // The client wrapped onto this row at its first character,
-                // and a wrap at the bottom scrolls in a row filled with the
-                // pen of the moment, which no reset before a line break can
-                // spare: where that pen shows on a blank, the cells never
-                // written are blanked again.
-                let first = if row[Column(0)].is_spacer() { 1 } else { 0 };
-                let filled =
-                    continues && grid.style_of(&row[Column(first)]).renders_on_blank();
-                let cells = &row[..][..=end];
-                let mut col = 0;
-                while col < cells.len() {
-                    if col > 0 {
-                        out.p_kind = mark;
-                    }
-                    // Most cells are ASCII in the style already written,
-                    // with no link to close: copy the run of them as bytes.
-                    // With a link open, ones in that link (by its id).
-                    let link = match (&out.link, out.link_id) {
-                        (None, _) => Some(None),
-                        (Some(_), Some(id)) => Some(Some(id)),
-                        (Some(_), None) => None,
-                    };
-                    // (Such a run holds output only.)
-                    let output = out.content == SemanticContent::Output;
-                    if let (Some(id), Some(link), true) = (out.style_id, link, output) {
-                        let run = ascii_run(&mut out.s, &cells[col..], id, link);
-                        col += run;
-                        if col == cells.len() {
-                            break;
-                        }
-                        if col > 0 {
-                            out.p_kind = mark;
-                        }
-                    }
-                    let square = cells[col];
-                    let at = col;
-                    // A run of cells never written, with something after
-                    // it, is stepped over (CUF): written as blanks it
-                    // would be written cells, and close the link open
-                    // around it. First on a row the client wraps onto,
-                    // one blank wraps it; that one, or the run on a row
-                    // the client filled with its pen, is erased (in no
-                    // style).
-                    if square.is_default() {
-                        let n =
-                            cells[col..].iter().take_while(|s| s.is_default()).count();
-                        if col + n < cells.len() {
-                            let wraps_here = continues && at == 0;
-                            if wraps_here || filled {
-                                if out.style.renders_on_blank() {
-                                    out.s.push_str("\x1b[0m");
-                                    out.style = Style::default();
-                                    out.style_id = None;
-                                }
-                                if wraps_here {
-                                    // (Under prompt content the wrap
-                                    // would mark this row.)
-                                    out.content(SemanticContent::Output);
-                                    out.s.push_str(" \x08");
-                                }
-                                let _ = write!(out.s, "\x1b[{n}X");
-                            }
-                            if n == 1 {
-                                out.s.push_str("\x1b[C");
-                            } else {
-                                let _ = write!(out.s, "\x1b[{n}C");
-                            }
-                            col += n;
-                            continue;
-                        }
-                    }
-                    col += 1;
-                    // Wide characters, by the cell's half. The client makes
-                    // a pair's second half itself, and the blank a wide
-                    // character leaves where it didn't fit when one starts
-                    // the next row. What it can't make is written as a
-                    // blank in the cell's style, which keeps the columns
-                    // where they are: half of a pair that lost its other
-                    // half (inserting or deleting characters can split
-                    // one), that blank where no wide character follows
-                    // (overwritten since), and a character it gives two
-                    // columns in a narrow cell, unless the cell after it
-                    // is the orphaned half it then takes.
-                    let blank = match square.wide() {
-                        Wide::Narrow => {
-                            if squeezed(square.c()) {
-                                let orphan_next =
-                                    at + 1 < cols && row[Column(at + 1)].is_spacer();
-                                if orphan_next && at + 1 < cells.len() {
-                                    col += 1;
-                                }
-                                !orphan_next
-                            } else {
-                                false
-                            }
-                        }
-                        Wide::Wide => !(at + 1 < cols && row[Column(at + 1)].is_spacer()),
-                        Wide::Spacer => {
-                            if at > 0 && row[Column(at - 1)].is_wide() {
-                                continue;
-                            }
-                            true
-                        }
-                        // Only a wide character the next row is written
-                        // starting with wraps and leaves it.
-                        Wide::LeadingSpacer => {
-                            if line + 1 < rows
-                                && written_wide(&grid[Line(line + 1)][..], 0)
-                            {
-                                continue;
-                            }
-                            true
-                        }
-                    };
-                    // Prompt content first on a row the client wraps onto
-                    // from one with no mark: a `P` before the wrap would
-                    // mark that one, so once the cell has wrapped it, the
-                    // `P` and the cell again. (Not a wide character, whose
-                    // rewrite takes the blank it left above.)
-                    let again = continues
-                        && at == 0
-                        && !square.is_wide()
-                        && out.semantic
-                        && out.p_kind == SemanticPrompt::None
-                        && mark != SemanticPrompt::None
-                        && square.semantic_content() == SemanticContent::Prompt;
-                    if blank {
-                        out.content(square.semantic_content());
-                        out.link(cell_link(grid, &square));
-                        out.style(grid.style_of(&square));
-                        out.s.push(' ');
-                    } else {
-                        let pos = Pos::new(Line(line), Column(at));
-                        out.cell(grid, square, pos);
-                    }
-                    if again {
-                        out.p_kind = mark;
-                        out.mark(mark);
-                        out.s.push('\r');
-                        col = 0;
-                    }
-                }
-                // Where the client filled this row with its pen (above),
-                // blank the trimmed rest of it again.
-                // (Not where the client's cursor already waits to wrap, as
-                // after a wide character that ends the row: EL would erase
-                // its second half.)
-                let reached = end + if written_wide(&row[..], end) { 2 } else { 1 };
-                if filled && reached < cols {
-                    out.plain();
-                    out.s.push_str("\x1b[K");
-                }
+                write_cells(out, grid, line, end, continues);
             }
             // Its prompt mark (OSC 133), now that the client's cursor is on
             // it, whatever a line feed or wrap under prompt content made
@@ -1058,9 +1096,7 @@ impl<U: EventListener> Crosswords<U> {
                 // fills with the pen: go plain first if it would show on a
                 // blank (a background, inverse, an underline, a strikeout).
                 if out.style.renders_on_blank() {
-                    out.s.push_str("\x1b[0m");
-                    out.style = Style::default();
-                    out.style_id = None;
+                    out.unstyled();
                 }
                 out.line_feed(grid[Line(line + 1)].semantic_prompt);
                 out.s.push_str("\r\n");
@@ -1089,48 +1125,57 @@ impl<U: EventListener> Crosswords<U> {
             // Under a wide character the cursor is on its second column.
             let pair = line[col].is_spacer() && col > 0 && line[col - 1].is_wide();
             let at = if pair { col - 1 } else { col };
-            let square = &line[at];
             let _ = write!(out.s, "\x1b[{to};{}H", at + 1);
             out.p_kind = grid[Line(row)].semantic_prompt;
-            out.content(square.semantic_content());
-            out.link(cell_link(grid, square));
-            out.style(grid.style_of(square));
-            // Written as the rows wrote it: half of a split pair, or a
-            // double-width character in a narrow cell, is a blank (here at
-            // the row's end it would wrap).
-            let squeezed = !square.is_wide()
-                && crate::codepoint_width::codepoint_width(square.c() as u32) == Some(2);
-            if broken_half(line, at) || squeezed {
-                out.s.push(' ');
-            } else {
-                for c in grid.cell_text(Pos::new(Line(row), Column(at))) {
-                    out.s.push(visible(c));
-                }
-            }
+            out.cell(grid, Pos::new(Line(row), Column(at)));
             out.unstyled();
         } else {
             let _ = write!(out.s, "\x1b[{to};{}H", col + 1);
         }
     }
 
-    /// DECSC with `saved`'s pen, link and charsets, at the client's
-    /// cursor; then back to a plain pen and ASCII.
-    fn save_cursor(
-        &self,
-        out: &mut Out,
-        saved: &crate::crosswords::pos::Cursor<Square>,
-        link: Option<Hyperlink>,
-    ) {
-        out.style(saved.pending_style);
-        out.link(link);
-        for (_, intro) in line_drawing(&saved.charsets) {
-            let _ = write!(out.s, "\x1b{intro}0");
+    /// `grid`'s saved cursor (DECSC): its position, pending wrap and origin
+    /// mode, pen, link and charsets.
+    fn write_saved_cursor(&self, out: &mut Out, grid: &Grid<Square>) {
+        let saved = &grid.saved_cursor;
+        if grid.saved_origin {
+            out.s.push_str("\x1b[?6h");
         }
-        out.s.push_str("\x1b7");
-        for (_, intro) in line_drawing(&saved.charsets) {
-            let _ = write!(out.s, "\x1b{intro}B");
+        // (No region is set, so the row is the screen's in origin mode too.)
+        let at = (saved.pos.row.0, saved.pos.col.0);
+        self.place_cursor(out, grid, at, 0, saved.should_wrap);
+        save_cursor(out, grid);
+        if saved.should_wrap {
+            rewrap(out, grid, at.0.clamp(0, grid.screen_lines() as i32 - 1));
         }
-        out.unstyled();
+        if grid.saved_origin {
+            out.s.push_str("\x1b[?6l");
+        }
+    }
+
+    /// The colors programs set: OSC 4 for palette entries, OSC 10/11/12
+    /// for the foreground, background and cursor colors.
+    fn write_palette(&self, out: &mut Out) {
+        use crate::config::colors::{ColorRgb, NamedColor};
+        let dynamic = [
+            (NamedColor::Foreground, 10),
+            (NamedColor::Background, 11),
+            (NamedColor::Cursor, 12),
+        ];
+        let entries = (0..256)
+            .map(|i| (i, None))
+            .chain(dynamic.map(|(c, n)| (c as usize, Some(n))));
+        for (index, osc) in entries {
+            let Some(arr) = self.colors[index] else {
+                continue;
+            };
+            let c = ColorRgb::from_color_arr(arr);
+            let _ = match osc {
+                None => write!(out.s, "\x1b]4;{index};"),
+                Some(n) => write!(out.s, "\x1b]{n};"),
+            };
+            let _ = write!(out.s, "rgb:{:02x}/{:02x}/{:02x}\x1b\\", c.r, c.g, c.b);
+        }
     }
 
     /// The current screen's state, after its rows.
@@ -1148,29 +1193,13 @@ impl<U: EventListener> Crosswords<U> {
             }
         }
 
-        // A pending wrap is restored by writing the cell under the cursor
-        // again, which clears the row's soft wrap (writing a cell does);
-        // writing the next row's first cell over itself wraps it again.
-        // Not on a scroll region's bottom row once the region is set
-        // (`region_set`), where that would scroll.
+        // The saved cursor (DECSC), before the scroll region and origin
+        // mode are set, so its position is the screen's. Where it is the
+        // cursor itself, with a pending wrap on a row that wraps (what
+        // restoring it leaves), it's saved with the cursor below: the
+        // re-wrap moves the cursor, and restoring the saved one is what
+        // brings it back.
         let region = &self.scroll_region;
-        let rewrap = |out: &mut Out, row: i32, region_set: bool| {
-            let wraps = row >= 0
-                && row + 1 < rows as i32
-                && !(region_set && row + 1 == region.end.0)
-                && grid[Line(row)][Column(cols - 1)].wrapline();
-            if wraps {
-                rewrap_cell(out, grid, row);
-            }
-        };
-
-        // The saved cursor (DECSC): its position (and pending wrap), pen
-        // (open link included) and charsets. Saved before the scroll region
-        // and origin mode are set, so its position is the screen's. Where
-        // it is the cursor itself, with a pending wrap on a row that wraps
-        // (what restoring it leaves), it's saved with the cursor below:
-        // the re-wrap moves the cursor, and restoring the saved one is
-        // what brings it back.
         let saved = &grid.saved_cursor;
         let saved_link = cell_link(grid, &saved.template);
         let cursor = &grid.cursor;
@@ -1185,34 +1214,21 @@ impl<U: EventListener> Crosswords<U> {
             && saved.should_wrap
             && saved.pos == cursor.pos
             && grid.saved_origin == origin;
-        if !together
-            && (saved.pos != Pos::default()
-                || saved.pending_style != Style::default()
-                || saved_link.is_some()
-                || line_drawing(&saved.charsets).next().is_some()
-                || saved.should_wrap
-                || grid.saved_origin)
-        {
-            // DECSC saves the whole cursor, a pending wrap and origin mode
-            // too. No region is set yet, so with origin mode on the
-            // cursor's row is still the screen's.
-            if grid.saved_origin {
+        if !together && has_saved_cursor(grid) {
+            self.write_saved_cursor(out, grid);
+        }
+
+        // The cursor and the saved one together: placed and saved, the
+        // row wrapped again (which moves the cursor), and restored once
+        // the region is set. Restoring brings back origin mode too.
+        if together {
+            if origin {
                 out.s.push_str("\x1b[?6h");
             }
-            self.place_cursor(
-                out,
-                grid,
-                (saved.pos.row.0, saved.pos.col.0),
-                0,
-                saved.should_wrap,
-            );
-            self.save_cursor(out, saved, saved_link.clone());
-            if saved.should_wrap {
-                rewrap(out, saved.pos.row.0.clamp(0, rows as i32 - 1), false);
-            }
-            if grid.saved_origin {
-                out.s.push_str("\x1b[?6l");
-            }
+            let at = (cursor.pos.row.0, cursor.pos.col.0);
+            self.place_cursor(out, grid, at, 0, true);
+            save_cursor(out, grid);
+            rewrap(out, grid, cursor.pos.row.0);
         }
 
         // The scroll region (setting it homes the cursor), then origin
@@ -1228,7 +1244,7 @@ impl<U: EventListener> Crosswords<U> {
             }
             let _ = write!(out.s, "\x1b[{top};{bottom}r");
         }
-        if origin {
+        if origin && !together {
             out.s.push_str("\x1b[?6h");
         }
         // A pending wrap on a row that wraps: rewriting the cell under the
@@ -1262,6 +1278,7 @@ impl<U: EventListener> Crosswords<U> {
             None
         };
         match via {
+            _ if together => {}
             Some((next_to, mv)) => {
                 let at = (next_to, cursor.pos.col.0);
                 self.place_cursor(out, grid, at, offset, true);
@@ -1275,8 +1292,6 @@ impl<U: EventListener> Crosswords<U> {
             }
         }
         if together {
-            self.save_cursor(out, saved, saved_link.clone());
-            rewrap(out, cursor.pos.row.0, true);
             out.s.push_str("\x1b8");
             // Restoring brought back the saved pen and charsets: the
             // cursor's own are set below, from ASCII.
@@ -1408,40 +1423,31 @@ impl<U: EventListener> Crosswords<U> {
     }
 }
 
-/// With the client's cursor waiting to wrap at the end of `grid`'s row
-/// `row`, write the next row's first cell, which wraps that row again
-/// (rewriting a row's last cell clears its wrap): erased again where it
-/// was never written, and its row's prompt mark set again where the wrap,
-/// under prompt content, made it a continuation.
-fn rewrap_cell(out: &mut Out, grid: &Grid<Square>, row: i32) {
-    let next = Pos::new(Line(row + 1), Column(0));
-    let square = grid[next];
-    let mark = grid[next.row].semantic_prompt;
-    out.p_kind = match mark {
-        SemanticPrompt::None => SemanticPrompt::None,
-        _ => grid[Line(row)].semantic_prompt,
-    };
-    out.cell(grid, square, next);
+/// Whether `grid`'s saved cursor isn't as a fresh terminal's.
+fn has_saved_cursor(grid: &Grid<Square>) -> bool {
+    let saved = &grid.saved_cursor;
+    saved.pos != Pos::default()
+        || saved.pending_style != Style::default()
+        || cell_link(grid, &saved.template).is_some()
+        || line_drawing(&saved.charsets).next().is_some()
+        || saved.should_wrap
+        || grid.saved_origin
+}
+
+/// DECSC with the pen, link and charsets of `grid`'s saved cursor, at the
+/// client's; then back to a plain pen and ASCII.
+fn save_cursor(out: &mut Out, grid: &Grid<Square>) {
+    let saved = &grid.saved_cursor;
+    out.style(saved.pending_style);
+    out.link(cell_link(grid, &saved.template));
+    for (_, intro) in line_drawing(&saved.charsets) {
+        let _ = write!(out.s, "\x1b{intro}0");
+    }
+    out.s.push_str("\x1b7");
+    for (_, intro) in line_drawing(&saved.charsets) {
+        let _ = write!(out.s, "\x1b{intro}B");
+    }
     out.unstyled();
-    if square.is_empty() {
-        out.s.push_str("\x08\x1b[X");
-    }
-    // Prompt content under a row with no mark: the `P` once the cell has
-    // wrapped, and the cell again (as the rows have it).
-    let again = out.semantic
-        && out.p_kind == SemanticPrompt::None
-        && mark != SemanticPrompt::None
-        && !square.is_wide()
-        && square.semantic_content() == SemanticContent::Prompt;
-    out.p_kind = mark;
-    if out.content == SemanticContent::Prompt || again {
-        out.mark(mark);
-    }
-    if again {
-        out.s.push('\r');
-        out.cell(grid, square, next);
-        out.unstyled();
-    }
 }
 
 /// A shell's prompt seen on `grid` at some point (which says commands'
@@ -1545,19 +1551,18 @@ fn percent_encode_path(out: &mut String, path: &str) {
     }
 }
 
-/// Write the leading cells of `cells` that are ASCII in style `style`
-/// (see [`Square::ascii_in_style`]) as their bytes; how many there were.
-/// Into the buffer's spare room, with one capacity check for the run.
+/// Write the leading cells of `cells` that are ASCII in the style and link
+/// the client has (see [`Square::ascii_in`]) as their bytes, as most cells
+/// are; how many there were. Into the buffer's spare room, with one
+/// capacity check for the run.
 #[inline]
-fn ascii_run(
-    out: &mut String,
-    cells: &[Square],
-    style: StyleId,
-    link: Option<u16>,
-) -> usize {
-    // SAFETY: only ASCII bytes are written, so `out` stays UTF-8; `set_len`
-    // covers exactly the bytes written into the reserved spare room.
-    let v = unsafe { out.as_mut_vec() };
+fn ascii_run(out: &mut Out, cells: &[Square]) -> usize {
+    let Some((style, link)) = out.pen() else {
+        return 0;
+    };
+    // SAFETY: only ASCII bytes are written, so the output stays UTF-8;
+    // `set_len` covers exactly the bytes written into the reserved room.
+    let v = unsafe { out.s.as_mut_vec() };
     v.reserve(cells.len());
     let spare = v.spare_capacity_mut();
     let mut n = 0;
@@ -1576,6 +1581,52 @@ fn ascii_run(
     }
     unsafe { v.set_len(v.len() + n) };
     n
+}
+
+/// [`ascii_run`] for any characters, marks and all: the cells of `grid`
+/// from `pos` up to column `end` that the client makes as they are, in the
+/// clustering mode it's in; how many columns. The run ends at one that
+/// takes more care ([`Out::cell`]). Each is only checked against the one
+/// before it, kept as the run goes.
+fn text_run(out: &mut Out, grid: &Grid<Square>, pos: Pos, end: usize) -> usize {
+    let Some((style, link)) = out.pen() else {
+        return 0;
+    };
+    let row = &grid[pos.row];
+    let cells = &row[..][..=end];
+    let from = pos.col.0;
+    if !cells[from].is_text_in(style, link) {
+        return 0;
+    }
+    let mut left = left_of(grid, pos).map(|at| Cluster::of(grid, at));
+    let mut col = from;
+    while let Some(&square) = cells.get(col) {
+        if square.is_default() || !square.is_text_in(style, link) {
+            break;
+        }
+        let columns = match square.wide() {
+            Wide::Narrow => 1,
+            Wide::Wide if cells.get(col + 1).is_some_and(|s| s.is_spacer()) => 2,
+            _ => break,
+        };
+        let first = visible(square.c());
+        if out.clustering && left.is_some_and(|left| left.joins(first)) {
+            break;
+        }
+        let marks = if square.has_grapheme() {
+            row.marks.get(col)
+        } else {
+            &[]
+        };
+        let Some(cluster) = Cluster::whole(first, marks, out.clustering, columns) else {
+            break;
+        };
+        out.s.push(first);
+        out.s.extend(marks);
+        left = Some(cluster);
+        col += columns;
+    }
+    col - from
 }
 
 /// Plain text's [`ascii_run`]: the leading cells of `cells` that are ASCII
@@ -1647,7 +1698,168 @@ fn row_last_col(
             || (links && square.has_hyperlink())
             || (semantic && square.semantic_content() != SemanticContent::Output)
             || grid.style_of(square).renders_on_blank()
+            || square.has_grapheme()
     })
+}
+
+/// The cells of `grid`'s row `line` up to `end`, from the row's start; with
+/// `continues`, the client wraps onto the row at the first one.
+fn write_cells(
+    out: &mut Out,
+    grid: &Grid<Square>,
+    line: i32,
+    end: usize,
+    continues: bool,
+) {
+    let row = &grid[Line(line)];
+    let mark = row.semantic_prompt;
+    let cells = &row[..][..=end];
+    // A wrap at the bottom scrolls in a row filled with the pen of the
+    // moment, which no reset before a line break can spare: where that pen
+    // shows on a blank, the cells never written are blanked again.
+    let first = if cells[0].is_spacer() { 1 } else { 0 };
+    let filled = continues && grid.style_of(&row[Column(first)]).renders_on_blank();
+    let mut col = 0;
+    while col < cells.len() {
+        if col > 0 {
+            out.p_kind = mark;
+        }
+        let run = ascii_run(out, &cells[col..]);
+        if run > 0 {
+            col += run;
+            continue;
+        }
+        // A run of cells never written, with something after it, is
+        // stepped over (CUF): written as blanks it would be written cells,
+        // and close the link open around it.
+        if cells[col].is_default() {
+            let n = cells[col..].iter().take_while(|s| s.is_default()).count();
+            if col + n < cells.len() {
+                step_over(out, n, continues && col == 0, filled);
+                col += n;
+                continue;
+            }
+        }
+        // The blank a wide character left where it didn't fit: the client
+        // makes it, where one still starts the next row.
+        if cells[col].is_leading_spacer()
+            && line + 1 < grid.screen_lines() as i32
+            && columns(grid, Pos::new(Line(line + 1), Column(0))) == Some(2)
+        {
+            col += 1;
+            continue;
+        }
+        if continues && col == 0 {
+            col = wrap_onto(out, grid, line);
+            continue;
+        }
+        let pos = Pos::new(Line(line), Column(col));
+        // (Plain ASCII the run above turned down is in another style,
+        // which this one turns down too.)
+        let run = if cells[col].ascii().is_some() {
+            0
+        } else {
+            text_run(out, grid, pos, end)
+        };
+        col += if run > 0 { run } else { out.cell(grid, pos) };
+    }
+    // Where the client filled this row with its pen (above), blank the
+    // trimmed rest of it again. (Not where its cursor already waits to
+    // wrap: EL would erase the last cell in some clients.)
+    if filled && col < grid.columns() {
+        out.plain();
+        out.s.push_str("\x1b[K");
+    }
+}
+
+/// Move the client's cursor past `n` cells never written. With `wraps`,
+/// it waits to wrap onto them: one blank does, erased again; so are cells
+/// it `filled` with its pen (in no style).
+fn step_over(out: &mut Out, n: usize, wraps: bool, filled: bool) {
+    if wraps || filled {
+        if out.style.renders_on_blank() {
+            out.unstyled();
+        }
+        if wraps {
+            // (Under prompt content the wrap would mark this row.)
+            out.content(SemanticContent::Output);
+            out.s.push_str(" \x08");
+        }
+        let _ = write!(out.s, "\x1b[{n}X");
+    }
+    if n == 1 {
+        out.s.push_str("\x1b[C");
+    } else {
+        let _ = write!(out.s, "\x1b[{n}C");
+    }
+}
+
+/// The first cell of `grid`'s row `line`, with the client waiting to wrap
+/// at the end of the row above; how many columns its cursor moves.
+fn wrap_onto(out: &mut Out, grid: &Grid<Square>, line: i32) -> usize {
+    let pos = Pos::new(Line(line), Column(0));
+    let mark = grid[pos.row].semantic_prompt;
+    let square = grid[pos];
+    // A `P` before the wrap marks the row above: there it has none to set
+    // prompt content with, so once the cell has wrapped the client, the
+    // `P` and the cell again. (Not a wide character, whose rewrite takes
+    // the blank it left above.)
+    let again = out.semantic
+        && out.p_kind == SemanticPrompt::None
+        && mark != SemanticPrompt::None
+        && !square.is_wide()
+        && square.semantic_content() == SemanticContent::Prompt;
+    let columns = out.cell(grid, pos);
+    if again {
+        out.p_kind = mark;
+        out.mark(mark);
+        out.s.push('\r');
+        out.cell(grid, pos);
+    }
+    columns
+}
+
+/// With the client waiting to wrap at the end of `grid`'s row `row`, which
+/// wraps, write the next row's first cell over itself: that sets the
+/// row's soft wrap, which writing its last cell again cleared. Where that
+/// cell is its own row's last too (one column, a wide character in two),
+/// it cleared that row's: on down the rows that wrap.
+fn rewrap(out: &mut Out, grid: &Grid<Square>, mut row: i32) {
+    let cols = grid.columns();
+    while row >= 0
+        && row + 1 < grid.screen_lines() as i32
+        && grid[Line(row)][Column(cols - 1)].wrapline()
+    {
+        let mark = grid[Line(row + 1)].semantic_prompt;
+        out.p_kind = match mark {
+            SemanticPrompt::None => SemanticPrompt::None,
+            _ => grid[Line(row)].semantic_prompt,
+        };
+        let cells = &grid[Line(row + 1)][..];
+        let mut written = wrap_onto(out, grid, row + 1);
+        out.unstyled();
+        // Erased again where it was never written.
+        if cells[0].is_empty() {
+            out.s.push_str("\x08\x1b[X");
+        }
+        // Its row's mark, where the wrap under prompt content made it a
+        // continuation.
+        out.p_kind = mark;
+        if out.content == SemanticContent::Prompt {
+            out.mark(mark);
+        }
+        // Where it was a pair at first, that took the cell after it: that
+        // one over itself too.
+        let first = Pos::new(Line(row + 1), Column(0));
+        if written == 1 && narrowed(grid, first) && !cells[1].is_default() {
+            written += out.cell(grid, Pos::new(Line(row + 1), Column(1)));
+        }
+        if written < cols {
+            break;
+        }
+        row += 1;
+    }
+    out.plain();
 }
 
 /// Write the SGR sequence for `style` directly into `out`, starting with `0`
@@ -2166,6 +2378,613 @@ mod snapshot_tests {
         );
     }
 
+    /// Every cell on the screen: its text and whether it is a wide
+    /// character's first half or second.
+    fn screen_cells(t: &T) -> Vec<(String, Wide)> {
+        let g = &t.term.grid;
+        (0..g.screen_lines() as i32)
+            .flat_map(|l| (0..g.columns()).map(move |c| Pos::new(Line(l), Column(c))))
+            .map(|pos| (g.cell_text(pos).collect(), g[pos].wide()))
+            .collect()
+    }
+
+    /// With grapheme clustering, VS15 makes a wide emoji one column: the
+    /// copy writes it as text, and narrows it the same, without losing
+    /// the cell its pair took for a moment (here a row the cursor waits
+    /// to wrap onto, written over itself).
+    #[test]
+    fn a_wide_emoji_narrowed_by_vs15() {
+        for (cols, input) in [
+            (10, "\u{231a}\u{fe0e}x"),
+            (10, "ab\u{231a}\u{fe0e}\u{231a}\u{fe0e}cd"),
+            (5, "abcde\x1b7\u{231a}\u{fe0e}x\x1b8"),
+            (5, "abcde\u{231a}\u{fe0e}x\x1b[1;5H\x1b[?7l\x1b[?7h\x1b[5G"),
+        ] {
+            let mut a = T::new(cols, 3);
+            a.feed(input.as_bytes());
+            let mut b = a.copy();
+            assert_eq!(screen_cells(&a), screen_cells(&b), "{input:?}");
+            assert_same(&a, &b);
+            same(&mut a, &mut b, b"yz");
+        }
+    }
+
+    /// Pushed to the last column (ICH), a narrowed emoji has no way to be
+    /// written there (its pair doesn't fit): a blank keeps the columns.
+    #[test]
+    fn a_wide_emoji_narrowed_by_vs15_in_the_last_column() {
+        let mut a = T::new(10, 3);
+        a.feed("ab\x1b[1;9H\u{231a}\u{fe0e}\x1b[1;1H\x1b[@".as_bytes());
+        assert_eq!(a.term.grid[Line(0)][Column(9)].c(), '\u{231a}');
+        let b = a.copy();
+        let (ca, cb) = (screen_cells(&a), screen_cells(&b));
+        assert_eq!(ca[..9], cb[..9]);
+        assert_eq!(cb[9], (" ".to_owned(), Wide::Narrow));
+        assert_eq!(ca[10..], cb[10..]);
+    }
+
+    /// Made in one column, where nothing widens, a cluster VS16 makes wide
+    /// stays narrow when the terminal grows: written without clustering,
+    /// which keeps it so.
+    #[test]
+    fn a_cluster_kept_narrow_by_one_column_after_a_resize() {
+        let mut a = T::new(1, 3);
+        a.feed("\u{2764}\u{fe0f}".as_bytes());
+        a.term.resize(CrosswordsSize::new(10, 3));
+        let b = a.copy();
+        assert_eq!(screen_cells(&a), screen_cells(&b));
+    }
+
+    #[test]
+    fn the_palette_comes_along_when_asked() {
+        let mut a = T::new(20, 4);
+        a.feed(
+            b"\x1b]4;1;rgb:c8/0a/0a\x1b\\\x1b]4;200;#123456\x07\
+              \x1b]10;rgb:ee/dd/cc\x07\x1b]11;#010203\x07\x1b]12;rgb:ff/80/00\x07x",
+        );
+        // Not in a client's snapshot: the client keeps its theme.
+        let plain = String::from_utf8(a.term.snapshot_formatted()).unwrap();
+        assert!(
+            !plain.contains("\x1b]4;") && !plain.contains("\x1b]1"),
+            "{plain:?}"
+        );
+        let opts = FormatOptions::snapshot().with_palette(true);
+        let snapshot = a.term.format(opts);
+        for want in [
+            "\x1b]4;1;rgb:c8/0a/0a\x1b\\",
+            "\x1b]4;200;rgb:12/34/56\x1b\\",
+            "\x1b]10;rgb:ee/dd/cc\x1b\\",
+            "\x1b]11;rgb:01/02/03\x1b\\",
+            "\x1b]12;rgb:ff/80/00\x1b\\",
+        ] {
+            assert!(snapshot.contains(want), "{want:?} in {snapshot:?}");
+        }
+        let mut b = T::new(20, 4);
+        b.feed(snapshot.as_bytes());
+        assert_same(&a, &b);
+        for i in 0..crate::config::colors::term::COUNT {
+            assert_eq!(a.term.colors[i], b.term.colors[i], "color {i}");
+        }
+        assert_eq!(b.term.format(opts), snapshot);
+    }
+
+    #[test]
+    fn ground_is_between_sequences() {
+        let mut p = Processor::default();
+        let mut t = T::new(10, 3);
+        let mut at = |p: &mut Processor, bytes: &[u8]| {
+            p.advance(&mut t.term, bytes);
+            p.is_ground()
+        };
+        assert!(Processor::default().is_ground());
+        assert!(at(&mut p, b"plain text"));
+        assert!(!at(&mut p, b"\x1b"));
+        assert!(!at(&mut p, b"[3"));
+        assert!(at(&mut p, b"1mred"));
+        assert!(!at(&mut p, b"\x1b]2;a ti"));
+        assert!(at(&mut p, b"tle\x07"));
+        assert!(!at(&mut p, "\u{754c}".as_bytes().split_at(1).0));
+        assert!(at(&mut p, "\u{754c}".as_bytes().split_at(1).1));
+        assert!(!at(&mut p, b"\x1bP+q"));
+        assert!(at(&mut p, b"544e\x1b\\"));
+        assert!(!at(&mut p, b"\x1b_Ga=q;"));
+        assert!(at(&mut p, b"\x1b\\"));
+    }
+
+    #[test]
+    fn every_open_sequence_is_reported() {
+        use crate::performer::parser::StringKind;
+        let mut p = Processor::default();
+        let mut t = T::new(10, 3);
+        let mut at = |p: &mut Processor, bytes: &[u8]| {
+            p.advance(&mut t.term, bytes);
+            p.open_string()
+        };
+        // A CSI before its final byte, in its parameters or intermediates;
+        // a character split isn't a sequence (it ends within three bytes).
+        assert_eq!(at(&mut p, b"text\x1b[3"), Some(StringKind::Csi));
+        assert_eq!(at(&mut p, b"8;5;"), Some(StringKind::Csi));
+        assert_eq!(
+            at(&mut p, b" "),
+            Some(StringKind::Csi),
+            "into its intermediates"
+        );
+        assert_eq!(at(&mut p, b"q1m\xe7"), None);
+        assert!(!p.is_ground());
+        assert_eq!(at(&mut p, b"\x95\x8c"), None);
+        // Each kind, across reads.
+        assert_eq!(at(&mut p, b"\x1b]"), Some(StringKind::Osc));
+        assert_eq!(at(&mut p, b"52;c;"), Some(StringKind::Osc));
+        assert_eq!(at(&mut p, b"\x07\x1b]2;x"), Some(StringKind::Osc));
+        assert_eq!(at(&mut p, b"\x07\x1b"), Some(StringKind::Escape));
+        assert_eq!(at(&mut p, b"\\"), None);
+        let mut kind = |p: &mut Processor, bytes: &[u8]| {
+            p.advance(&mut t.term, bytes);
+            p.open_string()
+        };
+        assert_eq!(kind(&mut p, b"\x1bPq#0~~"), Some(StringKind::Dcs));
+        assert_eq!(
+            kind(&mut p, b"\x1b\\\x1bP1<x"),
+            Some(StringKind::IgnoredDcs)
+        );
+        assert_eq!(kind(&mut p, b"\x1b\\\x1b_Gi=1;"), Some(StringKind::Apc));
+        assert_eq!(kind(&mut p, b"\x1b\\\x1bXsos"), Some(StringKind::Sos));
+        assert_eq!(kind(&mut p, b"\x1b\\\x1b^pm"), Some(StringKind::Pm));
+        assert_eq!(kind(&mut p, b"\x18"), None);
+        // Headers too.
+        assert_eq!(kind(&mut p, b"\x1b"), Some(StringKind::Escape));
+        assert_eq!(kind(&mut p, b"\r\n"), Some(StringKind::Escape));
+        assert_eq!(kind(&mut p, b" "), Some(StringKind::EscapeIntermediates));
+        assert_eq!(kind(&mut p, b"F\x1bP"), Some(StringKind::DcsEntry));
+        assert_eq!(kind(&mut p, b"1;2"), Some(StringKind::DcsParams));
+        assert_eq!(kind(&mut p, b"$"), Some(StringKind::DcsIntermediates));
+        assert_eq!(kind(&mut p, b"q"), Some(StringKind::Dcs));
+    }
+
+    /// Where every kind of open sequence ends, by `StringKind::rest`, is
+    /// where the parser leaves it: random bodies after each introducer,
+    /// whole and in two reads.
+    #[test]
+    fn every_sequence_ends_where_the_parser_ends_it() {
+        let introducers: &[&[u8]] = &[
+            b"\x1b", b"\x1b ", b"\x1b[", b"\x1b[1", b"\x1b[ ", b"\x1b[?", b"\x1bP",
+            b"\x1bP1", b"\x1bP ", b"\x1bP1<", b"\x1bPq", b"\x1b]", b"\x1b_", b"\x1bX",
+            b"\x1b^",
+        ];
+        // Bytes that keep sequences going, end them, or begin others.
+        let alphabet: &[u8] = b"0123456789;:< !$?\r\n\x00\x05\x7f[]P_X^q@m~\\\x07\x18\x1a\x1b\x9c\x90\x9b\xc3\xa9\xff";
+        let mut seed = 0x2545_f491_u32;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for round in 0..20_000 {
+            let intro = introducers[round % introducers.len()];
+            let len = (next() % 24) as usize;
+            let body: Vec<u8> = (0..len)
+                .map(|_| {
+                    // Mostly what keeps it going.
+                    let r = next() as usize;
+                    if r.is_multiple_of(4) {
+                        alphabet[r / 4 % alphabet.len()]
+                    } else {
+                        b"12;  \r"[r / 4 % 6]
+                    }
+                })
+                .collect();
+            let mut p = Processor::default();
+            let mut t = T::new(10, 3);
+            p.advance(&mut t.term, intro);
+            let kind = p.open_string().unwrap();
+            // The truth: an ESC, CAN or SUB ends it before itself; else
+            // where the parser gets between sequences.
+            let mut truth = None;
+            let mut kinds = Vec::new();
+            for (i, &b) in body.iter().enumerate() {
+                kinds.push(p.open_string());
+                if matches!(b, 0x18 | 0x1A | 0x1B) {
+                    truth = Some(i);
+                    break;
+                }
+                p.advance(&mut t.term, &[b]);
+                if p.is_ground() {
+                    truth = Some(i + 1);
+                    break;
+                }
+            }
+            let ctx = format!("{intro:?} {body:?}");
+            assert_eq!(kind.end(&body), truth, "{ctx}");
+            let cut = if len == 0 { 0 } else { next() as usize % len };
+            // (`kinds[i]`: before `body[i]`.)
+            let at_cut = if cut == 0 {
+                Some(kind)
+            } else {
+                kinds.get(cut).copied().flatten()
+            };
+            match kind.rest(&body[..cut]) {
+                Ok(end) => assert_eq!(Some(end), truth, "{ctx} cut {cut}"),
+                Err(k) => {
+                    assert!(truth.is_none_or(|t| t >= cut), "{ctx} cut {cut}");
+                    if truth.is_none_or(|t| t > cut) {
+                        assert_eq!(Some(k), at_cut, "{ctx} cut {cut}");
+                    }
+                    let end = k.end(&body[cut..]).map(|e| cut + e);
+                    assert_eq!(end, truth, "{ctx} cut {cut}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_control_sequence_that_runs_on_can_be_dropped() {
+        // Parameters, or C0 controls after an ESC, without end: never
+        // between sequences, until dropped.
+        for (open, rest, kind) in [
+            (
+                &b"\x1b["[..],
+                &b"11m"[..],
+                crate::performer::parser::StringKind::Csi,
+            ),
+            (
+                b"\x1bP",
+                b"1;1$q;x\x1b\\",
+                crate::performer::parser::StringKind::DcsParams,
+            ),
+            (
+                b"\x1b",
+                b"\r\r[1;31m",
+                crate::performer::parser::StringKind::Escape,
+            ),
+        ] {
+            let mut p = Processor::default();
+            let mut t = T::new(20, 3);
+            p.advance(&mut t.term, b"before ");
+            p.advance(&mut t.term, open);
+            // (A C0 control after an ESC is acted on: a NUL does nothing.)
+            let filler: &[u8] = if open == b"\x1b" { b"\0" } else { b"1" };
+            for _ in 0..1000 {
+                p.advance(&mut t.term, &filler.repeat(1000));
+            }
+            assert!(!p.is_ground());
+            assert_eq!(p.open_string(), Some(kind), "{open:?}");
+            assert_eq!(p.abort_string(&mut t.term), Some(kind));
+            assert!(p.is_ground());
+            let after = [rest, b"after"].concat();
+            let end = kind.end(&after).unwrap();
+            // (The ST that ends a DCS is parsed after it.)
+            let shown = after[end..]
+                .strip_prefix(b"\x1b\\")
+                .unwrap_or(&after[end..]);
+            assert_eq!(shown, b"after", "{open:?}");
+            p.advance(&mut t.term, &after[end..]);
+            let text = t.term.format(FormatOptions::plain());
+            assert!(text.ends_with("after"), "{open:?} {text:?}");
+        }
+    }
+
+    /// The colors Sixel images share change only with a whole one: not
+    /// with one cut off or malformed, nor with one whose colors are
+    /// private, which doesn't start from them either.
+    #[test]
+    fn only_a_whole_sixel_changes_the_shared_palette() {
+        let mut t = T::new(10, 3);
+        t.term.graphics.cell_width = 8.0;
+        t.term.graphics.cell_height = 16.0;
+        let color = |t: &T| t.term.sixel_palette().map(|p| p[1]);
+        assert_eq!(color(&t), None);
+        t.feed(b"\x1bPq#1;2;100;0;0#1~\x1b\\");
+        let red = color(&t);
+        assert_eq!(red.map(|c| (c.r, c.g, c.b)), Some((255, 0, 0)));
+        // Cut off.
+        t.feed(b"\x1bPq#1;2;0;100;0#1~~");
+        t.parser.abort_string(&mut t.term);
+        assert!(t.term.graphics.sixel_parser.is_none());
+        assert_eq!(color(&t), red);
+        // Malformed.
+        t.feed(b"\x1bPq#1;2;0;100;0#1~#2;2;999;0;0~");
+        assert!(t.term.graphics.sixel_parser.is_none());
+        t.feed(b"\x1b\\");
+        assert_eq!(color(&t), red);
+        // Private.
+        t.feed(b"\x1b[?1070h\x1bPq#1;2;0;100;0#1~\x1b\\");
+        assert_eq!(color(&t), red);
+        let drawn = |t: &mut T| {
+            t.feed(b"\x1bPq#1~");
+            let image = t.term.graphics.sixel_parser.take().unwrap();
+            t.feed(b"\x1b\\");
+            image.finish().unwrap().0.pixels
+        };
+        assert_eq!(drawn(&mut t), drawn(&mut T::new(10, 3)));
+        // Whole.
+        t.feed(b"\x1b[?1070l");
+        assert_eq!(color(&t), None);
+        t.feed(b"\x1bPq#1;2;0;100;0#1~\x1b\\");
+        let green = color(&t);
+        assert_eq!(green.map(|c| (c.r, c.g, c.b)), Some((0, 255, 0)));
+    }
+
+    /// A DCS carries UTF-8 whole: its bytes from 0x80 up are payload, an
+    /// 8-bit ST (0x9C, the second byte of "Ü") among them, and it ends
+    /// at ESC \\ only, with what follows parsed as text.
+    #[test]
+    fn a_dcs_keeps_its_utf8() {
+        use crate::performer::parser::{Parser, Perform};
+        #[derive(Default)]
+        struct Puts(Vec<u8>, usize);
+        impl Perform for Puts {
+            fn put(&mut self, byte: u8) {
+                self.0.push(byte);
+            }
+            fn put_slice(&mut self, bytes: &[u8]) {
+                self.0.extend_from_slice(bytes);
+            }
+            fn unhook(&mut self) {
+                self.1 += 1;
+            }
+        }
+        let payload = "\u{dc}ber \u{e9}t\u{e9} \u{1f600}";
+        let input = format!("\x1bP1000p{payload}\x1b\\after");
+        for cut in 0..input.len() {
+            let mut p = Parser::new();
+            let mut d = Puts::default();
+            p.advance(&mut d, &input.as_bytes()[..cut]);
+            p.advance(&mut d, &input.as_bytes()[cut..]);
+            assert_eq!(d.0, payload.as_bytes(), "cut at {cut}");
+            assert_eq!(d.1, 1, "cut at {cut}");
+        }
+        // And the terminal goes on with the text after it.
+        let mut t = T::new(20, 2);
+        t.feed(input.as_bytes());
+        assert_eq!(t.text().trim_end(), "after");
+    }
+
+    /// CAN or SUB cancels an OSC: nothing is dispatched (here, no title),
+    /// and the parser is back between sequences.
+    #[test]
+    fn can_or_sub_cancels_an_osc() {
+        for cancel in ["\x18", "\x1a"] {
+            let mut t = T::new(20, 2);
+            t.feed(b"\x1b]2;kept\x07");
+            t.feed(format!("\x1b]2;dropped{cancel}x").as_bytes());
+            assert_eq!(t.term.title, "kept", "{cancel:?}");
+            assert!(t.parser.is_ground());
+            assert_eq!(t.text().trim_end(), "x");
+            // The next OSC starts afresh.
+            t.feed(b"\x1b]2;next\x07");
+            assert_eq!(t.term.title, "next");
+        }
+    }
+
+    #[test]
+    fn a_string_ends_where_the_parser_ends_it() {
+        use crate::performer::parser::StringKind::*;
+        for kind in [Osc, Apc, Sos, Pm] {
+            assert_eq!(kind.end(b"ab\x07cd"), Some(3), "{kind:?}");
+            assert_eq!(kind.end(b"ab\x9ccd"), None, "{kind:?}");
+        }
+        for kind in [Dcs, IgnoredDcs] {
+            assert_eq!(kind.end(b"ab\x07\x9ccd"), None, "{kind:?}");
+        }
+        for kind in [Osc, Dcs, IgnoredDcs, Apc, Sos, Pm] {
+            for end in [0x18u8, 0x1A, 0x1B] {
+                assert_eq!(kind.end(&[b'a', end, b'b']), Some(1), "{kind:?} {end}");
+            }
+        }
+        // And the parser agrees: what follows is parsed the same either way.
+        for (open, rest) in [
+            (&b"\x1b]2;"[..], &b"t\x07x"[..]),
+            (b"\x1bPq", b"#0\x07~\x9c\x18x"),
+            (b"\x1bP1<", b"\x9c\x07\x1b[1mx"),
+            (b"\x1b_G", b"\x9cx\x18y"),
+        ] {
+            let mut p = Processor::default();
+            let mut t = T::new(10, 3);
+            p.advance(&mut t.term, open);
+            let kind = p.open_string().unwrap();
+            let end = kind.end(rest).unwrap();
+            p.advance(&mut t.term, &rest[..end]);
+            // Ended by a byte of its own, or still in it before the one
+            // that ends it.
+            let at_end =
+                p.open_string().is_some() && matches!(rest[end], 0x18 | 0x1A | 0x1B);
+            assert!(p.is_ground() || at_end, "{open:?}");
+            let mut q = Processor::default();
+            let mut u = T::new(10, 3);
+            p.advance(&mut t.term, &rest[end..]);
+            q.advance(&mut u.term, &rest[end..]);
+            assert_eq!(
+                t.term.format(FormatOptions::plain()),
+                u.term.format(FormatOptions::plain()),
+                "{open:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_aborted_string_does_nothing() {
+        let mut p = Processor::default();
+        let mut t = T::new(10, 3);
+        assert_eq!(p.abort_string(&mut t.term), None, "nothing open");
+        p.advance(&mut t.term, b"a\x1b]2;half a title");
+        assert_eq!(
+            p.abort_string(&mut t.term),
+            Some(crate::performer::parser::StringKind::Osc)
+        );
+        assert!(p.is_ground() && p.open_string().is_none());
+        assert_eq!(t.term.title, "");
+        // A sixel: its parser in the terminal goes too, so nothing is drawn.
+        p.advance(&mut t.term, b"\x1bPq#0;2;0;0;0#0~~~~");
+        assert!(t.term.graphics.sixel_parser.is_some());
+        p.abort_string(&mut t.term);
+        assert!(t.term.graphics.sixel_parser.is_none());
+        // What comes next is parsed as from scratch.
+        p.advance(&mut t.term, b"b\x1b]2;whole\x07");
+        assert_eq!(t.term.title, "whole");
+        assert!(t.term.format(FormatOptions::plain()).starts_with("ab"));
+    }
+
+    #[test]
+    fn rep_repeats_the_character_from_before_a_checkpoint() {
+        let mut a = T::new(20, 3);
+        a.feed(b"abc");
+        assert_eq!(a.parser.preceding_char(), Some('c'));
+        let mut b = a.copy();
+        b.parser.set_preceding_char(a.parser.preceding_char());
+        same(&mut a, &mut b, b"\x1b[3b");
+        assert!(b.text().starts_with("abcccc"), "{:?}", b.text());
+    }
+
+    /// A terminal checkpointed wherever its input is between sequences,
+    /// then rebuilt from the checkpoint and fed the rest of the input, is
+    /// the terminal fed all of it.
+    #[test]
+    fn checkpoints_at_ground_resume_exactly() {
+        let input: &[u8] = b"hist 1\r\nhist 2\r\n\x1b[1;32mgreen\x1b[0m \
+            \x1b]8;;http://a\x1b\\link\x1b]8;;\x1b\\\r\n\x1b]4;3;#aabbcc\x07\
+            \x1b[2;4r\x1b[?6h\x1b[3;2Hin\x1b7\x1b[?1049h\x1b[>1ualt \xe7\x95\x8c\
+            \x1b[44m\x1b[2Ksome\x1b[3bx\x1b[?1049l\x1b8tail\r\nmore\r\n";
+        let opts = FormatOptions::snapshot().with_palette(true);
+        let mut whole = T::new(12, 5);
+        whole.feed(input);
+        let mut points = 0;
+        for cut in 0..=input.len() {
+            let mut a = T::new(12, 5);
+            a.feed(&input[..cut]);
+            if !a.parser.is_ground() {
+                continue;
+            }
+            points += 1;
+            let mut b = T::new(12, 5);
+            b.feed(a.term.format(opts).as_bytes());
+            b.parser.set_preceding_char(a.parser.preceding_char());
+            b.feed(&input[cut..]);
+            assert_same(&whole, &b);
+            assert_eq!(whole.term.format(opts), b.term.format(opts), "cut {cut}");
+        }
+        // (Most of these bytes are inside escape sequences.)
+        assert!(points >= 60, "{points}");
+    }
+
+    /// A terminal taken over from `a`, wherever its input is.
+    fn take_over(a: &T, opts: FormatOptions) -> T {
+        let mut b = T::new(a.term.columns(), a.term.screen_lines());
+        b.term.graphics.cell_width = a.term.graphics.cell_width;
+        b.term.graphics.cell_height = a.term.graphics.cell_height;
+        b.feed(a.term.format(opts).as_bytes());
+        b.parser.set_preceding_char(a.parser.preceding_char());
+        b.term
+            .set_sixel_palette(a.term.sixel_palette().map(<[_]>::to_vec));
+        b.parser.track_continuation(4096);
+        b.feed(&a.parser.continuation().unwrap());
+        b
+    }
+
+    /// And anywhere else, with what it is inside of: at every byte of
+    /// every kind of sequence.
+    #[test]
+    fn checkpoints_anywhere_resume_exactly() {
+        let input: &[u8] = b"one\r\n\x1b[1;3\r1mred\x1b[0m\x1b\x08(0lqk\x1b(B \
+            \x1b]2;a title\x07\x1b]8;id=x;http://a\x1b\\link\x1b]8;;\x1b\\\r\n\
+            \xe7\x95\x8c \xf0\x9f\x98\x80 e\xcc\x81 \x1b[?2004h\x1b[4 q\x1b[38:2::1:2:3mx\
+            \x1bP+q544e\x1b\\\x1b_Ga=q,i=1;AAAA\x1b\\\x1b^pm\x1b\\\x1bXsos\x1b\\\
+            \x1bPq#1;2;100;0;0#1~-~\x1b\\\x1bP1q#1~~\x1b\\\x1bP1<bad\x1b\\\
+            \x1b]2;dropped\x18\x1b[12\x1a\x1b]4;3;#aabbcc\x1b\\\x1b[3btail";
+        let opts = FormatOptions::snapshot().with_palette(true);
+        let new = || {
+            let mut t = T::new(20, 6);
+            t.term.graphics.cell_width = 8.0;
+            t.term.graphics.cell_height = 16.0;
+            t.parser.track_continuation(4096);
+            t
+        };
+        let mut whole = new();
+        whole.feed(input);
+        for cut in 0..=input.len() {
+            let mut a = new();
+            a.feed(&input[..cut]);
+            let mut b = take_over(&a, opts);
+            assert_eq!(a.parser.open_string(), b.parser.open_string(), "cut {cut}");
+            assert_eq!(
+                a.parser.continuation(),
+                b.parser.continuation(),
+                "cut {cut}"
+            );
+            // What was taken over is the terminal as it was.
+            assert_eq!(a.term.format(opts), b.term.format(opts), "cut {cut}");
+            b.feed(&input[cut..]);
+            assert_eq!(whole.cursor(), b.cursor(), "cut {cut}");
+            assert_eq!(whole.term.format(opts), b.term.format(opts), "cut {cut}");
+            assert_eq!(
+                whole.term.sixel_palette(),
+                b.term.sixel_palette(),
+                "cut {cut}"
+            );
+        }
+    }
+
+    /// The continuation is the same however the input was read, and holds
+    /// only what is still to act on.
+    #[test]
+    fn a_continuation_is_what_is_unfinished() {
+        for (input, want) in [
+            (&b"text\x1b[1mbold"[..], &b""[..]),
+            (b"a\x1b", b"\x1b"),
+            (b"\x1b[0mx\x1b[38;5", b"\x1b[38;5"),
+            // Acted on already: a line feed and a bell.
+            (b"\x1b[1\n;\x072", b"\x1b[1;2"),
+            (b"\x1b\r(", b"\x1b("),
+            (b"\x1b(\x07", b"\x1b("),
+            (b"\x1b\n]2;t", b"\x1b]2;t"),
+            (b"\x1b\nP1$", b"\x1bP1$"),
+            // One sequence cut off by another.
+            (b"\x1b]2;title\x1b[3", b"\x1b[3"),
+            (b"\x1b]2;ti\xc3\x9ctle", b"\x1b]2;ti\xc3\x9ctle"),
+            (b"\x1bP1;2q#0~\r\n~", b"\x1bP1;2q#0~\r\n~"),
+            (b"\x1b_Ga=t;AA", b"\x1b_Ga=t;AA"),
+            (b"x\xf0\x9f\x98", b"\xf0\x9f\x98"),
+        ] {
+            for size in 1..=input.len() {
+                let mut t = T::new(20, 3);
+                t.parser.track_continuation(64);
+                input.chunks(size).for_each(|read| {
+                    t.feed(read);
+                });
+                let got = t.parser.continuation().unwrap();
+                assert_eq!(got, want, "{input:?} in reads of {size}");
+            }
+        }
+    }
+
+    /// A sequence longer than what is kept has none, and the next one
+    /// does. Nor has one already begun when the keeping starts, or any
+    /// without it.
+    #[test]
+    fn a_continuation_has_a_limit() {
+        let mut t = T::new(20, 3);
+        t.feed(b"\x1b]2;a");
+        assert_eq!(t.parser.continuation(), None);
+        t.parser.track_continuation(8);
+        t.feed(b"b");
+        assert_eq!(t.parser.continuation(), None);
+        t.feed(b"\x07\x1b]2;abcd");
+        assert_eq!(t.parser.continuation().unwrap(), b"\x1b]2;abcd");
+        t.feed(b"e");
+        assert_eq!(t.parser.continuation(), None);
+        t.feed(b"f");
+        assert_eq!(t.parser.continuation(), None);
+        t.feed(b"\x1b");
+        assert_eq!(t.parser.continuation().unwrap(), b"\x1b");
+        t.feed(b"\\");
+        assert_eq!(t.term.title, "abcdef");
+        assert_eq!(t.parser.continuation().unwrap(), b"");
+        // Dropped, it is over.
+        t.feed(b"\x1b]2;gh");
+        t.parser.abort_string(&mut t.term);
+        assert_eq!(t.parser.continuation().unwrap(), b"");
+    }
+
     #[test]
     fn history_comes_along() {
         let mut a = T::new(20, 5);
@@ -2456,6 +3275,65 @@ mod snapshot_tests {
         let b = a.copy();
         assert_eq!(a.shell(), b.shell());
         assert_same(&a, &b);
+    }
+
+    #[test]
+    fn a_wrap_onto_a_cell_that_would_join() {
+        // A skin tone made apart from its emoji (clustering off), wrapped
+        // onto the next row, which the client would now join to it.
+        let mut a = T::new(4, 4);
+        a.feed("\x1b]133;A\x07$ \x1b]133;I\x07👍\x1b[?2027l🏽\x1b[?2027h".as_bytes());
+        let b = a.copy();
+        assert_eq!(screen_cells(&a), screen_cells(&b));
+        assert_eq!(a.shell(), b.shell());
+        // So must the one that rewraps the row under a saved cursor.
+        let mut a = T::new(4, 4);
+        a.feed(
+            "\x1b]133;A\x07$ 👍\x1b7\x1b]133;I\x07\x1b[?2027l🏽\x1b[?2027h\x1b[4;1H"
+                .as_bytes(),
+        );
+        let b = a.copy();
+        assert_eq!(a.shell(), b.shell());
+    }
+
+    /// Neighbours stay apart however they came to be, also where the
+    /// cursor waits to wrap over the second and it is written again.
+    #[test]
+    fn a_pending_wrap_over_a_cell_that_would_join() {
+        let mut a = T::new(6, 3);
+        a.feed("abcd\x1b[?2027l\u{1f1fa}\u{1f1f8}\x1b[?2027h".as_bytes());
+        let g = &a.term.grid;
+        assert_eq!(g[Line(0)][Column(5)].c(), '\u{1f1f8}');
+        assert!(g.cursor.should_wrap);
+        let mut b = a.copy();
+        assert_eq!(screen_cells(&a), screen_cells(&b));
+        assert_same(&a, &b);
+        same(&mut a, &mut b, b"x");
+    }
+
+    /// A cell whose characters joined it in different clustering modes:
+    /// each is written in one that joins it.
+    #[test]
+    fn a_cell_made_in_both_clustering_modes() {
+        for input in [
+            "\x1b[?2027h\u{1f44d}\u{1f3fd}\x1b[?2027l\u{fe0f}x",
+            "\x1b[?2027l\u{2764}\u{fe0f}\x1b[?2027h\u{200d}\u{301}x",
+            "\x1b[?2027l\u{2764}\u{fe0f}\u{301}\x1b[?2027hx",
+            "\x1b[?2027h\u{1f1fa}\u{1f1f8}\x1b[?2027l\u{301}\u{200d}x",
+            // Wide until VS15 narrows it.
+            "\u{2764}\u{200d}\u{231a}\u{fe0e}x",
+        ] {
+            for (main, cols) in
+                [("\x1b[?2027h", 8), ("\x1b[?2027l", 8), ("\x1b[?2027h", 1)]
+            {
+                let mut a = T::new(cols, 4);
+                a.feed(input.as_bytes());
+                a.feed(main.as_bytes());
+                let b = a.copy();
+                assert_eq!(screen_cells(&a), screen_cells(&b), "{input:?} {main:?}");
+                assert_eq!(a.cursor(), b.cursor());
+            }
+        }
     }
 
     #[test]
@@ -3071,6 +3949,20 @@ mod snapshot_tests {
         assert!(!vt.contains("]2;"), "{vt:?}");
     }
 
+    /// Whether `row[at]` is half of a wide character whose other half is gone:
+    /// a spacer with no wide character before it, or a wide character with no
+    /// spacer after it (the last column has no room for one).
+    fn broken_half(row: &[Square], at: usize) -> bool {
+        let square = row[at];
+        if square.is_spacer() {
+            at == 0 || !row[at - 1].is_wide()
+        } else if square.is_wide() {
+            at + 1 >= row.len() || !row[at + 1].is_spacer()
+        } else {
+            false
+        }
+    }
+
     /// Every cell of the history and both screens: text, style, link,
     /// soft wrap.
     #[allow(clippy::type_complexity)]
@@ -3099,20 +3991,31 @@ mod snapshot_tests {
                     // A wide character's second half shows as a blank, kept
                     // or not; so does a broken half.
                     // And a double-width character in a narrow cell with
-                    // no orphaned half after it to take.
+                    // no orphaned half after it to take (not one VS15 made
+                    // narrow, which shows as itself).
                     let row = &grid[Line(line)][..];
-                    let squeezed = !square.is_wide()
+                    // (Which can't be made in the last column, where its
+                    // pair doesn't fit: a blank there.)
+                    let narrow_wide = !square.is_wide()
                         && crate::codepoint_width::codepoint_width(square.c() as u32)
-                            == Some(2)
-                        && !(col + 1 < row.len() && row[col + 1].is_spacer());
+                            == Some(2);
+                    let vs15 = grid.cell_text(pos).any(|c| c == '\u{fe0e}');
+                    let squeezed = narrow_wide
+                        && if vs15 {
+                            row.len() > 1 && col + 1 == row.len()
+                        } else {
+                            !(col + 1 < row.len() && row[col + 1].is_spacer())
+                        };
                     // The blank a wide character leaves where it didn't
                     // fit takes the character's style in the copy.
                     // (Where one does start the next row; an orphaned one
                     // is a blank in its own style.)
                     let rows = grid.screen_lines() as i32;
+                    // (Not one that lost its second half since.)
                     let kept_lead = square.is_leading_spacer()
                         && line + 1 < rows
-                        && grid[Line(line + 1)][Column(0)].is_wide();
+                        && grid[Line(line + 1)][Column(0)].is_wide()
+                        && !broken_half(&grid[Line(line + 1)][..], 0);
                     if kept_lead {
                         style = Style::default();
                     }
@@ -3192,12 +4095,20 @@ mod snapshot_tests {
     ///   prompt above);
     /// - a command running whose `C`, written where the cursor is, would
     ///   flag a prompt that didn't run it or take the cursor row's mark.
+    /// - a wide character's second half holding other content than it (a
+    ///   cluster widened by what joined it later), which a copy writes as
+    ///   one;
+    /// - any of it on a screen one column wide, where the client's cursor
+    ///   is always on the first column, where a `C` takes the row's mark.
     fn beyond_shell_integration(t: &T) -> bool {
         let mut grids = vec![&t.term.grid];
         if t.term.mode().contains(Mode::ALT_SCREEN) {
             grids.push(&t.term.inactive_grid);
         }
         let running = t.term.command_started_at.is_some();
+        if t.term.columns() == 1 {
+            return true;
+        }
         grids.into_iter().any(|g| {
             let top = -(g.history_size() as i32);
             let unmarked =
@@ -3234,6 +4145,15 @@ mod snapshot_tests {
                         && first.semantic_content() == SemanticContent::Prompt)
                     || (g[Line(line)].command_start()
                         && (output_only(line) || prompt_start(g, line) != Some(line)))
+                    || {
+                        let row = &g[Line(line)][..];
+                        (1..row.len()).any(|col| {
+                            row[col].is_spacer()
+                                && row[col - 1].is_wide()
+                                && row[col].semantic_content()
+                                    != row[col - 1].semantic_content()
+                        })
+                    }
             })
         })
     }
@@ -3270,6 +4190,8 @@ mod snapshot_tests {
             "\r",
             "界",
             "e\u{301}",
+            "\u{231a}",
+            "\u{231a}\u{fe0e}",
             "x",
             "1234567890123",
             "\x1b[31m",
@@ -3488,6 +4410,949 @@ mod snapshot_tests {
         let mut a = T::new(3, 1);
         a.feed("ab界\r\nx".as_bytes());
         assert_eq!(a.text(), "ab界\nx");
+    }
+
+    // Plain text.
+
+    #[test]
+    fn plain_joins_soft_wrapped_rows_and_keeps_hard_breaks() {
+        let mut a = T::new(5, 6);
+        a.feed(b"helloworld!\r\nnext\r\nabcdefghij");
+        assert_eq!(
+            a.term.format(FormatOptions::plain()),
+            "helloworld!\nnext\nabcdefghij"
+        );
+    }
+
+    #[test]
+    fn plain_drops_trailing_blanks_but_keeps_blank_rows_between() {
+        let mut a = T::new(10, 6);
+        a.feed(b"a  \x1b[44m  \x1b[0m\r\n\r\n\r\n  b   \r\n\r\n");
+        assert_eq!(a.term.format(FormatOptions::plain()), "a\n\n\n  b");
+        // Nothing at all is nothing.
+        assert_eq!(T::new(10, 6).term.format(FormatOptions::plain()), "");
+    }
+
+    #[test]
+    fn plain_wide_characters_once_each() {
+        let mut a = T::new(6, 3);
+        // The third one doesn't fit on the first row and wraps.
+        a.feed("界界 界x".as_bytes());
+        assert_eq!(a.term.format(FormatOptions::plain()), "界界 界x");
+        let mut a = T::new(4, 3);
+        a.feed("界\r\n x界".as_bytes());
+        assert_eq!(a.term.format(FormatOptions::plain()), "界\n x界");
+    }
+
+    #[test]
+    fn plain_scrollback_joins_a_line_wrapped_into_the_screen() {
+        let mut a = T::new(4, 2);
+        a.feed(b"0123456789\r\nx");
+        assert!(a.term.grid.history_size() > 0);
+        assert_eq!(a.term.format(FormatOptions::plain()), "89\nx");
+        assert_eq!(a.text(), "0123456789\nx");
+    }
+
+    // VT output.
+
+    #[test]
+    fn vt_writes_a_style_once_for_a_run_and_resets_it_before_plain_text() {
+        let mut a = T::new(20, 3);
+        a.feed(b"\x1b[1;31mbold\x1b[0m plain \x1b[1;31mbold");
+        let s = a.term.format(FormatOptions::vt());
+        assert_eq!(s.matches("\x1b[0;1;31m").count(), 2, "{s:?}");
+        assert!(
+            s.contains("\x1b[0;1;31mbold\x1b[0m plain \x1b[0;1;31mbold"),
+            "{s:?}"
+        );
+    }
+
+    #[test]
+    fn vt_without_trim_keeps_blank_rows_at_the_bottom() {
+        let mut a = T::new(4, 4);
+        a.feed(b"ab\x1b[44m\x1b[4;1H\x1b[0m");
+        let trimmed = a.term.format(FormatOptions::vt());
+        let full = a.term.format(FormatOptions::vt().with_trim(false));
+        assert_eq!(trimmed.matches("\r\n").count(), 0, "{trimmed:?}");
+        assert_eq!(full.matches("\r\n").count(), 3, "{full:?}");
+        // Either way, the cursor ends on the bottom row.
+        for s in [trimmed, full] {
+            let mut b = T::new(4, 4);
+            b.feed(s.as_bytes());
+            let screen = |t: &T| t.term.format(FormatOptions::plain());
+            assert_eq!(screen(&b), screen(&a));
+            assert_eq!(b.cursor(), a.cursor());
+        }
+    }
+
+    #[test]
+    fn background_only_cells_and_gaps_survive() {
+        let mut a = T::new(12, 4);
+        // A gap the cursor stepped over, blanks with only a background,
+        // a background erased to the row's end, and an erased gap inside.
+        a.feed(b"ab\x1b[6Gcd\r\n\x1b[41m  \x1b[0mx\r\n\x1b[42m\x1b[K\x1b[0m\r\nxyz\x1b[45m\x1b[1;2H\x1b[2X");
+        let mut b = a.copy();
+        assert_same(&a, &b);
+        assert_eq!(cells(&a), cells(&b));
+        same(&mut a, &mut b, b"\x1b[0m\x1b[3;3HZ");
+        assert_eq!(cells(&a), cells(&b));
+    }
+
+    #[test]
+    fn styles_survive_cell_by_cell() {
+        let mut a = T::new(30, 4);
+        a.feed(
+            b"\x1b[1mB\x1b[2mD\x1b[22;3mI\x1b[23;4:3mU\x1b[58;2;1;2;3mC\x1b[24;59;5mK\
+              \x1b[25;7mR\x1b[27;8mH\x1b[28;9mS\x1b[29;38;5;123mF\x1b[48;2;9;8;7mG\
+              \x1b[39;49;91;102mN\x1b[0m.\r\n\x1b[4:2mdouble\x1b[4:4mdot\x1b[4:5mdash",
+        );
+        let b = a.copy();
+        assert_same(&a, &b);
+        assert_eq!(cells(&a), cells(&b));
+    }
+
+    #[test]
+    fn a_combining_mark_on_a_trailing_blank() {
+        let mut a = T::new(10, 3);
+        a.feed("a \u{301}\r\nb".as_bytes());
+        let b = a.copy();
+        assert_eq!(cells(&a), cells(&b));
+    }
+
+    #[test]
+    fn a_flag_in_the_last_column_without_autowrap() {
+        // A flag (two regional indicators) or an emoji made wide by VS16,
+        // kept in one narrow cell where autowrap is off.
+        // Also where autowrap comes back and the row wraps on.
+        for input in [
+            "\x1b[?7l\x1b[5G\u{1f1fa}\u{1f1f8}",
+            "\x1b[?7l\x1b[5G\u{263a}\u{fe0f}",
+            "\x1b[?7l\x1b[5G\u{1f1fa}\u{1f1f8}\x1b[?7hx",
+            "\x1b[?7l\x1b[5G\u{263a}\u{fe0f}\x1b[?7hx",
+            "\x1b[?1049h\x1b[?7l\x1b[5G\u{1f1fa}\u{1f1f8}\x1b[?7hx",
+        ] {
+            let mut a = T::new(5, 3);
+            a.feed(input.as_bytes());
+            assert!(!a.term.grid[Line(0)][Column(4)].is_wide());
+            let mut b = a.copy();
+            assert_eq!(cells(&a), cells(&b), "{input:?}");
+            same(&mut a, &mut b, b"\r\nx");
+        }
+    }
+
+    #[test]
+    fn neighbours_that_would_join_stay_apart() {
+        // Each written after the one to its right: two regional
+        // indicators, and an emoji ending in a joiner before another.
+        // Three in a row too, each of which would join the one before.
+        for input in [
+            "\x1b[2G\u{1f1fa}\x1b[1G\u{1f1f8}",
+            "\x1b[3G\u{1f466}\x1b[1G\u{1f469}\u{200d}",
+            "\x1b[3G\u{1f1fa}\x1b[2G\u{1f1f8}\x1b[1G\u{1f1e6}",
+            "\x1b[5G\u{1f466}\x1b[3G\u{1f469}\u{200d}\x1b[1G\u{1f468}\u{200d}",
+            // The same inside a run of cells, after its first.
+            "\x1b[5G\u{1f466}\x1b[3G\u{1f469}\u{200d}\x1b[1Gab",
+        ] {
+            let mut a = T::new(8, 2);
+            a.feed(input.as_bytes());
+            let b = a.copy();
+            assert_eq!(cells(&a), cells(&b), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn a_wide_character_that_lost_its_width_among_others() {
+        // The client makes it wide, so without its second half it's a
+        // blank, and the ones after it stay where they are.
+        let mut a = T::new(8, 2);
+        a.feed("\u{754c}\u{8a9e}\u{6587}".as_bytes());
+        let row = &mut a.term.grid[Line(0)];
+        row[Column(2)].set_wide(Wide::Narrow);
+        row[Column(3)].set_wide(Wide::Narrow);
+        let b = a.copy();
+        assert_eq!(b.term.grid[Line(0)][Column(2)].c(), ' ');
+        assert_eq!(b.term.grid[Line(0)][Column(4)].c(), '\u{6587}');
+    }
+
+    // Hyperlinks.
+
+    #[test]
+    fn a_link_with_a_gap_in_it() {
+        // The cells the cursor stepped over have no link: the copy's
+        // don't either, and the cells on both sides of them do.
+        let mut a = T::new(20, 3);
+        a.feed(b"\x1b]8;;https://example.com\x1b\\ab\x1b[5Gcd\x1b]8;;\x1b\\");
+        let b = a.copy();
+        assert_eq!(b.links(), a.links());
+        assert_eq!(
+            b.links().iter().map(|l| l.1).collect::<Vec<_>>(),
+            [0, 1, 4, 5]
+        );
+    }
+
+    #[test]
+    fn one_link_after_another_and_a_row_without_any() {
+        let mut a = T::new(20, 3);
+        a.feed(b"\x1b]8;;https://a.example\x1b\\ab\x1b]8;;https://b.example\x1b\\cd\r\n\x1b]8;;\x1b\\ef");
+        let b = a.copy();
+        assert_eq!(b.links(), a.links());
+        // Closed before the next row's text.
+        assert!(!b.links().iter().any(|l| l.0 == 1));
+    }
+
+    #[test]
+    fn links_with_the_same_uri_and_different_ids_stay_apart() {
+        let mut a = T::new(20, 3);
+        a.feed(b"\x1b]8;id=1;https://same\x1b\\ab\x1b]8;id=2;https://same\x1b\\cd\x1b]8;;\x1b\\");
+        let b = a.copy();
+        let ids = |t: &T| {
+            (0..4)
+                .map(|c| {
+                    t.term
+                        .cell_hyperlink(Line(0), Column(c))
+                        .map(|l| l.id().to_owned())
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&b), ids(&a));
+        assert_ne!(ids(&b)[1], ids(&b)[2]);
+    }
+
+    #[test]
+    fn a_link_on_a_wide_character_that_wrapped() {
+        // The blanks before the wide character that went on to the next
+        // row are outside the link.
+        let mut a = T::new(10, 4);
+        a.feed("\x1b]8;;https://example.com\x1b\\abc\x1b[10G界\x1b]8;;\x1b\\".as_bytes());
+        let mut b = a.copy();
+        assert_eq!(a.text(), b.text());
+        assert_eq!(b.links(), a.links());
+        same(&mut a, &mut b, b"!");
+    }
+
+    // The terminal's state.
+
+    #[test]
+    fn a_scroll_region_scrolls_the_same_after() {
+        let mut a = T::new(10, 6);
+        a.feed(b"1\r\n2\r\n3\r\n4\r\n5\r\n6\x1b[2;4r\x1b[4;1H");
+        let mut b = a.copy();
+        assert_same(&a, &b);
+        assert_eq!(b.term.scroll_region, a.term.scroll_region);
+        same(&mut a, &mut b, b"\nx\n\ny\x1b[2;1H\x1bMz");
+        assert_eq!(a.term.grid.history_size(), b.term.grid.history_size());
+    }
+
+    #[test]
+    fn a_one_row_region_at_the_bottom() {
+        // DECSTBM wants two rows, but a region past the screen's end
+        // clamps to its last one.
+        let mut a = T::new(10, 4);
+        a.feed(b"1\r\n2\r\n3\r\n4\x1b[4;9r");
+        assert_eq!(a.term.scroll_region, Line(3)..Line(4));
+        let mut b = a.copy();
+        assert_eq!(b.term.scroll_region, a.term.scroll_region);
+        same(&mut a, &mut b, b"\x1b[4;1Hx\ny\nz");
+    }
+
+    #[test]
+    fn cursor_in_origin_mode_without_a_region() {
+        let mut a = T::new(10, 4);
+        a.feed(b"\x1b[?6h\x1b[3;5H");
+        let mut b = a.copy();
+        assert_same(&a, &b);
+        same(&mut a, &mut b, b"x\x1b[1;1Hy\x1b[2;8r\x1b[1;1Hz");
+    }
+
+    #[test]
+    fn cursor_in_origin_mode_waiting_to_wrap() {
+        let mut a = T::new(5, 6);
+        a.feed(b"\x1b[2;4r\x1b[?6h\x1b[3;1Habcde");
+        assert!(a.term.grid.cursor.should_wrap);
+        let mut b = a.copy();
+        assert_same(&a, &b);
+        // Wrapping at the region's bottom scrolls the region.
+        same(&mut a, &mut b, b"f");
+        assert_eq!(cells(&a), cells(&b));
+    }
+
+    #[test]
+    fn all_tab_stops_cleared() {
+        let mut a = T::new(20, 3);
+        a.feed(b"\x1b[3g");
+        let mut b = a.copy();
+        same(&mut a, &mut b, b"\tx");
+        assert_eq!(b.cursor().0.col, Column(19));
+        assert_eq!(b.term.tabs.tabs, a.term.tabs.tabs);
+    }
+
+    #[test]
+    fn tab_stops_off_the_eighth_columns() {
+        let mut a = T::new(30, 3);
+        a.feed(b"\x1b[3G\x1bH\x1b[9G\x1b[g\x1b[30G\x1bH\r");
+        let mut b = a.copy();
+        assert_eq!(b.term.tabs.tabs, a.term.tabs.tabs);
+        same(&mut a, &mut b, b"\t1\t2\t3\t4\t5");
+    }
+
+    #[test]
+    fn shifted_out_and_other_slots_of_line_drawing() {
+        // G1 shifted in with SO, and G2 and G3 designated too.
+        let mut a = T::new(20, 3);
+        a.feed(b"\x1b)0\x1b*0\x1b+0\x0eqx");
+        let mut b = a.copy();
+        assert_same(&a, &b);
+        assert_eq!(b.term.active_charset, a.term.active_charset);
+        same(&mut a, &mut b, b"lqk\x0fqx");
+        assert!(b.text().contains("─│┌─┐qx"), "{:?}", b.text());
+    }
+
+    #[test]
+    fn keyboard_flags_set_in_place_over_pushed_ones() {
+        let mut a = T::new(20, 3);
+        a.feed(b"\x1b[>1u\x1b[>2u\x1b[=5;1u\x1b[=8;2u\x1b[=4;3u");
+        let mut b = a.copy();
+        assert_eq!(b.term.keyboard_mode_stack, a.term.keyboard_mode_stack);
+        assert_eq!(b.term.keyboard_mode_idx, a.term.keyboard_mode_idx);
+        for _ in 0..3 {
+            same(&mut a, &mut b, b"\x1b[<u");
+            assert_eq!(b.term.keyboard_mode(), a.term.keyboard_mode());
+        }
+    }
+
+    #[test]
+    fn a_directory_with_bytes_to_escape() {
+        let mut a = T::new(20, 3);
+        a.feed(b"\x1b]7;file:///tmp/%E7%95%8C%3B%25x\x07");
+        let b = a.copy();
+        assert!(a.term.current_directory.is_some());
+        assert_eq!(b.term.current_directory, a.term.current_directory);
+    }
+
+    #[test]
+    fn a_title_with_separators_and_wide_text() {
+        let mut a = T::new(20, 3);
+        a.feed("\x1b]0;vim a;b \u{754c} = 1\x07".as_bytes());
+        let b = a.copy();
+        assert_eq!(b.term.title, a.term.title);
+    }
+
+    #[test]
+    fn a_marked_cell_inside_a_link() {
+        let mut a = T::new(20, 3);
+        a.feed("\x1b]8;;http://a\x1b\\xe\u{301}yz\x1b]8;;\x1b\\".as_bytes());
+        let b = a.copy();
+        assert_eq!(cells(&a), cells(&b));
+        assert_eq!(b.links().len(), 4);
+    }
+
+    // The cursor and DECSC.
+
+    #[test]
+    fn a_pending_wrap_over_an_erased_cell() {
+        // Saving keeps the pending wrap and erasing the row clears the
+        // cell under it: restoring leaves one over a blank.
+        let mut a = T::new(4, 2);
+        a.feed(b"abcd\x1b7\x1b[2K\x1b8");
+        assert!(a.term.grid.cursor.should_wrap);
+        let mut b = a.copy();
+        // The copy waits to wrap the same way, but only writing the cell
+        // gets it there: that one is a written blank in the copy (which a
+        // copy of the copy keeps).
+        assert_eq!(a.text(), b.text());
+        assert_eq!(a.cursor(), b.cursor());
+        assert!(b.term.grid.cursor.should_wrap);
+        assert_same(&b, &b.copy());
+        same(&mut a, &mut b, b"X");
+    }
+
+    #[test]
+    fn a_saved_cursor_waiting_to_wrap() {
+        let mut a = T::new(5, 5);
+        a.feed(b"\x1b[1;5HA\x1b7\x1b[1;1HB");
+        let mut b = a.copy();
+        assert_same(&a, &b);
+        same(&mut a, &mut b, b"\x1b8X");
+        assert_eq!(b.term.grid[Line(1)][Column(0)].c(), 'X');
+    }
+
+    #[test]
+    fn waiting_to_wrap_on_a_wrapped_row_at_the_regions_bottom() {
+        // Saved waiting to wrap on a row that wraps, which a region set
+        // afterwards ends on; the second time restored there too. The
+        // row wraps on in the copy, and the next character scrolls the
+        // region the same.
+        for input in [
+            &b"\x1b[2;1HABCDE\x1b7F\x1b[1;2r"[..],
+            b"\x1b[2;1HABCDE\x1b7F\x1b[1;2r\x1b8",
+        ] {
+            let mut a = T::new(5, 5);
+            a.feed(input);
+            assert!(a.term.grid[Line(1)][Column(4)].wrapline());
+            let mut b = a.copy();
+            assert_eq!(cells(&a), cells(&b), "{input:?}");
+            same(&mut a, &mut b, b"\x1b8X");
+            assert_eq!(cells(&a), cells(&b), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn decsc_saves_the_pen_link_and_charsets_with_the_position() {
+        let mut a = T::new(20, 4);
+        a.feed(b"\x1b[2;3H\x1b[4;35m\x1b]8;;https://s\x1b\\\x1b(0\x1b7\x1b[0m\x1b]8;;\x1b\\\x1b(B\x1b[4;1Hplain");
+        let mut b = a.copy();
+        assert_eq!(state(&a), state(&b));
+        same(&mut a, &mut b, b"\x1b8q");
+        assert_eq!(state(&a), state(&b));
+        assert_eq!(b.links(), [(1, 2, "https://s".to_owned())]);
+    }
+
+    #[test]
+    fn decrc_after_the_region_changed() {
+        // Saved in origin mode at the region's top-left; the region moved
+        // since. Restoring puts the cursor where it was saved.
+        let mut a = T::new(10, 8);
+        a.feed(b"\x1b[2;4r\x1b[?6h\x1b7\x1b[?6l\x1b[5;7r");
+        let mut b = a.copy();
+        assert_eq!(state(&a), state(&b));
+        same(&mut a, &mut b, b"\x1b8X\x1b[1;1HY\x1b[10BZ");
+        assert_eq!(state(&a), state(&b));
+    }
+
+    #[test]
+    fn the_primary_cursor_under_the_alt_screen_with_its_pen() {
+        let mut a = T::new(10, 4);
+        a.feed(b"\x1b[1;32m\x1b]8;;https://p\x1b\\\x1b)0\x0e$ \x1b[?1049h\x1b[0m\x1b]8;;\x1b\\\x0fvim\x1b7");
+        let mut b = a.copy();
+        assert_eq!(state(&a), state(&b));
+        same(&mut a, &mut b, b"\x1b[?1049lqx");
+        assert_eq!(state(&a), state(&b));
+        assert_eq!(b.links(), a.links());
+    }
+
+    // Cursor movement and origin mode, round-tripped.
+
+    #[test]
+    fn cuu_and_cud_from_a_restored_cursor_stop_at_the_margins() {
+        let mut a = T::new(10, 8);
+        a.feed(b"\x1b[3;6r\x1b[5;2H");
+        let mut b = a.copy();
+        same(&mut a, &mut b, b"\x1b[9A");
+        assert_eq!(b.cursor().0.row, Line(2));
+        same(&mut a, &mut b, b"\x1b[9B");
+        assert_eq!(b.cursor().0.row, Line(5));
+        same(&mut a, &mut b, b"\x1b[8;1H\x1b[9A");
+        assert_eq!(b.cursor().0.row, Line(2));
+        same(&mut a, &mut b, b"\x1b[1;1H\x1b[9B");
+        assert_eq!(b.cursor().0.row, Line(5));
+    }
+
+    #[test]
+    fn cup_in_origin_mode_counts_from_the_region() {
+        let mut a = T::new(5, 5);
+        a.feed(b"\x1b[3;4r\x1b[?6h\x1b[1;1HX");
+        assert_eq!(a.term.format(FormatOptions::plain()), "\n\nX");
+        // And stops at its bottom.
+        a.feed(b"\x1b[9;1HY");
+        assert_eq!(a.term.format(FormatOptions::plain()), "\n\nX\nY");
+        let b = a.copy();
+        assert_eq!(state(&a), state(&b));
+    }
+
+    #[test]
+    fn decom_while_waiting_to_wrap_homes_the_cursor() {
+        let mut a = T::new(5, 5);
+        a.feed(b"\x1b[2;4rabcde\x1b[?6h");
+        assert!(!a.term.grid.cursor.should_wrap);
+        assert_eq!(a.cursor().0, Pos::new(Line(1), Column(0)));
+        a.feed(b"\x1b[?6l");
+        assert_eq!(a.cursor().0, Pos::new(Line(0), Column(0)));
+    }
+
+    #[test]
+    fn ris_turns_origin_mode_off_and_homes_the_cursor() {
+        let mut a = T::new(10, 6);
+        a.feed(b"\x1b[2;5r\x1b[?6h\x1b[3;5H\x1b7\x1b[?1049h\x1b[>3u\x1bc");
+        assert!(!a.term.mode().contains(Mode::ORIGIN));
+        assert_eq!(a.cursor(), (Pos::default(), false));
+        assert_eq!(a.term.keyboard_mode(), crate::ansi::KeyboardModes::NO_MODE);
+        let b = a.copy();
+        assert_eq!(state(&a), state(&b));
+    }
+
+    /// Everything a checkpoint carries, as text to compare: the cells of
+    /// both screens, the cursor and the saved one on each (position,
+    /// pending wrap, pen, link, charsets, origin mode), modes, region, tab
+    /// stops, charsets, both keyboard flag stacks, the keyboard, the cursor's
+    /// look, title, directory and colors.
+    fn state(t: &T) -> String {
+        use crate::crosswords::pos::Cursor;
+        let term = &t.term;
+        let pen = |g: &Grid<Square>, c: &Cursor<Square>| {
+            let link = cell_link(g, &c.template).map(|l| l.uri().to_owned());
+            format!(
+                "{:?} wrap {} {:?} {:?} {link:?}",
+                c.pos, c.should_wrap, c.pending_style, c.charsets
+            )
+        };
+        let (g, ig) = (&term.grid, &term.inactive_grid);
+        let mut s = format!("{:?}\n", cells(t));
+        let _ = writeln!(s, "cursor {}", pen(g, &g.cursor));
+        let _ = writeln!(
+            s,
+            "saved {} origin {}",
+            pen(g, &g.saved_cursor),
+            g.saved_origin
+        );
+        if term.mode().contains(Mode::ALT_SCREEN) {
+            let _ = writeln!(s, "primary cursor {}", pen(ig, &ig.cursor));
+        }
+        let _ = writeln!(
+            s,
+            "other saved {} origin {}",
+            pen(ig, &ig.saved_cursor),
+            ig.saved_origin
+        );
+        let _ = writeln!(
+            s,
+            "mode {:?} region {:?} tabs {:?} active {:?}",
+            term.mode(),
+            term.scroll_region,
+            term.tabs.tabs,
+            term.active_charset
+        );
+        let _ = writeln!(
+            s,
+            "keyboard {:?}@{} {:?}@{} {:?} other keys {}",
+            term.keyboard_mode_stack,
+            term.keyboard_mode_idx,
+            term.inactive_keyboard_mode_stack,
+            term.inactive_keyboard_mode_idx,
+            term.keyboard_mode(),
+            term.modify_other_keys
+        );
+        let _ = writeln!(
+            s,
+            "look {:?} {} {} title {:?} dir {:?}",
+            term.cursor_shape,
+            term.blinking_cursor,
+            term.cursor_is_default,
+            term.title,
+            term.current_directory
+        );
+        for i in 0..crate::config::colors::term::COUNT {
+            let _ = write!(s, "{:?}", term.colors[i]);
+        }
+        s
+    }
+
+    /// A terminal of `a`'s size rebuilt from its checkpoint.
+    fn rebuilt(a: &T) -> T {
+        let (cols, rows) = (a.term.columns(), a.term.screen_lines());
+        let mut b = T::new(cols, rows);
+        b.feed(
+            a.term
+                .format(FormatOptions::snapshot().with_palette(true))
+                .as_bytes(),
+        );
+        b.parser.set_preceding_char(a.parser.preceding_char());
+        b
+    }
+
+    /// `a` rebuilt is `a`, and stays it after `then`.
+    fn resumes(cols: usize, rows: usize, input: &str, then: &str) {
+        let mut a = T::new(cols, rows);
+        a.feed(input.as_bytes());
+        let mut b = rebuilt(&a);
+        let (sa, sb) = (state(&a), state(&b));
+        assert!(sa == sb, "{input:?} at the checkpoint\n{}", diff(&sa, &sb));
+        a.feed(then.as_bytes());
+        b.feed(then.as_bytes());
+        let (sa, sb) = (state(&a), state(&b));
+        assert!(sa == sb, "{input:?} after {then:?}\n{}", diff(&sa, &sb));
+    }
+
+    #[test]
+    fn a_cluster_in_one_column_wraps_as_it_did() {
+        // Nothing widens in one column: written with autowrap off, it
+        // wouldn't wrap off the row above.
+        resumes(1, 4, "x\u{1f1fa}\u{1f1f8}", "y");
+        resumes(1, 4, "x\u{263a}\u{fe0f}", "y");
+    }
+
+    #[test]
+    fn a_cluster_on_an_ascii_base_in_the_last_column() {
+        resumes(5, 3, "\x1b[?7l\x1b[5G1\u{fe0f}\u{20e3}", "\x1b[?7hz");
+        resumes(5, 3, "\x1b[?7l\x1b[5Go\u{1f3fd}", "\x1b[?7hz");
+    }
+
+    #[test]
+    fn neighbours_stay_apart_up_to_the_last_column_and_across_a_wrap() {
+        resumes(3, 2, "\x1b[3G\u{263a}\x1b[1G\u{263a}\u{fe0f}\u{200d}", "x");
+        resumes(3, 2, "\x1b[3G\u{1f1fa}\x1b[2G\u{1f1f8}", "x");
+        resumes(4, 3, "abc\u{1f1fa}x\x1b[2;1H\u{1f1f8}", "y");
+    }
+
+    #[test]
+    fn a_cell_keeps_the_clustering_it_was_made_in() {
+        resumes(8, 2, "\u{1f1fa}\u{1f1f8}\x1b[?2027l", "\u{1f1fa}\u{1f1f8}");
+        resumes(8, 2, "\u{1f469}\u{200d}\u{1f466}\x1b[?2027l", "x");
+        resumes(
+            8,
+            2,
+            "\x1b[?2027l\u{2764}\u{fe0f}\u{1f1fa}\u{1f1f8}\x1b[?2027h",
+            "\u{2764}\u{fe0f}",
+        );
+        // In history too, and on a line of both.
+        resumes(
+            8,
+            2,
+            "\u{1f1fa}\u{1f1f8}a\x1b[?2027l\u{1f1fa}\u{1f1f8}\r\n\r\n\r\n\x1b[?2027h",
+            "x",
+        );
+    }
+
+    #[test]
+    fn a_mark_after_a_cell_never_written_stays_apart() {
+        resumes(6, 2, "\x1b[2G\u{1f3fd}", "x");
+        // And after one written.
+        resumes(6, 2, "a\x1b[3Gb\x1b[2D\x1b[C\u{1f3fd}", "x");
+    }
+
+    #[test]
+    fn a_wide_characters_leftover_blank_before_one_in_a_narrow_cell() {
+        // Row 1 starts with a wide character in a narrow cell, its second
+        // half orphaned after it: written as a pair, it wraps from the
+        // blank row 0 ends in, which is left to it.
+        let mut a = T::new(10, 3);
+        a.feed("abcdefghi\u{754c}".as_bytes());
+        a.term.grid[Line(1)][Column(0)].set_wide(Wide::Narrow);
+        let b = rebuilt(&a);
+        assert!(b.term.grid[Line(0)][Column(9)].is_leading_spacer());
+        assert_eq!(a.text(), b.text());
+    }
+
+    #[test]
+    fn rows_allocate_nothing_per_cell() {
+        // A snapshot of CJK, emoji and marks into a sink that was used
+        // before: no allocation in the walk (what it reserves up front
+        // aside).
+        let mut a = T::new(40, 4);
+        for i in 0..200 {
+            a.feed(format!("{i} \u{754c}\u{754c} \u{1f1fa}\u{1f1f8} e\u{301} \u{2764}\u{fe0f}\r\n").as_bytes());
+        }
+        let mut sink = Vec::new();
+        a.term
+            .format_to(FormatOptions::snapshot(), &mut sink)
+            .unwrap();
+        let before = crate::test_alloc::count();
+        sink.clear();
+        a.term
+            .format_to(FormatOptions::snapshot(), &mut sink)
+            .unwrap();
+        assert!(
+            crate::test_alloc::count() - before < 8,
+            "{}",
+            crate::test_alloc::count() - before
+        );
+    }
+
+    /// A terminal fed P then Q, and one rebuilt from the first one's
+    /// checkpoint after P (palette and REP's character included) then fed
+    /// Q, end up the same: state compared at the checkpoint and after Q.
+    #[test]
+    fn random_checkpoints_resume_exactly() {
+        let tokens: &[&str] = &[
+            "\x1b]133;A\x07$ ",
+            "\x1b]133;B\x07",
+            "\x1b]133;I\x07",
+            "\x1b]133;C\x07",
+            "\x1b]133;D;0\x07",
+            "\x1b]133;P;k=s\x07> ",
+            "hello",
+            "x",
+            "1234567890123",
+            " ",
+            "\t",
+            "\r\n",
+            "\n",
+            "\r",
+            "\x08",
+            "\x1bD",
+            "\x1bM",
+            "\x1bE",
+            "界",
+            "e\u{301}",
+            "\u{231a}",
+            "\u{231a}\u{fe0e}",
+            "\u{301}",
+            "\u{1f1fa}",
+            "\u{1f1f8}",
+            "\u{200d}",
+            "\u{fe0f}",
+            "\u{2764}",
+            "\u{263a}",
+            "1",
+            "\u{20e3}",
+            "\u{1f3fd}",
+            "\u{1f469}",
+            "\u{1f466}",
+            "\x1b[?2027l",
+            "\x1b[?2027h",
+            "\x1b[31m",
+            "\x1b[1;4m",
+            "\x1b[48;5;33m",
+            "\x1b[7m",
+            "\x1b[0m",
+            "\x1b[K",
+            "\x1b[1K",
+            "\x1b[J",
+            "\x1b[2X",
+            "\x1b[H",
+            "\x1b[3;3H",
+            "\x1b[2A",
+            "\x1b[9A",
+            "\x1b[2B",
+            "\x1b[9B",
+            "\x1b[E",
+            "\x1b[2F",
+            "\x1b[3C",
+            "\x1b[2D",
+            "\x1b[4G",
+            "\x1b[2d",
+            "\x1b[3b",
+            "\x1b[L",
+            "\x1b[M",
+            "\x1b[S",
+            "\x1b[T",
+            "\x1b7",
+            "\x1b8",
+            "\x1b[2;4r",
+            "\x1b[3;9r",
+            "\x1b[r",
+            "\x1b[?6h",
+            "\x1b[?6l",
+            "\x1b[?7l",
+            "\x1b[?7h",
+            "\x1b[20h",
+            "\x1b[20l",
+            "\x1b[?1049h",
+            "\x1b[?1049l",
+            "\x1b(0",
+            "\x1b(B",
+            "\x1b)0",
+            "\x1b*0",
+            "\x0e",
+            "\x0f",
+            "lqkx",
+            "\x1bH",
+            "\x1b[g",
+            "\x1b[3g",
+            "\x1b]8;;http://a\x1b\\",
+            "\x1b]8;id=q;http://b\x1b\\",
+            "\x1b]8;;\x1b\\",
+            "\x1b[>1u",
+            "\x1b[>3u",
+            "\x1b[=5;1u",
+            "\x1b[=2;2u",
+            "\x1b[<u",
+            "\x1b[<3u",
+            "\x1b[>4;1m",
+            "\x1b[?2004h",
+            "\x1b[?1000h",
+            "\x1b[?1006h",
+            "\x1b=",
+            "\x1b>",
+            "\x1b[?25l",
+            "\x1b[?25h",
+            "\x1b[4 q",
+            "\x1b[0 q",
+            "\x1b]2;title\x07",
+            "\x1b]7;file:///tmp/x\x07",
+            "\x1b]4;5;#102030\x07",
+            "\x1b]11;rgb:01/02/03\x07",
+        ];
+        // Nothing moves cells sideways (insert mode, ICH, DCH): that carries
+        // a soft-wrap flag rio leaves on a cell that is no longer last in
+        // its row, which a copy doesn't have. Nor does it write marks that
+        // join the cell before them (REP of one included): a mark joins a
+        // blank that was written but not one never written, and the copy
+        // can't tell those apart (it writes the gaps in a row as blanks
+        // and trims the blanks at its end).
+        let marks = [
+            "\u{301}",
+            "e\u{301}",
+            "\u{200d}",
+            "\u{fe0f}",
+            "\u{20e3}",
+            "\u{1f3fd}",
+        ];
+        let q: Vec<&str> = tokens
+            .iter()
+            .copied()
+            .filter(|t| !marks.contains(t))
+            .collect();
+        let no_rep: Vec<&str> = q.iter().copied().filter(|t| *t != "\x1b[3b").collect();
+        let escapes: Vec<&str> = no_rep
+            .iter()
+            .copied()
+            .filter(|t| t.starts_with('\x1b'))
+            .collect();
+        let mut x: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut rnd = |n: usize| {
+            x = x
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (x >> 33) as usize % n
+        };
+        let opts = FormatOptions::snapshot().with_palette(true);
+        let mut compared = 0;
+        for seed in 0..1_500 {
+            let cols = 1 + rnd(15);
+            let rows = 2 + rnd(6);
+            let mut a = T::new(cols, rows);
+            let mut input = String::new();
+            for _ in 0..rnd(120) {
+                let token = tokens[rnd(tokens.len())];
+                input.push_str(token);
+                a.feed(token.as_bytes());
+            }
+            assert!(a.parser.is_ground());
+            if beyond_a_snapshot(&a) {
+                continue;
+            }
+            // Taken inside the next sequence, as often as not.
+            let next = escapes[rnd(escapes.len())].as_bytes();
+            let (head, rest) = next.split_at(rnd(2) * rnd(next.len()));
+            a.parser.track_continuation(4096);
+            a.feed(head);
+            let mut b = take_over(&a, opts);
+            let (sa, sb) = (state(&a), state(&b));
+            assert!(
+                sa == sb,
+                "seed {seed} ({cols}x{rows}) at the checkpoint\ninput {input:?}\n{}",
+                diff(&sa, &sb)
+            );
+            let shell_carried = !beyond_shell_integration(&a);
+            if shell_carried {
+                shell_difference(&a, &b, seed, " at the checkpoint", &input);
+            }
+            input.push_str("\u{0}Q\u{0}");
+            input.push_str(std::str::from_utf8(next).unwrap());
+            a.feed(rest);
+            b.feed(rest);
+            // (What joins a blank: a mark, a skin tone.)
+            let mark = a.parser.preceding_char().is_some_and(|c| {
+                crate::codepoint_width::codepoint_width(c as u32) == Some(0)
+                    || crate::grapheme_lut::cluster_width(&[0x20, c as u32]).0 > 1
+            });
+            let q = if mark { &no_rep } else { &q };
+            for _ in 0..rnd(40) {
+                let token = q[rnd(q.len())];
+                input.push_str(token);
+                a.feed(token.as_bytes());
+                b.feed(token.as_bytes());
+            }
+            let (sa, sb) = (state(&a), state(&b));
+            assert!(
+                sa == sb,
+                "seed {seed} ({cols}x{rows}) after Q\ninput {input:?}\n{}",
+                diff(&sa, &sb)
+            );
+            if shell_carried {
+                shell_difference(&a, &b, seed, " after Q", &input);
+            }
+            compared += 1;
+        }
+        assert!(compared > 500, "{compared}");
+    }
+
+    /// The first line of `a` and `b` that differs.
+    fn diff(a: &str, b: &str) -> String {
+        let la: Vec<_> = a.lines().collect();
+        let lb: Vec<_> = b.lines().collect();
+        for (i, (x, y)) in la.iter().zip(&lb).enumerate() {
+            if x != y {
+                if i == 0 {
+                    // The cells: the first one that differs.
+                    let first = cells_diff(x, y);
+                    return format!("cells: {first}");
+                }
+                return format!("a: {x}\nb: {y}");
+            }
+        }
+        format!("{} lines vs {}", la.len(), lb.len())
+    }
+
+    fn cells_diff(a: &str, b: &str) -> String {
+        let at = a
+            .bytes()
+            .zip(b.bytes())
+            .position(|(x, y)| x != y)
+            .unwrap_or(a.len().min(b.len()));
+        let from = a[..at].rfind("(\"").unwrap_or(0);
+        let end = |s: &str| (at + 160).min(s.len());
+        let (ea, eb) = (end(a), end(b));
+        format!(
+            "\na: {}\nb: {}",
+            a.get(from..ea).unwrap_or("?"),
+            b.get(from..eb).unwrap_or("?")
+        )
+    }
+
+    /// What a snapshot is known not to carry (see the module docs and
+    /// `random_terminals_round_trip`).
+    fn beyond_a_snapshot(a: &T) -> bool {
+        let term = &a.term;
+        let (g, ig) = (&term.grid, &term.inactive_grid);
+        let (c, saved) = (&g.cursor, &g.saved_cursor);
+        let wraps = |g: &Grid<Square>, row: i32| {
+            row + 1 < g.screen_lines() as i32
+                && g[Line(row)][Column(g.columns() - 1)].wrapline()
+        };
+        let together = saved.should_wrap && saved.pos == c.pos;
+        if c.should_wrap && wraps(g, c.pos.row.0) && !together {
+            return true;
+        }
+        let region = &term.scroll_region;
+        if term.mode().contains(Mode::ORIGIN) && !region.contains(&c.pos.row) {
+            return true;
+        }
+        let on_lead = |g: &Grid<Square>, cur: &crate::crosswords::pos::Cursor<Square>| {
+            let row = cur.pos.row.0.clamp(0, g.screen_lines() as i32 - 1);
+            cur.should_wrap && g[Line(row)][Column(g.columns() - 1)].is_leading_spacer()
+        };
+        if on_lead(g, c) || on_lead(g, saved) || on_lead(ig, &ig.cursor) {
+            return true;
+        }
+        let any = |g: &Grid<Square>| {
+            let rows = g.screen_lines() as i32;
+            (-(g.history_size() as i32)..rows).any(|line| {
+                let row = &g[Line(line)][..];
+                let bottom_wraps = line == rows - 1 && row[row.len() - 1].wrapline();
+                bottom_wraps
+                    || (0..row.len()).any(|col| {
+                        let cell = row[col];
+                        // A split or squeezed wide character.
+                        let split = cell.is_leading_spacer()
+                            || broken_half(row, col)
+                            || (!cell.is_wide()
+                                && crate::codepoint_width::codepoint_width(
+                                    cell.c() as u32
+                                ) == Some(2));
+                        // A character joined to a wide one re-writes its
+                        // second half with the pen (and link) of the
+                        // moment: two halves in two styles.
+                        let two_pens = cell.is_spacer()
+                            && col > 0
+                            && row[col - 1].is_wide()
+                            && (g.style_of(&cell) != g.style_of(&row[col - 1])
+                                || cell_link(g, &cell) != cell_link(g, &row[col - 1]));
+                        split || two_pens
+                    })
+            })
+        };
+        any(g) || any(ig)
     }
 }
 
