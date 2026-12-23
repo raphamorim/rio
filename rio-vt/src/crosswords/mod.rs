@@ -2125,9 +2125,7 @@ impl<U: EventListener> Crosswords<U> {
         if col >= columns {
             let last = Column(columns - 1);
             if matches!(self.grid[line][last].wide(), Wide::LeadingSpacer) {
-                let cell = &mut self.grid[line][last];
-                cell.set_wide(Wide::Narrow);
-                cell.set_protected(false);
+                self.grid[line][last].set_wide(Wide::Narrow);
             }
             return;
         }
@@ -2144,7 +2142,6 @@ impl<U: EventListener> Crosswords<U> {
             let prev = &mut self.grid[line - 1i32][last];
             if matches!(prev.wide(), Wide::LeadingSpacer) {
                 prev.set_wide(Wide::Narrow);
-                prev.set_protected(false);
                 if line.0 > 0 {
                     self.damage.damage_line((line.0 - 1) as usize);
                 }
@@ -2402,9 +2399,8 @@ impl<U: EventListener> Crosswords<U> {
         let wide = matches!(cursor_square.wide(), Wide::Wide);
         let point = self.grid.cursor.pos;
         if wide && point.col < self.grid.last_column() {
-            // An orphaned spacer or padding cell stays a blank but drops
-            // the protection it took from the pair, so a selective erase
-            // reaches it.
+            // The orphaned spacer stays a blank but drops the protection
+            // it took from the pair, so a selective erase reaches it.
             let spacer = &mut self.grid[point.row][point.col + 1];
             spacer.set_wide(Wide::Narrow);
             spacer.set_protected(false);
@@ -2417,7 +2413,6 @@ impl<U: EventListener> Crosswords<U> {
             let prev = &mut self.grid[point.row - 1i32][column];
             if matches!(prev.wide(), Wide::LeadingSpacer) {
                 prev.set_wide(Wide::Narrow);
-                prev.set_protected(false);
             }
         }
 
@@ -2464,10 +2459,7 @@ impl<U: EventListener> Crosswords<U> {
         if width == 2 {
             if self.grid.cursor.pos.col + 1 >= columns {
                 if self.mode.contains(Mode::LINE_WRAP) {
-                    self.write_at_cursor(' ');
-                    self.grid
-                        .cursor_cell()
-                        .set_wide(crate::crosswords::square::Wide::LeadingSpacer);
+                    self.write_wrap_padding();
                     self.wrapline();
                 } else {
                     self.grid.cursor.should_wrap = true;
@@ -2746,8 +2738,7 @@ impl<U: EventListener> Crosswords<U> {
 
             self.grid.cursor.pos.col = Column(base_col);
             self.grid.cursor.should_wrap = false;
-            self.write_at_cursor(' ');
-            self.grid.cursor_cell().set_wide(Wide::LeadingSpacer);
+            self.write_wrap_padding();
 
             self.wrapline();
 
@@ -2794,6 +2785,17 @@ impl<U: EventListener> Crosswords<U> {
         }
 
         self.damage.damage_line(row.0 as usize);
+    }
+
+    /// Write the `LeadingSpacer` padding that closes the row when a wide
+    /// char does not fit. Padding is not content, so it never takes the
+    /// pen's protection: a selective erase always reaches it, even after
+    /// the pair it belonged to is broken or moved to another row.
+    fn write_wrap_padding(&mut self) {
+        self.write_at_cursor(' ');
+        let cell = self.grid.cursor_cell();
+        cell.set_wide(crate::crosswords::square::Wide::LeadingSpacer);
+        cell.set_protected(false);
     }
 
     /// Shrink the wide pair preceding the cursor back to a narrow cell,
@@ -4678,8 +4680,7 @@ impl<U: EventListener> Handler for Crosswords<U> {
                 if self.mode.contains(Mode::LINE_WRAP) {
                     // Insert placeholder before wide char if glyph does not
                     // fit in this row. Mark it as LeadingSpacer post-write.
-                    self.write_at_cursor(' ');
-                    self.grid.cursor_cell().set_wide(Wide::LeadingSpacer);
+                    self.write_wrap_padding();
                     self.wrapline();
                 } else {
                     // Prevent out of bounds crash when linewrapping is disabled.
@@ -8979,13 +8980,28 @@ mod tests {
         // A protected pair that wrapped, then is written over, erased,
         // or cut loose by DCH, leaves the padding that closed the
         // previous row a blank that a selective erase reaches.
-        for split in ["\x1b[2;1Hx", "\x1b[2;1H\x1b[X", "\x1b[1;1H\x1b[P"] {
+        for split in [
+            "\x1b[2;1Hx",
+            "\x1b[2;1H\x1b[X",
+            "\x1b[1;1H\x1b[P",
+            "\x1b[2;1H\x1b[L",
+        ] {
             let (mut cw, mut parser) = small_term(10);
             let input = format!("\x1b[10G\x1b[1\"q\u{4e2d}\x1b[0\"q{split}\x1b[?2J");
             parser.advance(&mut cw, input.as_bytes());
             assert_eq!(row_text(&cw, 0), "..........", "{}", input.escape_debug());
             assert_occ_contract(&cw, "wrapped pair");
         }
+
+        // VS15 narrows a protected pair that wrapped; its padding is
+        // still erased.
+        let (mut cw, mut parser) = small_term(10);
+        parser.advance(
+            &mut cw,
+            "\x1b[?2027h\x1b[10G\x1b[1\"q\u{231a}\x1b[0\"q\u{fe0e}\x1b[?2J".as_bytes(),
+        );
+        assert_eq!(row_text(&cw, 0), "..........");
+        assert_occ_contract(&cw, "narrowed wrapped pair");
     }
 
     #[test]
