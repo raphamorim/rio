@@ -2,15 +2,12 @@
 // https://github.com/alacritty/alacritty/blob/e35e5ad14fce8456afdd89f2b392b9924bb27471/alacritty_terminal/src/grid/row.rs
 // which is licensed under Apache 2.0 license.
 
-use crate::crosswords::grid::cells::{Cells, SlabCursor};
-use crate::crosswords::grid::compress::Block;
 use crate::crosswords::grid::marks::Marks;
-use crate::crosswords::grid::view::{column_index, RowMut, RowRef};
+use crate::crosswords::grid::view::{column_index, MarksMut, RowMut, RowRef};
 use crate::crosswords::grid::GridSquare;
 use crate::crosswords::Column;
 use core::cmp::min;
 use std::ops::{Index, IndexMut, Range, RangeFrom, RangeFull, RangeTo, RangeToInclusive};
-use std::sync::Arc;
 use std::{ptr, slice};
 
 /// Row-level semantic prompt mark from OSC 133 shell integration.
@@ -26,8 +23,7 @@ pub enum SemanticPrompt {
 }
 
 bitflags::bitflags! {
-    /// Rarely set per-row marks, packed into one byte (`Row` is guarded at
-    /// 64 bytes in `grid/mod.rs`).
+    /// Rarely set per-row marks, packed into one byte.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub struct RowFlags: u8 {
         /// Some cell holds a kitty Unicode placeholder (U+10EEEE); the
@@ -41,16 +37,25 @@ bitflags::bitflags! {
 /// A row's metadata in one `u64` (Ghostty's `Row` is the same shape: a
 /// cells location and flag bits): what the grid keeps for a row beside its
 /// cells. Bits 0..16 `occ`, 16.. the flags below, 32..64 the cells'
-/// location (not used yet).
+/// location in the storage's pages (`NO_LOC` for a row that has none, and
+/// for the rows of a [`Row`] of its own).
 ///
 /// `has_extras`, `has_styles` and `fill_tail` are hints that never have
 /// false negatives: sweeps and fast paths rely on them.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RowHdr(u64);
+
+impl Default for RowHdr {
+    /// Nothing set, no cells location.
+    fn default() -> Self {
+        RowHdr((super::pages::NO_LOC as u64) << Self::LOC_SHIFT)
+    }
+}
 
 impl RowHdr {
     /// A blank row: nothing written, dirty so its first snapshot happens.
-    pub(crate) const NEW: RowHdr = RowHdr(Self::DIRTY);
+    pub(crate) const NEW: RowHdr =
+        RowHdr(Self::DIRTY | (super::pages::NO_LOC as u64) << Self::LOC_SHIFT);
 
     const OCC: u64 = 0xffff;
     const DIRTY: u64 = 1 << 16;
@@ -61,6 +66,8 @@ impl RowHdr {
     const COMMAND_START: u64 = 1 << 21;
     const PROMPT_SHIFT: u32 = 22;
     const PROMPT: u64 = 0b11 << Self::PROMPT_SHIFT;
+    const HAS_MARKS: u64 = 1 << 24;
+    const LOC_SHIFT: u32 = 32;
 
     #[inline]
     fn get(self, bit: u64) -> bool {
@@ -143,6 +150,36 @@ impl RowHdr {
         self.set(Self::COMMAND_START, flags.contains(RowFlags::COMMAND_START));
     }
 
+    /// A write to the first `end` cells of a row of `len` (`None`: all of
+    /// them): `occ`, the fill hint and the dirty bit follow.
+    #[inline]
+    pub(crate) fn touch(&mut self, len: usize, end: Option<usize>) {
+        match end {
+            Some(end) => {
+                self.set_occ(std::cmp::max(self.occ(), end));
+                if end >= len {
+                    self.or_fill_tail(true);
+                }
+            }
+            None => {
+                self.set_occ(len);
+                self.or_fill_tail(true);
+            }
+        }
+        self.set_dirty(true);
+    }
+
+    /// Where the row's cells are in the storage's pages.
+    #[inline]
+    pub(crate) fn loc(self) -> u32 {
+        (self.0 >> Self::LOC_SHIFT) as u32
+    }
+
+    #[inline]
+    pub(crate) fn set_loc(&mut self, loc: u32) {
+        self.0 = (self.0 & 0xffff_ffff) | (loc as u64) << Self::LOC_SHIFT;
+    }
+
     #[inline]
     pub fn occ(self) -> usize {
         (self.0 & Self::OCC) as usize
@@ -155,12 +192,14 @@ impl RowHdr {
     }
 }
 
-/// A row in the grid.
+/// A row of its own: cells, header and marks, as the renderer's buffers,
+/// a reflow and the tests hold them. The grid's rows are not `Row`s: the
+/// storage keeps each one's header in its ring and its cells in a page
+/// ([`RowRef`], [`RowMut`]).
 #[derive(Clone, Debug)]
 pub struct Row<T> {
-    /// The cells: a `Vec` of their own, or a slot of a slab the storage's
-    /// rows share ([`Cells`]).
-    pub inner: Cells<T>,
+    /// The cells.
+    pub inner: Vec<T>,
 
     /// What else the row keeps: `occ`, the dirty bit, the hints and the
     /// prompt mark ([`RowHdr`]; see the accessors below).
@@ -185,26 +224,18 @@ pub struct Row<T> {
     /// cleared by the renderer's snapshot path so it copies only the rows
     /// that changed. A new row starts dirty, so its first snapshot happens.
     pub(crate) hdr: RowHdr,
-
-    /// Which of `packed`'s rows this one is.
-    pub(crate) packed_at: u16,
-
-    /// A compressed history row (`grid::compress`): its cells are in this
-    /// block, `inner` is empty, and the header stays as it was. Read
-    /// through [`Row::resolved`] (the storage's `Index` does).
-    pub(crate) packed: Option<Arc<Block<T>>>,
     marks: Marks,
 }
 
 impl<T> Default for Row<T> {
     fn default() -> Self {
-        Self::with_cells(Cells::new())
+        Self::with_cells(Vec::new())
     }
 }
 
 impl<T: PartialEq> PartialEq for Row<T> {
     fn eq(&self, other: &Self) -> bool {
-        self.resolved().inner == other.resolved().inner
+        self.inner == other.inner
     }
 }
 
@@ -230,7 +261,7 @@ impl<T: Clone + Default> Row<T> {
             inner.set_len(columns);
         }
 
-        Row::with_cells(Cells::from(inner))
+        Row::with_cells(inner)
     }
 
     /// Copy `src` into `self` in place, reusing the existing `inner` Vec
@@ -247,8 +278,8 @@ impl<T: Clone + Default> Row<T> {
     /// [`Self::copy_from`] a row of the grid.
     #[inline]
     pub fn copy_from_ref(&mut self, src: RowRef<'_, T>) {
-        self.packed = None;
-        self.inner.clone_from_slice_of(src.cells);
+        self.inner.clear();
+        self.inner.extend_from_slice(src.cells);
         self.hdr.set_occ(src.hdr.occ());
         self.hdr.set_flags(src.hdr.flags());
         self.hdr.set_has_extras(src.hdr.has_extras());
@@ -264,33 +295,6 @@ impl<T: Clone + Default> Row<T> {
         row.copy_from_ref(src);
         row.hdr.set_dirty(src.hdr.dirty());
         row
-    }
-
-    /// Reset a recycled row back to a blank `columns`-wide row, reusing the
-    /// existing `inner` allocation. Used by the storage recycle pool so a row
-    /// freed on shrink can be handed back out on a later grow without
-    /// reallocating its cell buffer. Produces the same state as
-    /// [`Row::new`].
-    #[inline]
-    pub fn recycle(&mut self, columns: usize) {
-        debug_assert!(columns >= 1);
-        self.recycle_blank();
-        self.inner.resize_with(columns, T::default);
-    }
-
-    /// `recycle` without cells: a blank row for the storage's headroom, its
-    /// buffer (if it kept one) left to the cells it gets when it's used.
-    pub(crate) fn recycle_blank(&mut self) {
-        self.packed = None;
-        self.inner.clear();
-        self.set_occ(0);
-        self.set_flags(RowFlags::empty());
-        self.set_has_extras(false);
-        self.set_has_styles(false);
-        self.set_semantic_prompt(SemanticPrompt::None);
-        self.set_fill_tail(false);
-        self.set_dirty(true);
-        self.marks.clear();
     }
 
     /// Truncate the row to `columns` in place, dropping trailing cells without
@@ -433,18 +437,19 @@ hdr_bit! {
     has_styles, set_has_styles, or_has_styles, HAS_STYLES;
     /// The last cell may be a non-default fill.
     fill_tail, set_fill_tail, or_fill_tail, FILL_TAIL;
+    /// The storage keeps marks for some cell of the row (a hint without
+    /// false negatives: the lookup is skipped without it).
+    has_marks, set_has_marks, or_has_marks, HAS_MARKS;
 }
 
 #[allow(clippy::len_without_is_empty)]
 impl<T> Row<T> {
     /// A blank row on `cells` (all default).
     #[inline]
-    pub(crate) fn with_cells(inner: Cells<T>) -> Row<T> {
+    pub(crate) fn with_cells(inner: Vec<T>) -> Row<T> {
         Row {
             inner,
             hdr: RowHdr::NEW,
-            packed_at: 0,
-            packed: None,
             marks: Marks::default(),
         }
     }
@@ -452,23 +457,20 @@ impl<T> Row<T> {
     /// A view of the row for reading.
     #[inline]
     pub fn as_ref(&self) -> RowRef<'_, T> {
-        let row = self.resolved();
         RowRef {
             hdr: self.hdr,
-            cells: &row.inner,
-            marks: &row.marks,
+            cells: &self.inner,
+            marks: &self.marks,
         }
     }
 
-    /// A view of the row for writing (a compressed row is unpacked first
-    /// by whoever hands out the `&mut Row`).
+    /// A view of the row for writing.
     #[inline]
     pub fn as_mut(&mut self) -> RowMut<'_, T> {
-        debug_assert!(self.packed.is_none());
         RowMut {
             hdr: &mut self.hdr,
             cells: &mut self.inner,
-            marks: &mut self.marks,
+            marks: MarksMut::Row(&mut self.marks),
         }
     }
 
@@ -520,95 +522,6 @@ impl<T> Row<T> {
         self.hdr.set_flags(self.hdr.flags() | flags);
     }
 
-    /// How many cells the row has, a compressed one without decoding it.
-    #[inline]
-    pub(crate) fn cell_count(&self) -> usize {
-        match &self.packed {
-            Some(block) => block.data_len(self.packed_at as usize),
-            None => self.inner.len(),
-        }
-    }
-
-    /// The row as it reads: a compressed one's cells come from its block
-    /// (decoding it the first time). Every `&Row` the storage's `Index`
-    /// hands out is already resolved; this is for rows reached otherwise.
-    #[inline(always)]
-    pub fn resolved(&self) -> &Row<T> {
-        if self.packed.is_none() {
-            self
-        } else {
-            self.resolved_packed()
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn resolved_packed(&self) -> &Row<T> {
-        match &self.packed {
-            None => self,
-            Some(block) => &block.rows()[self.packed_at as usize],
-        }
-    }
-
-    /// Whether the row is compressed (see [`Row::resolved`]).
-    #[inline]
-    pub fn is_compressed(&self) -> bool {
-        self.packed.is_some()
-    }
-
-    /// Make a compressed row a plain one again, with its cells. A test on
-    /// every write: the work is out of line.
-    #[inline(always)]
-    pub(crate) fn unpack(&mut self)
-    where
-        T: Clone,
-    {
-        if self.packed.is_some() {
-            self.unpack_slow();
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn unpack_slow(&mut self)
-    where
-        T: Clone,
-    {
-        if let Some(block) = self.packed.take() {
-            let row = &block.rows()[self.packed_at as usize];
-            self.inner.clone_from(&row.inner);
-            self.set_dirty(true);
-        }
-    }
-
-    /// `unpack`, the cells put in a slot of `slabs`.
-    pub(crate) fn unpack_into(&mut self, slabs: &mut SlabCursor<T>)
-    where
-        T: Clone + Default,
-    {
-        if let Some(block) = self.packed.take() {
-            let row = &block.rows()[self.packed_at as usize];
-            // Written once: the slot isn't filled with defaults first.
-            self.inner = slabs.cells_with(row.inner.len(), |i| row.inner[i].clone());
-            self.set_dirty(true);
-        }
-    }
-
-    /// Make a compressed row a plain one without decoding it, for a caller
-    /// about to overwrite all of it: its cells (default) come from
-    /// `slabs`.
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn discard_packed_into(&mut self, slabs: &mut SlabCursor<T>)
-    where
-        T: Default,
-    {
-        if let Some(block) = self.packed.take() {
-            self.inner = slabs.cells(block.data_len(self.packed_at as usize));
-            self.set_dirty(true);
-        }
-    }
-
     #[inline]
     pub fn kitty_virtual_placeholder(&self) -> bool {
         self.hdr
@@ -644,10 +557,8 @@ impl<T> Row<T> {
         hdr.set(RowHdr::HAS_STYLES, has_styles);
         hdr.set(RowHdr::FILL_TAIL, fill_tail);
         Row {
-            inner: Cells::from(vec),
+            inner: vec,
             hdr,
-            packed_at: 0,
-            packed: None,
             marks: Marks::default(),
         }
     }
@@ -708,7 +619,7 @@ impl<T> Row<T> {
         self.marks
             .append_shifted(src.marks.take_front(count), offset);
 
-        src.inner.remove_front(count);
+        src.inner.drain(..count);
         src.set_occ(src.occ().saturating_sub(count));
         src.set_dirty(true);
     }
@@ -724,9 +635,8 @@ impl<T> Row<T> {
         self.set_has_extras(true);
         self.or_has_styles(vec.iter().any(GridSquare::carries_style));
 
-        let mut inner = std::mem::take(&mut self.inner).into_vec();
-        vec.append(&mut inner);
-        self.inner = Cells::from(vec);
+        vec.append(&mut self.inner);
+        self.inner = vec;
     }
 
     /// Write `blank` to `start..end`, lowering `occ` when the tail is fill.
@@ -761,7 +671,8 @@ impl<T> Row<T> {
         self.set_occ(self.occ().saturating_sub(at));
         self.set_dirty(true);
 
-        let split = self.inner.split_front(at);
+        let tail = self.inner.split_off(at);
+        let split = std::mem::replace(&mut self.inner, tail);
         self.marks.take_front(at);
         split
     }
@@ -771,8 +682,7 @@ impl<T> Row<T> {
     where
         T: GridSquare,
     {
-        // (A compressed row reads from its block, not its empty `inner`.)
-        self.resolved().inner.iter().all(GridSquare::is_empty)
+        self.inner.iter().all(GridSquare::is_empty)
     }
 }
 

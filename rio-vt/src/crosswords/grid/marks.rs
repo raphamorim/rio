@@ -12,7 +12,13 @@ pub type MarkList = SmallVec<[char; 4]>;
 #[allow(clippy::box_collection)]
 pub struct Marks(Option<Box<Vec<(u16, MarkList)>>>);
 
+/// What a row without marks reads as.
+pub(crate) static NO_MARKS: Marks = Marks::EMPTY;
+
 impl Marks {
+    /// No marks, usable in a `static`.
+    const EMPTY: Marks = Marks(None);
+
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.0.as_ref().is_none_or(|v| v.is_empty())

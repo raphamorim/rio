@@ -2,9 +2,9 @@
 // https://github.com/alacritty/alacritty/blob/e35e5ad14fce8456afdd89f2b392b9924bb27471/alacritty_terminal/src/grid/mod.rs
 // which is licensed under Apache 2.0 license.
 
-pub mod cells;
 pub mod compress;
 pub mod marks;
+pub(crate) mod pages;
 pub mod resize;
 pub mod row;
 pub mod storage;
@@ -427,7 +427,7 @@ impl<T: GridSquare + Default + PartialEq + Clone> Grid<T> {
         // When rotating the entire region, just reset everything.
         if region.end - region.start <= positions {
             for i in (region.start.0..region.end.0).map(Line::from) {
-                self.raw.index_mut_discard(i).reset(&self.cursor.template);
+                self.raw.row_mut_discard(i).reset(&self.cursor.template);
             }
 
             return false;
@@ -456,7 +456,7 @@ impl<T: GridSquare + Default + PartialEq + Clone> Grid<T> {
 
             // Ensure all new lines are fully cleared.
             for i in (0..positions).map(Line::from) {
-                self.raw.index_mut_discard(i).reset(&self.cursor.template);
+                self.raw.row_mut_discard(i).reset(&self.cursor.template);
             }
 
             // Swap the fixed lines at the top back into position.
@@ -472,9 +472,7 @@ impl<T: GridSquare + Default + PartialEq + Clone> Grid<T> {
 
             let range = region.start.0..(region.start + positions).0;
             for line in range.rev().map(Line::from) {
-                self.raw
-                    .index_mut_discard(line)
-                    .reset(&self.cursor.template);
+                self.raw.row_mut_discard(line).reset(&self.cursor.template);
             }
         }
 
@@ -511,7 +509,7 @@ impl<T: GridSquare + Default + PartialEq + Clone> Grid<T> {
         // When rotating the entire region with fixed lines at the top, just reset everything.
         if region.end - region.start <= positions && region.start != 0 {
             for i in (region.start.0..region.end.0).map(Line::from) {
-                self.raw.index_mut_discard(i).reset(&self.cursor.template);
+                self.raw.row_mut_discard(i).reset(&self.cursor.template);
             }
 
             return false;
@@ -565,7 +563,7 @@ impl<T: GridSquare + Default + PartialEq + Clone> Grid<T> {
 
         // Ensure all new lines are fully cleared.
         for i in (region.end.0 - positions as i32..region.end.0).map(Line::from) {
-            self.raw.index_mut_discard(i).reset(&self.cursor.template);
+            self.raw.row_mut_discard(i).reset(&self.cursor.template);
         }
 
         true
@@ -589,9 +587,7 @@ impl<T: GridSquare + Default + PartialEq + Clone> Grid<T> {
 
         // Reset rotated lines.
         for line in (0..(self.lines - positions)).map(Line::from) {
-            self.raw
-                .index_mut_discard(line)
-                .reset(&self.cursor.template);
+            self.raw.row_mut_discard(line).reset(&self.cursor.template);
         }
     }
 
@@ -608,14 +604,12 @@ impl<T: GridSquare + Default + PartialEq + Clone> Grid<T> {
         // Reset all visible lines.
         let range = self.topmost_line().0..(self.screen_lines() as i32);
         for line in range.map(Line::from) {
-            self.raw
-                .index_mut_discard(line)
-                .reset(&self.cursor.template);
+            self.raw.row_mut_discard(line).reset(&self.cursor.template);
         }
     }
 }
 
-impl<T> Grid<T> {
+impl<T: Default> Grid<T> {
     /// Reset a visible region within the grid.
     pub fn reset_region<R: RangeBounds<Line>>(&mut self, bounds: R)
     where
@@ -637,9 +631,7 @@ impl<T> Grid<T> {
         debug_assert!(end <= self.screen_lines() as i32);
 
         for line in (start.0..end.0).map(Line::from) {
-            self.raw
-                .index_mut_discard(line)
-                .reset(&self.cursor.template);
+            self.raw.row_mut_discard(line).reset(&self.cursor.template);
         }
     }
 
@@ -651,7 +643,6 @@ impl<T> Grid<T> {
     }
 
     pub fn clear_history(&mut self) {
-        self.raw.forget_compress_resume();
         // Explicitly purge all lines from history.
         self.total_lines_scrolled += self.history_size() as u64;
         self.raw.shrink_lines(self.history_size());
@@ -731,10 +722,9 @@ use crate::crosswords::square::Square;
 
 use crate::crosswords::style::{Style, StyleId, DEFAULT_STYLE_ID};
 
-// A guard on `Row`'s size (every plain row pays for it): set it again, on
-// purpose, when a field is added. 0 here makes the compiler report it.
-#[cfg(target_pointer_width = "64")]
-const _: () = assert!(std::mem::size_of::<Row<Square>>() == 8 * 8);
+// A guard on a row's size in the ring (every row pays for it, as in
+// Ghostty): one `u64`. Set it again, on purpose, when a field is added.
+const _: () = assert!(std::mem::size_of::<RowHdr>() == 8);
 
 impl Grid<Square> {
     /// Compress cold history (see `grid::compress`): the history rows
@@ -747,12 +737,6 @@ impl Grid<Square> {
         // moving changes `newest`.)
         let newest = self.screen_lines() + self.display_offset;
         self.raw.compress_from(newest, max_blocks)
-    }
-
-    /// Have the next limited compression look over the whole ring.
-    #[cfg(test)]
-    pub(crate) fn forget_compress_resume(&mut self) {
-        self.raw.forget_compress_resume();
     }
 
     /// How much of the history (and the rows the ring keeps past it) is
@@ -810,7 +794,7 @@ impl Grid<Square> {
     pub fn reclaim_extras(&mut self) {
         let live = self.collect_live_ids(
             |sq| sq.extras_id_checked(),
-            |row| !row.has_extras(),
+            |hdr| !hdr.has_extras(),
             |b| &b.extras,
         );
         self.extras_table.sweep_unmarked(&live);
@@ -830,8 +814,8 @@ impl Grid<Square> {
     fn collect_live_ids(
         &self,
         id_of: impl Fn(&Square) -> Option<u16>,
-        skip_row: impl Fn(&Row<Square>) -> bool,
-        packed_ids: impl Fn(&compress::Encoded) -> &[u16],
+        skip_row: impl Fn(RowHdr) -> bool,
+        packed_ids: impl Fn(&compress::Block<Square>) -> &[u16],
     ) -> Vec<u64> {
         let mut live = vec![0u64; ID_BITSET_WORDS];
         let mut mark = |sq: &Square| {
@@ -839,29 +823,24 @@ impl Grid<Square> {
                 live[id as usize / 64] |= 1u64 << (id % 64);
             }
         };
-        // A compressed row's ids are its block's, kept beside it: marked
+        // A compressed page's ids are its block's, kept beside it: marked
         // once per block, nothing decoded.
-        let mut last_block: *const compress::Block<Square> = std::ptr::null();
         let mut packed = Vec::new();
-        for row in self.raw.rows() {
-            if let Some(block) = &row.packed {
-                if std::sync::Arc::as_ptr(block) != last_block {
-                    last_block = std::sync::Arc::as_ptr(block);
-                    packed.extend_from_slice(packed_ids(&block.data));
+        self.raw.walk_cells(
+            |hdr, cells| {
+                if skip_row(hdr) {
+                    debug_assert!(
+                        cells.iter().all(|sq| id_of(sq).is_none()),
+                        "skip_row excluded a row that still carries live ids",
+                    );
+                    return;
                 }
-                continue;
-            }
-            if skip_row(row) {
-                debug_assert!(
-                    row.inner.iter().all(|sq| id_of(sq).is_none()),
-                    "skip_row excluded a row that still carries live ids",
-                );
-                continue;
-            }
-            for sq in &row.inner {
-                mark(sq);
-            }
-        }
+                for sq in cells {
+                    mark(sq);
+                }
+            },
+            |block| packed.extend_from_slice(packed_ids(block)),
+        );
         mark(&self.cursor.template);
         mark(&self.saved_cursor.template);
         for id in packed {
@@ -1003,7 +982,7 @@ impl Grid<Square> {
                 sq.style_id_checked()
                     .filter(|&id| id != crate::crosswords::style::DEFAULT_STYLE_ID)
             },
-            |row| !row.has_styles(),
+            |hdr| !hdr.has_styles(),
             |b| &b.styles,
         );
         // Scale the post-sweep re-arm floor with the walk cost, so a big
@@ -1012,12 +991,8 @@ impl Grid<Square> {
         // sweep can recover would strand novel styles on the default
         // fallback for the whole window. Counts styled rows only, since
         // the walk skips the rest.
-        let walked_cells = self
-            .raw
-            .rows()
-            .filter(|row| row.has_styles())
-            .map(|row| row.inner.len())
-            .sum::<usize>();
+        let walked_cells =
+            self.raw.hdrs().filter(|hdr| hdr.has_styles()).count() * self.raw.columns();
         let min_novel = (walked_cells / 256).min(u16::MAX as usize / 4);
         self.style_set.sweep_unmarked(&live, min_novel);
     }

@@ -544,7 +544,7 @@ fn row_hint_propagates_and_clears() {
     dst.copy_from(&styled);
     assert!(dst.has_styles());
 
-    dst.recycle(4);
+    dst.reset(&Square::default());
     assert!(!dst.has_styles());
 }
 
@@ -745,15 +745,6 @@ fn prev_on_a_stale_position_ends_instead_of_panicking() {
     let mut it = grid.iter_from(Pos::new(Line(0), Column(1)));
     assert_eq!(it.prev().map(|i| i.pos), Some(Pos::new(Line(0), Column(0))));
     assert!(it.prev().is_none());
-
-    // Wrapping back onto a shorter row enters it at its real end. The
-    // forward walk pays for no such row, since none exists today: past
-    // its end it stops like any stale position.
-    let mut grid = Grid::<Square>::new(2, 5, 0);
-    grid.raw.row_at_mut(Line(0)).shrink(3);
-    let mut it = grid.iter_from(Pos::new(Line(1), Column(0)));
-    assert_eq!(it.prev().map(|i| i.pos), Some(Pos::new(Line(0), Column(2))));
-    assert!(it.next().is_none());
 }
 
 fn fill(grid: &mut Grid<Square>, line: i32, text: &str, wrap: bool) {

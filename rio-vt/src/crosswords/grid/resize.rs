@@ -4,6 +4,7 @@
 
 use crate::crosswords::grid::marks::Marks;
 use crate::crosswords::grid::row::{RowFlags, SemanticPrompt};
+use crate::crosswords::grid::view::RowRef;
 use crate::crosswords::grid::{Dimensions, Grid, GridSquare, ReflowRemap};
 use crate::crosswords::pos::{Boundary, Column, Line};
 use crate::crosswords::square::{Square, Wide};
@@ -110,7 +111,7 @@ impl Grid<Square> {
     /// Grow number of columns in each row, reflowing if necessary.
     fn grow_columns(&mut self, reflow: bool, columns: usize) {
         // Check if a row needs to be wrapped.
-        let should_reflow = |row: &Row<Square>| -> bool {
+        let should_reflow = |row: RowRef<'_, Square>| -> bool {
             let len = Column(row.len());
             reflow && len.0 > 0 && len < columns && row[len - 1].wrapline()
         };
@@ -166,7 +167,7 @@ impl Grid<Square> {
 
             // Check if reflowing should be performed.
             let last_row = match reversed.last_mut() {
-                Some(last_row) if should_reflow(last_row) => last_row,
+                Some(last_row) if should_reflow(last_row.as_ref()) => last_row,
                 _ => {
                     reversed.push(row);
                     history_rows += (i >= self.lines) as usize;
@@ -326,8 +327,7 @@ impl Grid<Square> {
         if reversed.len() < self.lines {
             let delta = (self.lines - reversed.len()) as i32;
             self.cursor.pos.row = max(self.cursor.pos.row - delta, Line(0));
-            let raw = &mut self.raw;
-            reversed.resize_with(self.lines, || raw.new_row(columns));
+            reversed.resize_with(self.lines, || Row::new(columns));
         }
 
         // The cursor moved up onto the joined row. When that row is now
@@ -369,7 +369,7 @@ impl Grid<Square> {
             && reversed.last().is_some_and(|row| row.is_clear());
         let given_back = if has_room { min(pulled, cursor_row) } else { 0 };
         if given_back > 0 {
-            reversed.extend((0..given_back).map(|_| self.raw.new_row(columns)));
+            reversed.extend((0..given_back).map(|_| Row::new(columns)));
             self.cursor.pos.row -= given_back as i32;
             if self.display_offset > 0 {
                 self.display_offset += given_back;
@@ -410,7 +410,7 @@ impl Grid<Square> {
             && (!reflow || effective_cursor_col <= columns)
             && self.raw.rows().all(|row| {
                 row.occ() <= columns
-                    || row.inner.get(columns..).is_none_or(|tail| {
+                    || row.cells().get(columns..).is_none_or(|tail| {
                         tail.iter().all(|cell| cell.is_empty() || cell.is_fill())
                     })
             })

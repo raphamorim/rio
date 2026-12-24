@@ -1,0 +1,652 @@
+// Copyright (c) 2023-present, Raphael Amorim.
+//
+// This source code is licensed under the MIT license found in the
+// LICENSE file in the root directory of this source tree.
+
+//! Pages: where the grid's cells live, like Ghostty's.
+//!
+//! A row is a header in the storage's ring ([`RowHdr`](super::row::RowHdr),
+//! eight bytes) and a slot of a page: [`PAGE_ROWS`] rows' cells, one width,
+//! in one mapping straight from the OS. Rows made one after another share
+//! pages and leave them together, so a page goes back to the OS (or to the
+//! per-terminal [`Pool`]) whole, once every row in it let go of its slot.
+//! Output scrolling past the history limit recycles the oldest rows: a row
+//! of a compressed page gives its slot up (the page dies with its last
+//! row) and takes one of the page being filled, so nothing is decoded.
+//!
+//! A page is [`PageState::Live`] (its cells in the mapping) or
+//! [`PageState::Packed`] (an `Arc<Block>`: the cells compressed, decoded
+//! into the block's cache on the first read). Writing a packed page makes it
+//! live again, all of it, as Ghostty's `Node.page()` does.
+//!
+//! Only types without drop glue go in pages (the cell types do): a slot's
+//! values are never dropped, only unmapped.
+
+use super::compress::{Block, BLOCK_ROWS};
+use std::fmt;
+use std::mem;
+use std::ptr::{self, NonNull};
+use std::slice;
+use std::sync::Arc;
+
+/// Rows per page: a compressed block's worth.
+pub(crate) const PAGE_ROWS: usize = BLOCK_ROWS;
+
+/// The location of a row without cells (the ring's headroom).
+pub(crate) const NO_LOC: u32 = u32::MAX;
+
+/// A mapping the OS gave us: where, how big, and the alignment it was
+/// made for. Unmapped when dropped.
+struct Mapping {
+    ptr: NonNull<u8>,
+    bytes: usize,
+    align: usize,
+}
+
+// Only memory; whoever holds the `Mapping` owns it.
+unsafe impl Send for Mapping {}
+
+impl Mapping {
+    /// The address, leaving the mapping to the caller.
+    fn into_ptr(self) -> *mut u8 {
+        let ptr = self.ptr.as_ptr();
+        mem::forget(self);
+        ptr
+    }
+}
+
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        unsafe { unmap(self.ptr.as_ptr(), self.bytes, self.align) };
+    }
+}
+
+/// Mappings let go of most recently, kept for the next slab of their
+/// size: blocks decoded to be read, then dropped once compressed again,
+/// would otherwise fault in fresh pages on every read.
+///
+/// On macOS a kept mapping's pages are marked reusable, which takes them
+/// off the footprint at once and back, usually without faulting, when it's
+/// used again (the two calls must pair); so some are kept there, at most
+/// `max_bytes`: a wide terminal's slabs are big. Elsewhere a kept mapping
+/// would stay resident, so none are (only the hot one, until the history is
+/// next compressed): like Ghostty, which only keeps spare pages where an
+/// idle one costs no memory.
+struct MappingPool {
+    /// The one let go of last, as it is: a block decoded to be read and
+    /// dropped, again and again, takes the same mapping back with no
+    /// syscall. It's advised away once another is let go or the pool is
+    /// settled (`Pool::settle`, when the history is compressed: idle).
+    hot: Option<Mapping>,
+    kept: Vec<Mapping>,
+    max_count: usize,
+    max_bytes: usize,
+}
+
+impl Default for MappingPool {
+    fn default() -> Self {
+        if cfg!(target_os = "macos") {
+            MappingPool {
+                hot: None,
+                kept: Vec::new(),
+                max_count: 64,
+                max_bytes: 64 << 20,
+            }
+        } else {
+            MappingPool {
+                hot: None,
+                kept: Vec::new(),
+                max_count: 0,
+                max_bytes: 0,
+            }
+        }
+    }
+}
+
+impl MappingPool {
+    /// A kept mapping of exactly `bytes` and `align`, ready to use.
+    fn take(&mut self, bytes: usize, align: usize) -> Option<Mapping> {
+        if self
+            .hot
+            .as_ref()
+            .is_some_and(|m| m.bytes == bytes && m.align == align)
+        {
+            return self.hot.take();
+        }
+        let i = self
+            .kept
+            .iter()
+            .position(|m| m.bytes == bytes && m.align == align)?;
+        let m = self.kept.swap_remove(i);
+        #[cfg(target_os = "macos")]
+        unsafe {
+            libc::madvise(m.ptr.as_ptr().cast(), m.bytes, libc::MADV_FREE_REUSE);
+        }
+        Some(m)
+    }
+
+    /// Keep `m` for `take`: the hot one, the one before it going to the
+    /// others (or unmapped, when they're full).
+    fn put(&mut self, m: Mapping) {
+        if let Some(old) = self.hot.replace(m) {
+            self.keep(old);
+        }
+    }
+
+    /// The hot mapping goes to the others.
+    fn settle(&mut self) {
+        if let Some(m) = self.hot.take() {
+            self.keep(m);
+        }
+    }
+
+    fn keep(&mut self, m: Mapping) {
+        let kept_bytes: usize = self.kept.iter().map(|k| k.bytes).sum();
+        if self.kept.len() >= self.max_count || kept_bytes + m.bytes > self.max_bytes {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        unsafe {
+            libc::madvise(m.ptr.as_ptr().cast(), m.bytes, libc::MADV_FREE_REUSABLE);
+        }
+        self.kept.push(m);
+    }
+}
+
+/// One terminal's kept mappings, shared by its storage, its compressed
+/// blocks and every slab made from it (a slab can outlive them all, in a
+/// row a reader still holds, and gives its mapping back here: the last to
+/// let go unmaps what's kept). Terminals don't share mappings, or a lock.
+#[derive(Clone, Default)]
+pub(crate) struct Pool(Arc<std::sync::Mutex<MappingPool>>);
+
+impl Pool {
+    /// Take the hot mapping off the footprint (see `MappingPool::hot`):
+    /// the storage is idle.
+    pub(crate) fn settle(&self) {
+        if let Ok(mut pool) = self.0.lock() {
+            pool.settle();
+        }
+    }
+
+    /// A mapping of `bytes`: one kept, or a new one.
+    fn take(&self, bytes: usize, align: usize) -> Option<*mut u8> {
+        if let Ok(mut pool) = self.0.lock() {
+            if let Some(m) = pool.take(bytes, align) {
+                return Some(m.into_ptr());
+            }
+        }
+        map(bytes, align)
+    }
+
+    /// Keep the mapping for `take`, or unmap it (when it drops).
+    fn put(&self, m: Mapping) {
+        if let Ok(mut pool) = self.0.lock() {
+            pool.put(m);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn map(bytes: usize, _align: usize) -> Option<*mut u8> {
+    // Anonymous pages: zeroed, page aligned, and given back whole.
+    let ptr = unsafe {
+        libc::mmap(
+            ptr::null_mut(),
+            bytes,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANON,
+            -1,
+            0,
+        )
+    };
+    (ptr != libc::MAP_FAILED).then_some(ptr.cast())
+}
+
+#[cfg(unix)]
+unsafe fn unmap(ptr: *mut u8, bytes: usize, _align: usize) {
+    libc::munmap(ptr.cast(), bytes);
+}
+
+#[cfg(windows)]
+fn map(bytes: usize, _align: usize) -> Option<*mut u8> {
+    use windows_sys::Win32::System::Memory::{
+        VirtualAlloc, MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE,
+    };
+    let ptr = unsafe {
+        VirtualAlloc(ptr::null(), bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+    };
+    (!ptr.is_null()).then_some(ptr.cast())
+}
+
+#[cfg(windows)]
+unsafe fn unmap(ptr: *mut u8, _bytes: usize, _align: usize) {
+    use windows_sys::Win32::System::Memory::{VirtualFree, MEM_RELEASE};
+    VirtualFree(ptr.cast(), 0, MEM_RELEASE);
+}
+
+#[cfg(not(any(unix, windows)))]
+fn map(bytes: usize, align: usize) -> Option<*mut u8> {
+    let layout = std::alloc::Layout::from_size_align(bytes, align).ok()?;
+    let ptr = unsafe { std::alloc::alloc(layout) };
+    (!ptr.is_null()).then_some(ptr)
+}
+
+#[cfg(not(any(unix, windows)))]
+unsafe fn unmap(ptr: *mut u8, bytes: usize, align: usize) {
+    let layout = std::alloc::Layout::from_size_align_unchecked(bytes, align);
+    std::alloc::dealloc(ptr, layout);
+}
+
+/// A page's cells: [`PAGE_ROWS`] slots of the pages' width, in one mapping.
+pub(crate) struct PageBuf<T> {
+    ptr: NonNull<T>,
+    cells: usize,
+    /// Where the mapping goes when the buffer does.
+    pool: Pool,
+}
+
+// The buffer is only memory, owned by whoever holds it.
+unsafe impl<T: Send> Send for PageBuf<T> {}
+unsafe impl<T: Sync> Sync for PageBuf<T> {}
+
+impl<T> PageBuf<T> {
+    /// A buffer of `cells` cells, NOT initialized: the caller writes every
+    /// cell before anything reads one (`fill_with`, `copy_from`).
+    pub(crate) fn new(cells: usize, pool: &Pool) -> PageBuf<T> {
+        const {
+            assert!(!mem::needs_drop::<T>() && mem::size_of::<T>() != 0);
+        }
+        #[cfg(test)]
+        LIVE.with(|n| n.set(n.get() + 1));
+        if cells == 0 {
+            return PageBuf {
+                ptr: NonNull::dangling(),
+                cells: 0,
+                pool: pool.clone(),
+            };
+        }
+        let bytes = cells
+            .checked_mul(mem::size_of::<T>())
+            .expect("a page's size");
+        let ptr = pool
+            .take(bytes, mem::align_of::<T>())
+            .and_then(NonNull::new)
+            .unwrap_or_else(|| {
+                std::alloc::handle_alloc_error(
+                    std::alloc::Layout::from_size_align(bytes, mem::align_of::<T>())
+                        .expect("a page's layout"),
+                )
+            });
+        PageBuf {
+            ptr: ptr.cast(),
+            cells,
+            pool: pool.clone(),
+        }
+    }
+
+    /// A buffer of `cells` cells, the `i`th `f(i)`.
+    pub(crate) fn from_fn(
+        cells: usize,
+        pool: &Pool,
+        mut f: impl FnMut(usize) -> T,
+    ) -> PageBuf<T> {
+        let buf = PageBuf::<T>::new(cells, pool);
+        for i in 0..cells {
+            // In bounds, and written once.
+            unsafe { ptr::write(buf.ptr.as_ptr().add(i), f(i)) };
+        }
+        buf
+    }
+
+    /// A copy of `src` (a decoded block's cells, a live page).
+    pub(crate) fn copy_of(src: &[T], pool: &Pool) -> PageBuf<T> {
+        let buf = PageBuf::new(src.len(), pool);
+        // SAFETY: both `src.len()` cells, apart; the cells have no drop
+        // glue and are the plain values a clone would make.
+        unsafe { ptr::copy_nonoverlapping(src.as_ptr(), buf.ptr.as_ptr(), src.len()) };
+        buf
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.cells
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[T] {
+        // SAFETY: initialized by whoever made it (see `new`).
+        unsafe { slice::from_raw_parts(self.ptr.as_ptr(), self.cells) }
+    }
+
+    #[inline]
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [T] {
+        // SAFETY: as above, and `&mut self`.
+        unsafe { slice::from_raw_parts_mut(self.ptr.as_ptr(), self.cells) }
+    }
+}
+
+impl<T> Drop for PageBuf<T> {
+    fn drop(&mut self) {
+        #[cfg(test)]
+        LIVE.with(|n| n.set(n.get().wrapping_sub(1)));
+        if self.cells == 0 {
+            return;
+        }
+        // The cells have no drop glue; the mapping is pooled or unmapped.
+        self.pool.put(Mapping {
+            ptr: self.ptr.cast(),
+            bytes: self.cells * mem::size_of::<T>(),
+            align: mem::align_of::<T>(),
+        });
+    }
+}
+
+impl<T> fmt::Debug for PageBuf<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PageBuf")
+            .field("cells", &self.cells)
+            .finish()
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Page buffers made on this thread and not yet dropped, for tests.
+    static LIVE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Page buffers this thread made that are still alive.
+#[cfg(test)]
+pub(crate) fn live_pages() -> usize {
+    LIVE.with(|n| n.get())
+}
+
+/// A page's cells, plain or compressed.
+pub(crate) enum PageState<T> {
+    /// Not in use.
+    Free,
+    Live(PageBuf<T>),
+    Packed(Arc<Block<T>>),
+}
+
+pub(crate) struct Page<T> {
+    pub(crate) state: PageState<T>,
+    /// Slots in use.
+    pub(crate) live: u16,
+}
+
+/// The pages of one storage, all of one width.
+pub(crate) struct Pages<T> {
+    pages: Vec<Page<T>>,
+    /// Ids of `Free` pages.
+    free: Vec<u32>,
+    width: usize,
+    /// The page being filled and its next slot: rows made together share
+    /// pages. (Never compressed while it's being filled.)
+    cur: Option<(u32, u16)>,
+    pool: Pool,
+}
+
+impl<T> Pages<T> {
+    pub(crate) fn new(width: usize, pool: Pool) -> Pages<T> {
+        Pages {
+            pages: Vec::new(),
+            free: Vec::new(),
+            width,
+            cur: None,
+            pool,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn width(&self) -> usize {
+        self.width
+    }
+
+    pub(crate) fn pool(&self) -> &Pool {
+        &self.pool
+    }
+
+    #[inline]
+    fn split(loc: u32) -> (usize, usize) {
+        debug_assert_ne!(loc, NO_LOC);
+        (loc as usize / PAGE_ROWS, loc as usize % PAGE_ROWS)
+    }
+
+    /// The cells of the row at `loc` (a packed page is read from its block,
+    /// decoding it the first time).
+    #[inline]
+    pub(crate) fn cells(&self, loc: u32) -> &[T] {
+        let (p, slot) = Self::split(loc);
+        let w = self.width;
+        match &self.pages[p].state {
+            // SAFETY: slots `0..PAGE_ROWS` of `w` cells are in the buffer.
+            PageState::Live(buf) => unsafe {
+                slice::from_raw_parts(buf.ptr.as_ptr().add(slot * w), w)
+            },
+            PageState::Packed(block) => &block.cells()[slot * w..(slot + 1) * w],
+            PageState::Free => unreachable!("a row's page is in use"),
+        }
+    }
+
+    /// The cells of the row at `loc` to change: a packed page is made live
+    /// first.
+    #[inline]
+    pub(crate) fn cells_mut(&mut self, loc: u32) -> &mut [T] {
+        let (p, slot) = Self::split(loc);
+        if !matches!(self.pages[p].state, PageState::Live(_)) {
+            self.restore(p);
+        }
+        let w = self.width;
+        match &mut self.pages[p].state {
+            // SAFETY: as in `cells`; `&mut self`.
+            PageState::Live(buf) => unsafe {
+                slice::from_raw_parts_mut(buf.ptr.as_ptr().add(slot * w), w)
+            },
+            _ => unreachable!("restored"),
+        }
+    }
+
+    /// Make page `p` live again, with the cells it holds.
+    #[cold]
+    #[inline(never)]
+    fn restore(&mut self, p: usize) {
+        if let PageState::Packed(block) = &self.pages[p].state {
+            let buf = PageBuf::copy_of(block.cells(), &self.pool);
+            self.pages[p].state = PageState::Live(buf);
+        }
+    }
+
+    /// Make every packed page live.
+    pub(crate) fn restore_all(&mut self) {
+        for p in 0..self.pages.len() {
+            self.restore(p);
+        }
+    }
+
+    /// Whether the row at `loc` is in a packed page.
+    #[inline]
+    pub(crate) fn is_packed(&self, loc: u32) -> bool {
+        matches!(self.pages[Self::split(loc).0].state, PageState::Packed(_))
+    }
+
+    pub(crate) fn pages(&self) -> &[Page<T>] {
+        &self.pages
+    }
+
+    pub(crate) fn page_mut(&mut self, p: usize) -> &mut Page<T> {
+        &mut self.pages[p]
+    }
+
+    /// The page slots are being handed out from, if any.
+    pub(crate) fn filling(&self) -> Option<usize> {
+        self.cur.map(|(p, _)| p as usize)
+    }
+
+    /// The page of `loc`.
+    #[inline]
+    pub(crate) fn page_of(loc: u32) -> usize {
+        loc as usize / PAGE_ROWS
+    }
+}
+
+impl<T: Default> Pages<T> {
+    /// A slot of the page being filled (a new page when it is full): its
+    /// cells are defaults.
+    pub(crate) fn alloc(&mut self) -> u32 {
+        let (p, slot) = match self.cur {
+            Some((p, next)) if (next as usize) < PAGE_ROWS => (p, next),
+            _ => (self.new_page(), 0),
+        };
+        self.cur = ((slot as usize) + 1 < PAGE_ROWS).then_some((p, slot + 1));
+        self.pages[p as usize].live += 1;
+        p * PAGE_ROWS as u32 + slot as u32
+    }
+
+    /// A live page of default cells (taking a free page's place if any).
+    fn new_page(&mut self) -> u32 {
+        let buf = PageBuf::from_fn(PAGE_ROWS * self.width, &self.pool, |_| T::default());
+        let page = Page {
+            state: PageState::Live(buf),
+            live: 0,
+        };
+        match self.free.pop() {
+            Some(p) => {
+                self.pages[p as usize] = page;
+                p
+            }
+            None => {
+                self.pages.push(page);
+                (self.pages.len() - 1) as u32
+            }
+        }
+    }
+
+    /// Give `loc`'s slot up: its page goes with the last of them.
+    pub(crate) fn free(&mut self, loc: u32) {
+        let (p, slot) = Self::split(loc);
+        let w = self.width;
+        let page = &mut self.pages[p];
+        if let PageState::Live(buf) = &mut page.state {
+            // Nothing stale in it for the page's cells to carry on.
+            buf.as_mut_slice()[slot * w..(slot + 1) * w].fill_with(T::default);
+        }
+        page.live -= 1;
+        if page.live == 0 {
+            page.state = PageState::Free;
+            self.free.push(p as u32);
+            if self.cur.is_some_and(|(c, _)| c as usize == p) {
+                self.cur = None;
+            }
+        }
+    }
+}
+
+// A copy of the pages: live ones copied, packed ones shared.
+impl<T> Clone for Pages<T> {
+    fn clone(&self) -> Self {
+        Pages {
+            pages: self
+                .pages
+                .iter()
+                .map(|page| Page {
+                    state: match &page.state {
+                        PageState::Free => PageState::Free,
+                        PageState::Live(buf) => {
+                            PageState::Live(PageBuf::copy_of(buf.as_slice(), &self.pool))
+                        }
+                        PageState::Packed(block) => PageState::Packed(block.clone()),
+                    },
+                    live: page.live,
+                })
+                .collect(),
+            free: self.free.clone(),
+            width: self.width,
+            cur: self.cur,
+            pool: self.pool.clone(),
+        }
+    }
+}
+
+impl<T> fmt::Debug for Pages<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Pages")
+            .field("pages", &self.pages.len())
+            .field("width", &self.width)
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slots_are_handed_out_in_order_and_a_page_goes_with_its_last_row() {
+        let before = live_pages();
+        let mut pages = Pages::<u64>::new(3, Pool::default());
+        let locs: Vec<u32> = (0..PAGE_ROWS + 2).map(|_| pages.alloc()).collect();
+        assert_eq!(locs[0], 0);
+        assert_eq!(locs[PAGE_ROWS], PAGE_ROWS as u32);
+        assert_eq!(live_pages(), before + 2);
+        for &loc in &locs[..PAGE_ROWS] {
+            assert_eq!(pages.cells(loc), &[0, 0, 0]);
+            pages.free(loc);
+        }
+        assert_eq!(live_pages(), before + 1, "the first page is gone");
+        // The second page's rows are still there.
+        pages.cells_mut(locs[PAGE_ROWS])[1] = 7;
+        assert_eq!(pages.cells(locs[PAGE_ROWS]), &[0, 7, 0]);
+        pages.free(locs[PAGE_ROWS]);
+        pages.free(locs[PAGE_ROWS + 1]);
+        assert_eq!(live_pages(), before);
+        // A freed page's id is used again.
+        pages.alloc();
+        assert_eq!(pages.pages().len(), 2);
+    }
+
+    #[test]
+    fn a_freed_slot_is_blank_for_the_page_that_stays() {
+        let mut pages = Pages::<u64>::new(2, Pool::default());
+        let a = pages.alloc();
+        let _b = pages.alloc();
+        pages.cells_mut(a).fill(9);
+        pages.free(a);
+        assert_eq!(pages.cells(a), &[0, 0]);
+    }
+
+    #[test]
+    fn pages_clone_apart() {
+        let mut pages = Pages::<u64>::new(2, Pool::default());
+        let a = pages.alloc();
+        pages.cells_mut(a)[0] = 1;
+        let copy = pages.clone();
+        pages.cells_mut(a)[0] = 2;
+        assert_eq!(copy.cells(a)[0], 1);
+        assert_eq!(pages.cells(a)[0], 2);
+    }
+
+    #[test]
+    fn a_zero_width_page_has_no_mapping() {
+        let mut pages = Pages::<u64>::new(0, Pool::default());
+        let a = pages.alloc();
+        assert!(pages.cells(a).is_empty());
+        pages.free(a);
+    }
+
+    #[test]
+    fn a_pool_keeps_its_own_mappings() {
+        let pool = Pool::default();
+        let a = PageBuf::<u64>::from_fn(64, &pool, |_| 1);
+        let p = a.as_slice().as_ptr();
+        drop(a);
+        let b = PageBuf::<u64>::from_fn(64, &pool, |_| 2);
+        assert_eq!(b.as_slice().as_ptr(), p, "the hot mapping is taken again");
+        assert!(b.as_slice().iter().all(|&x| x == 2));
+        let other = Pool::default();
+        drop(b);
+        let c = PageBuf::<u64>::from_fn(64, &other, |_| 3);
+        assert_ne!(c.as_slice().as_ptr(), p);
+    }
+}

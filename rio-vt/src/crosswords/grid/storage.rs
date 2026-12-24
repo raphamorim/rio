@@ -5,26 +5,29 @@
 use std::cmp::{max, PartialEq};
 use std::mem;
 use std::ops::{Index, IndexMut};
+use std::sync::Arc;
 
-use super::cells::{Cells, SlabCursor};
 use super::compress::{self, Block, HistoryMemory, BLOCK_ROWS};
+use super::marks::{Marks, NO_MARKS};
+use super::pages::{PageState, Pages, Pool, NO_LOC};
 use super::row::RowHdr;
-use super::view::{RowCells, RowMut, RowRef};
+use super::view::{MarksMut, RowCells, RowMut, RowRef};
 use super::{GridSquare, Row};
 use crate::crosswords::square::Square;
 use crate::crosswords::Column;
 use crate::crosswords::Line;
 use rustc_hash::FxHashMap;
-use std::sync::Arc;
 
 /// Maximum number of buffered lines outside of the grid for performance optimization.
 const MAX_CACHE_SIZE: usize = 1_000;
 
 /// A ring buffer for optimizing indexing and rotation.
 ///
-/// The [`Storage::rotate`] and [`Storage::rotate_down`] functions are fast modular additions on
-/// the internal [`zero`] field. As compared with [`slice::rotate_left`] which must rearrange items
-/// in memory.
+/// The ring holds one [`RowHdr`] (eight bytes) per row; a row's cells are
+/// a slot of one of the storage's [`Pages`], found by the header. The
+/// [`Storage::rotate`] and [`Storage::rotate_down`] functions are fast
+/// modular additions on the internal [`zero`] field, and swapping two
+/// lines swaps their headers: cells never move.
 ///
 /// As a consequence, both [`Index`] and [`IndexMut`] are reimplemented for this type to account
 /// for the zeroth element not always being at the start of the allocation.
@@ -33,12 +36,13 @@ const MAX_CACHE_SIZE: usize = 1_000;
 /// implementation is provided. Anything from [`Vec`] that should be exposed must be done so
 /// manually.
 ///
-/// [`slice::rotate_left`]: https://doc.rust-lang.org/std/primitive.slice.html#method.rotate_left
 /// [`Deref`]: std::ops::Deref
 /// [`zero`]: #structfield.zero
 #[derive(Clone, Debug)]
 pub struct Storage<T> {
-    inner: Vec<Row<T>>,
+    /// The rows' headers, in ring order. A header without cells
+    /// (`NO_LOC`) is headroom: a row only costs memory once it's used.
+    hdrs: Vec<RowHdr>,
 
     /// Starting point for the storage of rows.
     ///
@@ -53,31 +57,18 @@ pub struct Storage<T> {
     /// Total number of lines currently active in the terminal (scrollback + visible)
     ///
     /// Shrinking this length allows reducing the number of lines in the scrollback buffer without
-    /// having to truncate the raw `inner` buffer.
-    /// As long as `len` is bigger than `inner`, it is also possible to grow the scrollback buffer
+    /// having to truncate the raw `hdrs` buffer.
+    /// As long as `len` is bigger than `hdrs`, it is also possible to grow the scrollback buffer
     /// without any additional insertions.
     len: usize,
 
-    /// Recycle pool of freed row buffers.
-    ///
-    /// When `truncate` drops rows off the end of the ring it hands their
-    /// allocations here instead of freeing them, and `initialize` refills from
-    /// here before allocating. A column reflow does `take_all` then rebuilds,
-    /// and scrollback growth reuses the same pool, so after the first cycle
-    /// neither path allocates rows. Bounded by `MAX_CACHE_SIZE` so it cannot
-    /// grow without bound.
-    free: Vec<Row<T>>,
+    /// The rows' cells.
+    pages: Pages<T>,
 
-    /// Where the rows the storage makes get their cells: slots of slabs,
-    /// which go back to the OS whole once their rows are compressed
-    /// (`grid::cells`).
-    slabs: SlabCursor<T>,
-
-    /// Where a compression limited to a few blocks stopped, for the next
-    /// call to go on from while the ring is as it was. Anything that
-    /// makes compressed rows plain again forgets it, so the next call
-    /// looks over the whole ring.
-    resume: Option<compress::Resume>,
+    /// The marks of the rows that have some, by cells location (stable
+    /// while a row lives, whatever its place in the ring); read only for
+    /// rows whose header says `has_marks`.
+    marks: FxHashMap<u32, Marks>,
 }
 
 impl<T: PartialEq> PartialEq for Storage<T> {
@@ -86,8 +77,9 @@ impl<T: PartialEq> PartialEq for Storage<T> {
         // starts and how much headroom follows don't matter.
         self.len == other.len
             && (0..self.len).all(|p| {
-                self.inner[(self.zero + p) % self.inner.len()]
-                    == other.inner[(other.zero + p) % other.inner.len()]
+                let a = self.hdrs[(self.zero + p) % self.hdrs.len()];
+                let b = other.hdrs[(other.zero + p) % other.hdrs.len()];
+                self.cells_of(a) == other.cells_of(b)
             })
     }
 }
@@ -98,38 +90,80 @@ impl<T> Storage<T> {
     where
         T: Clone + Default,
     {
+        Self::with_pool(visible_lines, columns, Pool::default())
+    }
+
+    /// [`Self::with_capacity`], mapping its pages through `pool`.
+    pub(crate) fn with_pool(
+        visible_lines: usize,
+        columns: usize,
+        pool: Pool,
+    ) -> Storage<T>
+    where
+        T: Default,
+    {
         // Initialize visible lines; the scrollback buffer is initialized dynamically.
-        let mut slabs = SlabCursor::default();
-        let mut inner = Vec::with_capacity(visible_lines);
-        inner.resize_with(visible_lines, || Row::with_cells(slabs.cells(columns)));
+        let mut pages = Pages::new(columns, pool);
+        let hdrs = (0..visible_lines)
+            .map(|_| Self::hdr_at(pages.alloc()))
+            .collect();
 
         Storage {
-            inner,
+            hdrs,
             zero: 0,
             visible_lines,
             len: visible_lines,
-            free: Vec::new(),
-            slabs,
-            resume: None,
+            pages,
+            marks: FxHashMap::default(),
         }
     }
 
-    /// Make the compressed row at raw `index` plain.
-    #[cold]
-    #[inline(never)]
-    fn unpack_at(&mut self, index: usize)
-    where
-        T: Clone,
-    {
-        self.resume = None;
-        self.inner[index].unpack();
+    /// A blank row's header, on the cells at `loc`.
+    #[inline]
+    fn hdr_at(loc: u32) -> RowHdr {
+        let mut hdr = RowHdr::NEW;
+        hdr.set_loc(loc);
+        hdr
     }
 
-    /// Forget where the last limited compression stopped: the next one
-    /// looks over the whole ring (and drops the decoded copies reads
-    /// left).
-    pub(crate) fn forget_compress_resume(&mut self) {
-        self.resume = None;
+    /// The cells a header points at (none for headroom).
+    #[inline]
+    fn cells_of(&self, hdr: RowHdr) -> &[T] {
+        match hdr.loc() {
+            NO_LOC => &[],
+            loc => self.pages.cells(loc),
+        }
+    }
+
+    /// The marks a header points at.
+    #[inline]
+    fn marks_of(&self, hdr: RowHdr) -> &Marks {
+        if hdr.has_marks() {
+            self.marks.get(&hdr.loc()).unwrap_or(&NO_MARKS)
+        } else {
+            &NO_MARKS
+        }
+    }
+
+    /// How many cells each row has.
+    #[inline]
+    pub(crate) fn columns(&self) -> usize {
+        self.pages.width()
+    }
+
+    /// Give up the cells of the row with header `hdr` (and its marks).
+    fn release(&mut self, hdr: RowHdr)
+    where
+        T: Default,
+    {
+        let loc = hdr.loc();
+        if loc == NO_LOC {
+            return;
+        }
+        if hdr.has_marks() {
+            self.marks.remove(&loc);
+        }
+        self.pages.free(loc);
     }
 
     /// Increase the number of lines in the buffer.
@@ -141,20 +175,17 @@ impl<T> Storage<T> {
         // Number of lines the buffer needs to grow.
         let growage = next - self.visible_lines;
 
-        let columns = self.inner[self.compute_index(Line(0))].cell_count();
-
         // Grow by exactly what's needed. Unlike the scroll path, a resize
         // immediately follows this with a column reflow whose `take_all`
         // discards any spare rows, so the scrollback over-allocation that
-        // `initialize` does would be pure waste here. Pooled rows are reused
-        // first, so a repeated resize (a window drag) allocates nothing.
+        // `initialize` does would be pure waste here.
         let target = self.len + growage;
-        if target > self.inner.len() {
-            self.refill_to(target, columns, false);
+        if target > self.hdrs.len() {
+            self.refill_to(target);
         }
         let from = self.len;
         self.len += growage;
-        self.ensure_cells(from, columns);
+        self.ensure_cells(from);
 
         // Update visible lines.
         self.visible_lines = next;
@@ -162,7 +193,10 @@ impl<T> Storage<T> {
 
     /// Decrease the number of lines in the buffer.
     #[inline]
-    pub fn shrink_visible_lines(&mut self, next: usize) {
+    pub fn shrink_visible_lines(&mut self, next: usize)
+    where
+        T: Default,
+    {
         // Shrink the size without removing any lines.
         let shrinkage = self.visible_lines - next;
         self.shrink_lines(shrinkage);
@@ -173,91 +207,76 @@ impl<T> Storage<T> {
 
     /// Shrink the number of lines in the buffer.
     #[inline]
-    pub fn shrink_lines(&mut self, shrinkage: usize) {
+    pub fn shrink_lines(&mut self, shrinkage: usize)
+    where
+        T: Default,
+    {
         self.len -= shrinkage;
 
         // Free memory.
-        if self.inner.len() > self.len + MAX_CACHE_SIZE {
+        if self.hdrs.len() > self.len + MAX_CACHE_SIZE {
             self.truncate();
         }
     }
 
-    /// Truncate the invisible elements from the raw buffer.
+    /// Truncate the invisible elements from the raw buffer: their cells go
+    /// back to the pages (a page goes with its last row).
     #[inline]
-    pub fn truncate(&mut self) {
+    pub fn truncate(&mut self)
+    where
+        T: Default,
+    {
         self.rezero();
 
-        if self.inner.len() <= self.len {
+        if self.hdrs.len() <= self.len {
             return;
         }
-
-        // Recycle the removed rows instead of freeing them, so a later grow
-        // (resize reflow or scrollback growth) can hand their allocations back
-        // out. Cap retention so the pool cannot grow without bound; any excess
-        // is dropped by the `drain`.
-        let keep = MAX_CACHE_SIZE.saturating_sub(self.free.len());
-        let mut kept = 0;
-        for mut row in self.inner.drain(self.len..) {
-            if kept < keep {
-                // A pooled row comes back blank: it mustn't keep a
-                // compressed block, or a slab its rows left, alive
-                // meanwhile (it gets a slot again when it's used).
-                row.packed = None;
-                if row.inner.in_slab() {
-                    row.inner = Cells::new();
-                }
-                self.free.push(row);
-                kept += 1;
-            }
+        let gone = self.hdrs.split_off(self.len);
+        for hdr in gone {
+            self.release(hdr);
         }
     }
 
     /// Dynamically grow the storage buffer at runtime.
     #[inline]
-    pub fn initialize(&mut self, additional_rows: usize, columns: usize)
+    pub fn initialize(&mut self, additional_rows: usize, _columns: usize)
     where
         T: Clone + Default,
     {
-        if self.len + additional_rows > self.inner.len() {
+        if self.len + additional_rows > self.hdrs.len() {
             // Keep the scrollback over-allocation headroom (amortizes the
-            // per-line growth as content scrolls into history), sourcing rows
-            // from the recycle pool before allocating new ones.
-            let realloc_size = self.inner.len() + max(additional_rows, MAX_CACHE_SIZE);
-            self.refill_to(realloc_size, columns, true);
+            // per-line growth as content scrolls into history).
+            let realloc_size = self.hdrs.len() + max(additional_rows, MAX_CACHE_SIZE);
+            self.refill_to(realloc_size);
         }
 
         let from = self.len;
         self.len += additional_rows;
-        self.ensure_cells(from, columns);
+        self.ensure_cells(from);
     }
 
     /// Give the rows from the `from`th in ring order to `len` the cells
     /// the ring's headroom rows come without: a row only costs memory
     /// once it's in use.
     #[inline]
-    fn ensure_cells(&mut self, from: usize, columns: usize)
+    fn ensure_cells(&mut self, from: usize)
     where
         T: Default,
     {
-        self.ensure_range(from, self.len, columns);
+        self.ensure_range(from, self.len);
     }
 
     /// The same for rows `from..to` in ring order.
     #[inline]
-    fn ensure_range(&mut self, from: usize, to: usize, columns: usize)
+    fn ensure_range(&mut self, from: usize, to: usize)
     where
         T: Default,
     {
-        let n = self.inner.len();
+        let n = self.hdrs.len();
         for i in from..to {
-            let row = &mut self.inner[(self.zero + i) % n];
-            if row.inner.is_empty() && row.packed.is_none() && columns > 0 {
-                if row.inner.capacity() >= columns {
-                    // A pooled row's buffer.
-                    row.inner.resize_with(columns, T::default);
-                } else {
-                    row.inner = self.slabs.cells(columns);
-                }
+            let hdr = &mut self.hdrs[(self.zero + i) % n];
+            if hdr.loc() == NO_LOC {
+                hdr.set_loc(self.pages.alloc());
             }
         }
     }
@@ -265,62 +284,35 @@ impl<T> Storage<T> {
     /// After a rotation by `count`: the rows it brought into the lines in
     /// use may be headroom ones, still without cells.
     #[inline]
-    fn ensure_entrants(&mut self, count: isize, columns: usize)
+    fn ensure_entrants(&mut self, count: isize)
     where
         T: Default,
     {
         let n = count.unsigned_abs().min(self.len);
         if count < 0 {
-            self.ensure_range(0, n, columns);
+            self.ensure_range(0, n);
         } else {
-            self.ensure_range(self.len - n, self.len, columns);
+            self.ensure_range(self.len - n, self.len);
         }
     }
 
-    /// Grow `inner` up to `target` rows, reusing pooled row buffers first and
-    /// then bulk-allocating the remainder. The new rows come last in ring
-    /// order. They go in at the ring's `zero` and `zero` moves up past them,
-    /// which shifts the rows after it once, where rotating the whole ring
-    /// to `zero == 0` first would move them all through a cycle.
+    /// Grow the ring up to `target` rows of headroom (no cells yet). The
+    /// new rows come last in ring order. They go in at the ring's `zero`
+    /// and `zero` moves up past them, which shifts the rows after it once,
+    /// where rotating the whole ring to `zero == 0` first would move them
+    /// all through a cycle.
     #[inline]
-    fn refill_to(&mut self, target: usize, columns: usize, lazy: bool)
-    where
-        T: Clone + Default,
-    {
-        if self.inner.len() >= target {
+    fn refill_to(&mut self, target: usize) {
+        if self.hdrs.len() >= target {
             return;
         }
-        let add = target - self.inner.len();
-
-        let mut rows = Vec::with_capacity(add);
-        while rows.len() < add {
-            match self.free.pop() {
-                Some(mut row) => {
-                    if lazy {
-                        // Headroom: cells when it's used (`ensure_range`),
-                        // the pooled buffer, if any, then.
-                        row.recycle_blank();
-                    } else {
-                        row.inner.move_into(&mut self.slabs, columns);
-                        row.recycle(columns);
-                    }
-                    rows.push(row);
-                }
-                None => break,
-            }
-        }
-        if lazy {
-            // Headroom: no cells until a row is used (`ensure_cells`).
-            rows.resize_with(add, Row::default);
-        } else {
-            let slabs = &mut self.slabs;
-            rows.resize_with(add, || Row::with_cells(slabs.cells(columns)));
-        }
+        let add = target - self.hdrs.len();
+        let rows = std::iter::repeat_n(RowHdr::NEW, add);
 
         if self.zero == 0 {
-            self.inner.append(&mut rows);
+            self.hdrs.extend(rows);
         } else {
-            self.inner.splice(self.zero..self.zero, rows);
+            self.hdrs.splice(self.zero..self.zero, rows);
             self.zero += add;
         }
     }
@@ -344,63 +336,144 @@ impl<T> Storage<T> {
             return;
         }
         let mut idx = self.compute_index(start);
-        let len = self.inner.len();
+        let len = self.hdrs.len();
         for _ in 0..count {
-            self.inner[idx].set_dirty(true);
+            self.hdrs[idx].set_dirty(true);
             idx = if idx == 0 { len - 1 } else { idx - 1 };
         }
     }
 
-    /// The dirty bit of the row at `line` as it is stored: a compressed
-    /// row's own, read without decoding it.
+    /// The dirty bit of the row at `line`: a compressed row's own, read
+    /// without decoding it.
     #[inline]
     pub fn is_dirty(&self, line: Line) -> bool {
-        self.inner[self.compute_index(line)].dirty()
+        self.hdrs[self.compute_index(line)].dirty()
     }
 
     /// The OSC 133 mark of the row at `line`, read without decoding a
     /// compressed row (it keeps its mark).
     #[inline]
     pub fn semantic_prompt(&self, line: Line) -> super::row::SemanticPrompt {
-        self.inner[self.compute_index(line)].semantic_prompt()
+        self.hdrs[self.compute_index(line)].prompt()
     }
 
-    /// Set the dirty bit of the row at `line` as it is stored: a
-    /// compressed row stays compressed.
+    /// Set the dirty bit of the row at `line`: a compressed row stays
+    /// compressed.
     #[inline]
     pub fn set_dirty(&mut self, line: Line, dirty: bool) {
         let index = self.compute_index(line);
-        self.inner[index].set_dirty(dirty);
+        self.hdrs[index].set_dirty(dirty);
     }
 
-    /// Iterate every stored row. Order is the raw ring order, not logical line
-    /// order, which is fine for whole-buffer predicates and per-row edits that
-    /// don't depend on position (the resize in-place fast paths). Rows as
-    /// stored: a compressed one's cells are in its block (see
-    /// [`Row::resolved`]), so it is crate-internal.
+    /// Every stored row's header, in raw ring order (not logical line
+    /// order): for whole-buffer predicates that don't depend on position.
+    /// Nothing is decoded.
     #[inline]
-    pub(crate) fn rows(&self) -> std::slice::Iter<'_, Row<T>> {
-        self.inner.iter()
+    pub(crate) fn hdrs(&self) -> impl ExactSizeIterator<Item = RowHdr> + '_ {
+        self.hdrs.iter().copied()
     }
 
-    /// Grow every stored row to `columns`, in place, reusing each row's
-    /// existing allocation where it already has the capacity. Used by the
+    /// Every stored row, in raw ring order (a compressed row's page is
+    /// decoded as it is read).
+    pub(crate) fn rows(&self) -> impl ExactSizeIterator<Item = RowRef<'_, T>> + '_ {
+        self.hdrs.iter().map(|&hdr| RowRef {
+            hdr,
+            cells: self.cells_of(hdr),
+            marks: self.marks_of(hdr),
+        })
+    }
+
+    /// Visit the cells of every stored row (the ring's spare rows too),
+    /// as the mark-and-sweeps do: `row` gets each plain row's header and
+    /// cells, `packed` each compressed page once (its cells aren't
+    /// decoded).
+    pub(crate) fn walk_cells(
+        &self,
+        mut row: impl FnMut(RowHdr, &[T]),
+        mut packed: impl FnMut(&Block<T>),
+    ) {
+        let mut seen = vec![false; self.pages.pages().len()];
+        for &hdr in &self.hdrs {
+            let loc = hdr.loc();
+            if loc == NO_LOC {
+                continue;
+            }
+            let p = Pages::<T>::page_of(loc);
+            match &self.pages.pages()[p].state {
+                PageState::Live(_) => row(hdr, self.pages.cells(loc)),
+                PageState::Packed(block) => {
+                    if !mem::replace(&mut seen[p], true) {
+                        packed(block);
+                    }
+                }
+                PageState::Free => {}
+            }
+        }
+    }
+
+    /// Move every row to pages of `columns` cells (the same rows in the
+    /// same ring places): `fill` writes each one's cells into the new
+    /// ones from the old, and returns its header (it has the new
+    /// location).
+    fn rewidth(
+        &mut self,
+        columns: usize,
+        mut fill: impl FnMut(RowHdr, &[T], &mut [T], Option<&mut Marks>) -> RowHdr,
+    ) where
+        T: Default,
+    {
+        let mut pages = Pages::new(columns, self.pages.pool().clone());
+        let mut marks: FxHashMap<u32, Marks> = FxHashMap::default();
+        for i in 0..self.hdrs.len() {
+            let hdr = self.hdrs[i];
+            let loc = hdr.loc();
+            if loc == NO_LOC {
+                continue;
+            }
+            let new_loc = pages.alloc();
+            let mut row_marks = if hdr.has_marks() {
+                self.marks.remove(&loc)
+            } else {
+                None
+            };
+            let mut hdr = fill(
+                hdr,
+                self.pages.cells(loc),
+                pages.cells_mut(new_loc),
+                row_marks.as_mut(),
+            );
+            hdr.set_loc(new_loc);
+            if let Some(m) = row_marks.filter(|m| !m.is_empty()) {
+                marks.insert(new_loc, m);
+            } else {
+                hdr.set_has_marks(false);
+            }
+            self.hdrs[i] = hdr;
+        }
+        self.pages = pages;
+        self.marks = marks;
+    }
+
+    /// Grow every stored row to `columns`, in place. Used by the
     /// no-reflow column grow fast path.
     #[inline]
     pub fn grow_all_rows(&mut self, columns: usize)
     where
         T: Clone + Default + PartialEq + GridSquare,
     {
-        for row in &mut self.inner {
-            if row.inner.is_empty() && row.packed.is_none() {
-                // Headroom, still without cells.
-                continue;
-            }
-            row.unpack_into(&mut self.slabs);
-            // Into a slot that has the room, not a buffer of its own.
-            row.inner.move_into(&mut self.slabs, columns);
-            row.grow(columns);
+        if columns <= self.columns() {
+            return;
         }
+        self.rewidth(columns, |hdr, old, new, _| {
+            new[..old.len()].clone_from_slice(old);
+            // The new cells are defaults, or the row's trailing fill
+            // repeated.
+            if hdr.fill_tail() && !old.is_empty() && super::view::ends_with_fill(old) {
+                let fill = old[old.len() - 1].clone();
+                new[old.len()..].fill(fill);
+            }
+            hdr
+        });
     }
 
     /// Truncate every stored row to `columns`, in place. Used by the no-reflow
@@ -411,26 +484,27 @@ impl<T> Storage<T> {
     where
         T: Clone + Default,
     {
-        for row in &mut self.inner {
-            if row.inner.is_empty() && row.packed.is_none() {
-                continue;
-            }
-            row.unpack_into(&mut self.slabs);
-            row.truncate_columns(columns);
+        if columns >= self.columns() {
+            return;
         }
+        self.rewidth(columns, |mut hdr, old, new, marks| {
+            new.clone_from_slice(&old[..columns]);
+            if let Some(marks) = marks {
+                marks.truncate(columns);
+            }
+            hdr.or_fill_tail(hdr.occ() >= columns);
+            hdr.set_occ(std::cmp::min(hdr.occ(), columns));
+            hdr.set_dirty(true);
+            hdr
+        });
     }
 
-    /// Swap two lines' rows.
-    ///
-    /// A plain `slice::swap`: a hand-rolled word loop here used to assume
-    /// `Row`'s size in words, which differs between 64- and 32-bit targets
-    /// (wasm) and changes with its fields; the compiler makes the same word
-    /// copies of this.
+    /// Swap two lines' rows: their headers (the cells stay where they are).
     #[inline]
     pub fn swap(&mut self, a: Line, b: Line) {
         let a = self.compute_index(a);
         let b = self.compute_index(b);
-        self.inner.swap(a, b);
+        self.hdrs.swap(a, b);
     }
 
     /// Rotate the grid, moving all lines up/down in history.
@@ -439,19 +513,14 @@ impl<T> Storage<T> {
     where
         T: Default,
     {
-        debug_assert!(count.unsigned_abs() <= self.inner.len());
+        debug_assert!(count.unsigned_abs() <= self.hdrs.len());
 
-        let len = self.inner.len();
-        let columns = self.inner[self.zero].cell_count();
+        let len = self.hdrs.len();
         self.zero = (self.zero as isize + count + len as isize) as usize % len;
-        self.ensure_entrants(count, columns);
+        self.ensure_entrants(count);
     }
 
     /// Rotate all existing lines down in history.
-    ///
-    /// This is a faster, specialized version of [`rotate_left`].
-    ///
-    /// [`rotate_left`]: https://doc.rust-lang.org/std/vec/struct.Vec.html#method.rotate_left
     #[inline]
     pub fn rotate_down(&mut self, count: usize)
     where
@@ -460,27 +529,64 @@ impl<T> Storage<T> {
         self.rotate(count as isize);
     }
 
-    /// Update the raw storage buffer.
+    /// Replace every row: `rows` (all `columns` wide, as the first is) are
+    /// the storage's, oldest first.
     #[inline]
-    pub fn replace_inner(&mut self, vec: Vec<Row<T>>) {
-        self.len = vec.len();
-        self.inner = vec;
+    pub fn replace_inner(&mut self, rows: Vec<Row<T>>)
+    where
+        T: Clone + Default,
+    {
+        let columns = rows.first().map_or(self.columns(), Row::len);
+        let mut pages = Pages::new(columns, self.pages.pool().clone());
+        let mut marks = FxHashMap::default();
+        let mut hdrs = Vec::with_capacity(rows.len());
+        for row in rows {
+            let loc = pages.alloc();
+            let cells = pages.cells_mut(loc);
+            debug_assert_eq!(row.inner.len(), columns, "rows of one width");
+            let n = row.inner.len().min(columns);
+            cells[..n].clone_from_slice(&row.inner[..n]);
+            let mut hdr = row.hdr;
+            hdr.set_loc(loc);
+            let row_marks = row.marks().clone();
+            hdr.set_has_marks(!row_marks.is_empty());
+            if !row_marks.is_empty() {
+                marks.insert(loc, row_marks);
+            }
+            hdrs.push(hdr);
+        }
+        self.len = hdrs.len();
+        self.hdrs = hdrs;
+        self.pages = pages;
+        self.marks = marks;
         self.zero = 0;
-        self.resume = None;
     }
 
-    /// Remove all rows from storage.
+    /// Remove all rows from storage, oldest first.
     #[inline]
-    pub fn take_all(&mut self) -> Vec<Row<T>> {
+    pub fn take_all(&mut self) -> Vec<Row<T>>
+    where
+        T: Clone + Default,
+    {
         self.truncate();
 
-        let mut buffer = Vec::new();
-
-        mem::swap(&mut buffer, &mut self.inner);
+        let hdrs = mem::take(&mut self.hdrs);
+        let mut marks = mem::take(&mut self.marks);
+        let rows = hdrs
+            .iter()
+            .map(|&hdr| {
+                let mut row = Row::with_cells(self.cells_of(hdr).to_vec());
+                row.hdr = hdr;
+                row.hdr.set_loc(NO_LOC);
+                if hdr.has_marks() {
+                    row.set_marks(marks.remove(&hdr.loc()).unwrap_or_default());
+                }
+                row
+            })
+            .collect();
         self.len = 0;
-        self.resume = None;
-
-        buffer
+        self.pages = Pages::new(self.pages.width(), self.pages.pool().clone());
+        rows
     }
 
     /// Compute actual index in underlying storage given the requested index.
@@ -496,10 +602,10 @@ impl<T> Storage<T> {
 
         // Use if/else instead of remainder here to improve performance.
         //
-        // Requires `zeroed` to be smaller than `self.inner.len() * 2`,
-        // but both `self.zero` and `requested` are always smaller than `self.inner.len()`.
-        if zeroed >= self.inner.len() {
-            zeroed - self.inner.len()
+        // Requires `zeroed` to be smaller than `self.hdrs.len() * 2`,
+        // but both `self.zero` and `requested` are always smaller than `self.hdrs.len()`.
+        if zeroed >= self.hdrs.len() {
+            zeroed - self.hdrs.len()
         } else {
             zeroed
         }
@@ -512,7 +618,7 @@ impl<T> Storage<T> {
             return;
         }
 
-        self.inner.rotate_left(self.zero);
+        self.hdrs.rotate_left(self.zero);
         self.zero = 0;
     }
 }
@@ -522,58 +628,107 @@ impl<T> Storage<T> {
     /// cells are read from its block).
     #[inline]
     pub fn row(&self, line: Line) -> RowRef<'_, T> {
-        self.row_at(line).as_ref()
+        let hdr = self.hdrs[self.compute_index(line)];
+        RowRef {
+            hdr,
+            cells: self.pages.cells(hdr.loc()),
+            marks: self.marks_of(hdr),
+        }
     }
 
     /// Replace the row at `line` (tests).
     #[cfg(test)]
-    pub(crate) fn set_row(&mut self, line: Line, row: Row<T>) {
+    pub(crate) fn set_row(&mut self, line: Line, row: Row<T>)
+    where
+        T: Clone,
+    {
         let index = self.compute_index(line);
-        self.inner[index] = row;
+        let loc = self.hdrs[index].loc();
+        self.pages.cells_mut(loc).clone_from_slice(&row.inner);
+        let mut hdr = row.hdr;
+        hdr.set_loc(loc);
+        hdr.set_has_marks(!row.marks().is_empty());
+        self.marks.remove(&loc);
+        if !row.marks().is_empty() {
+            self.marks.insert(loc, row.marks().clone());
+        }
+        self.hdrs[index] = hdr;
     }
 
-    /// The row at `line`, a compressed one read from its block.
-    #[inline]
-    pub(crate) fn row_at(&self, line: Line) -> &Row<T> {
-        self.inner[self.compute_index(line)].resolved()
+    /// A storage over `rows` in raw ring order (tests).
+    #[cfg(test)]
+    pub(crate) fn from_rows(
+        rows: Vec<Row<T>>,
+        zero: usize,
+        visible_lines: usize,
+        len: usize,
+    ) -> Storage<T>
+    where
+        T: Clone + Default,
+    {
+        let mut storage =
+            Storage::with_pool(0, rows.first().map_or(0, Row::len), Pool::default());
+        storage.replace_inner(rows);
+        storage.zero = zero;
+        storage.visible_lines = visible_lines;
+        storage.len = len;
+        storage
+    }
+
+    /// The row at `line` as a `Row` of its own (tests).
+    #[cfg(test)]
+    pub(crate) fn row_owned(&self, line: Line) -> Row<T>
+    where
+        T: Clone + Default,
+    {
+        Row::from_ref(self.row(line))
     }
 
     /// The row's header, without touching its cells (a compressed row
     /// stays compressed).
     #[inline]
     pub fn hdr(&self, line: Line) -> RowHdr {
-        self.inner[self.compute_index(line)].hdr
+        self.hdrs[self.compute_index(line)]
     }
 
     /// The row's header to change, without touching its cells.
     #[inline]
     pub fn hdr_mut(&mut self, line: Line) -> &mut RowHdr {
         let index = self.compute_index(line);
-        &mut self.inner[index].hdr
+        &mut self.hdrs[index]
     }
 }
 
-impl<T: Clone> Storage<T> {
-    /// The row to write; a compressed one is made plain first.
+impl<T> Storage<T> {
+    /// The row to write; a compressed one's page is made live first.
     #[inline]
     pub fn row_mut(&mut self, line: Line) -> RowMut<'_, T> {
-        self.row_at_mut(line).as_mut()
+        let index = self.compute_index(line);
+        self.row_mut_at(index)
     }
 
-    /// The row at `line` to change, a compressed one made plain first.
     #[inline]
-    pub(crate) fn row_at_mut(&mut self, line: Line) -> &mut Row<T> {
-        let index = self.compute_index(line);
-        if self.inner[index].is_compressed() {
-            self.unpack_at(index);
+    fn row_mut_at(&mut self, index: usize) -> RowMut<'_, T> {
+        let hdr = &mut self.hdrs[index];
+        let loc = hdr.loc();
+        RowMut {
+            cells: self.pages.cells_mut(loc),
+            marks: MarksMut::Table {
+                map: &mut self.marks,
+                loc,
+            },
+            hdr,
         }
-        &mut self.inner[index]
     }
 
     /// The cell to write: the row's header follows (`occ`, the dirty bit).
     #[inline]
     pub fn cell_mut(&mut self, line: Line, column: Column) -> &mut T {
-        &mut self.row_at_mut(line)[column]
+        let index = self.compute_index(line);
+        let hdr = &mut self.hdrs[index];
+        let cells = self.pages.cells_mut(hdr.loc());
+        hdr.touch(cells.len(), Some(column.0 + 1));
+        &mut cells[column.0]
     }
 }
 
@@ -583,63 +738,58 @@ impl<T> Index<Line> for Storage<T> {
     /// The row's cells, a compressed row read from its block.
     #[inline]
     fn index(&self, index: Line) -> &RowCells<T> {
-        RowCells::new(&self.row_at(index).inner)
+        let hdr = self.hdrs[self.compute_index(index)];
+        RowCells::new(self.pages.cells(hdr.loc()))
     }
 }
 
-impl<T: Clone> IndexMut<Line> for Storage<T> {
-    /// The row's cells to change, a compressed row made plain first. The
-    /// header takes the whole row as written (`occ` the width, the dirty
-    /// bit): a write that keeps `occ` precise goes through [`Self::row_mut`]
-    /// or [`Self::cell_mut`].
+impl<T> IndexMut<Line> for Storage<T> {
+    /// The row's cells to change, a compressed row's page made live first.
+    /// The header takes the whole row as written (`occ` the width, the
+    /// dirty bit): a write that keeps `occ` precise goes through
+    /// [`Self::row_mut`] or [`Self::cell_mut`].
     #[inline]
     fn index_mut(&mut self, index: Line) -> &mut RowCells<T> {
-        let row = self.row_at_mut(index);
-        row.hdr.set_occ(row.inner.len());
-        row.hdr.or_fill_tail(true);
-        row.hdr.set_dirty(true);
-        RowCells::new_mut(&mut row.inner)
+        let index = self.compute_index(index);
+        let hdr = &mut self.hdrs[index];
+        let cells = self.pages.cells_mut(hdr.loc());
+        hdr.touch(cells.len(), None);
+        RowCells::new_mut(cells)
     }
 }
 
 impl<T: Clone + Default> Storage<T> {
     /// The row to overwrite whole: a compressed one comes back blank (its
-    /// width kept) instead of decoded.
-    #[inline]
-    pub fn index_mut_discard(&mut self, index: Line) -> &mut Row<T> {
-        let index = self.compute_index(index);
-        let row = &mut self.inner[index];
-        if row.is_compressed() {
-            // Output recycling compressed history: cells from the slab
-            // the rows before it took theirs from.
-            self.resume = None;
-            row.discard_packed_into(&mut self.slabs);
-        }
-        row
-    }
-
-    /// [`Self::row_mut`] for a row to overwrite whole: a compressed one
-    /// comes back blank instead of decoded.
+    /// width kept) instead of decoded: it gives its slot up (its page dies
+    /// with its last row) for one of the page being filled.
     #[inline]
     pub fn row_mut_discard(&mut self, line: Line) -> RowMut<'_, T> {
-        self.index_mut_discard(line).as_mut()
+        let index = self.compute_index(line);
+        let loc = self.hdrs[index].loc();
+        if self.pages.is_packed(loc) {
+            self.discard_packed(index);
+        }
+        self.row_mut_at(index)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn discard_packed(&mut self, index: usize) {
+        let hdr = self.hdrs[index];
+        self.release(hdr);
+        let hdr = &mut self.hdrs[index];
+        hdr.set_loc(self.pages.alloc());
+        hdr.set_has_marks(false);
+        hdr.set_dirty(true);
     }
 
     /// Make every compressed row plain again (before a column resize,
     /// which rewrites every row).
     pub fn decompress_all(&mut self) {
-        self.resume = None;
-        // The spare rows past `len` go to the pool first (as `take_all`
+        // The spare rows past `len` are dropped first (as `take_all`
         // would do): decoding them would be wasted.
         self.truncate();
-        for row in &mut self.inner {
-            row.unpack_into(&mut self.slabs);
-        }
-    }
-
-    /// A blank row of `columns` cells, in a slab slot.
-    pub(crate) fn new_row(&mut self, columns: usize) -> Row<T> {
-        Row::with_cells(self.slabs.cells(columns))
+        self.pages.restore_all();
     }
 }
 
@@ -649,214 +799,90 @@ impl Storage<Square> {
     /// that left the history for a later grow to show again).
     #[inline]
     fn ring_index(&self, positive: usize) -> usize {
-        (self.zero + positive) % self.inner.len()
+        (self.zero + positive) % self.hdrs.len()
     }
 
-    /// Compress the plain rows from `newest` rows up from the bottom line
-    /// to the top of the ring (the oldest history, then the spare rows),
-    /// `BLOCK_ROWS` at a time, at most `max_blocks` new blocks (`None`: no
-    /// limit). First drops the decoded copies reads made of blocks there.
-    /// A run of plain rows is compressed when it fills a block or a
-    /// compressed row follows it; the newest ones wait for a full block.
-    /// Returns whether rows were left plain for the limit; then `resume`
-    /// keeps where it stopped, and a call on the same ring goes on from
-    /// there (with its first pass over the ring done), so a pass in steps
-    /// costs about what one call does.
+    /// Compress the pages whose rows are all in the history from `newest`
+    /// rows up from the bottom line to the top of the ring (the oldest
+    /// history, then the spare rows), oldest first, at most `max_blocks`
+    /// new blocks (`None`: no limit); a page decoded by reads is encoded
+    /// again, dropping its copy. The page rows are still being added to
+    /// waits until it's full. Returns whether pages were left plain for
+    /// the limit.
     pub(crate) fn compress_from(
         &mut self,
         newest: usize,
         max_blocks: Option<usize>,
     ) -> bool {
-        let mut resume = self.resume.take();
-        let more = self.compress_rows(newest, max_blocks, &mut resume);
-        self.resume = resume;
-        self.slabs.release_unused();
+        let more = self.compress_pages(newest, max_blocks);
         // Idle (this is the embedder's pass): nothing decoded for a read is
         // kept resident for the next one.
-        self.slabs.pool().settle();
+        self.pages.pool().settle();
         more
     }
 
-    fn compress_rows(
-        &mut self,
-        newest: usize,
-        max_blocks: Option<usize>,
-        resume: &mut Option<compress::Resume>,
-    ) -> bool {
-        let top = self.inner.len();
+    fn compress_pages(&mut self, newest: usize, max_blocks: Option<usize>) -> bool {
+        let top = self.hdrs.len();
         if newest >= top {
-            *resume = None;
             return false;
         }
-        // Oldest first: the k-th row's raw index.
+        // The history, oldest first: the k-th row's raw index.
         let count = top - newest;
-        let zero = self.zero;
-        let order = move |k: usize| (zero + top - 1 - k) % top;
-        // (Not `newest`: scrolling the viewport doesn't change where the
-        // pass is in the ring, counted from the oldest row.)
-        let ring = (zero, top, self.len);
-        if let Some(at) = resume.take().filter(|r| r.ring == ring) {
-            return self.encode_from(order, count, at.k, max_blocks, ring, resume);
-        }
+        let order = |k: usize| (self.zero + top - 1 - k) % top;
 
-        let live = self.live_counts();
-        self.unpack_sparse(&order, count, max_blocks.is_some(), &live);
-
-        self.encode_from(order, count, 0, max_blocks, ring, resume)
-    }
-
-    /// How many rows still point at each encoding (the viewport's too), and
-    /// how many it holds: its key to `(rows, of)`. One whose rows were
-    /// mostly written (and so made plain) is unpacked whole and compressed
-    /// again with them, so a few rows don't keep all of it. A block's rows
-    /// sit together, so the last one looked up is nearly always the one.
-    fn live_counts(&self) -> FxHashMap<*const compress::Encoded, (usize, usize)> {
-        let mut live: FxHashMap<*const compress::Encoded, (usize, usize)> =
-            FxHashMap::default();
-        let mut run: Option<(*const compress::Encoded, usize, usize)> = None;
-        let mut flush = |done: (*const compress::Encoded, usize, usize)| {
-            live.entry(done.0).or_insert((0, done.2)).0 += done.1;
-        };
-        for row in &self.inner {
-            let Some(block) = &row.packed else { continue };
-            let key = Arc::as_ptr(&block.data);
-            match &mut run {
-                Some((k, rows, _)) if *k == key => *rows += 1,
-                _ => {
-                    if let Some(done) = run.take() {
-                        flush(done);
-                    }
-                    run = Some((key, 1, block.len()));
-                }
-            }
-        }
-        if let Some(done) = run {
-            flush(done);
-        }
-        live
-    }
-
-    /// Where, counting rows oldest first, the decoded blocks stay decoded:
-    /// a pass in steps (while someone may be looking) keeps the decoded
-    /// block just above the viewport: what's drawn reads a little past its
-    /// top (a search's matches running into it), and dropped it would be
-    /// decoded again by the next frame, and dropped again.
-    fn keep_decoded_from(count: usize, stepped: bool) -> usize {
-        if stepped {
-            count.saturating_sub(BLOCK_ROWS)
-        } else {
-            count
-        }
-    }
-
-    /// The first part of a compression pass, over the rows oldest first
-    /// (`order`, `count` of them): rows of a sparse block (per `live`) are
-    /// unpacked, to be compressed again with the rows around them. (The
-    /// blocks reads decoded are unpacked as the encoding goes over them:
-    /// a decoded block doesn't keep its encoding, like Ghostty's decoded
-    /// pages, so it's encoded again, a block at a time, within the limit.)
-    fn unpack_sparse(
-        &mut self,
-        order: &impl Fn(usize) -> usize,
-        count: usize,
-        stepped: bool,
-        live: &FxHashMap<*const compress::Encoded, (usize, usize)>,
-    ) {
-        let sparse = |data: *const compress::Encoded| {
-            live.get(&data).is_some_and(|&(rows, of)| rows * 2 < of)
-        };
-        // The last block looked up, and whether its rows are unpacked.
-        let mut prev: Option<(*const Block<Square>, bool)> = None;
-        let keep = Self::keep_decoded_from(count, stepped);
+        // Rows of the history in each page, and the pages as the oldest
+        // row of each comes.
+        let mut hist = vec![0u16; self.pages.pages().len()];
+        let mut pages = Vec::new();
         for k in 0..count {
-            let index = order(k);
-            let row = &mut self.inner[index];
-            let Some(block) = &row.packed else { continue };
-            if k >= keep && block.is_decoded() {
+            let loc = self.hdrs[order(k)].loc();
+            if loc == NO_LOC {
                 continue;
             }
-            let key = Arc::as_ptr(block);
-            let unpack = match prev {
-                Some((p, unpack)) if p == key => unpack,
-                _ => {
-                    let unpack = sparse(Arc::as_ptr(&block.data));
-                    prev = Some((key, unpack));
-                    unpack
+            let p = Pages::<Square>::page_of(loc);
+            if hist[p] == 0 {
+                pages.push(p);
+            }
+            hist[p] += 1;
+        }
+        // A pass in steps (while someone may be looking) keeps the decoded
+        // pages of the history just above the viewport: what's drawn reads
+        // a little past its top (a search's matches running into it), and
+        // dropped it would be decoded again by the next frame, and dropped
+        // again.
+        let mut protect = Vec::new();
+        if max_blocks.is_some() {
+            for k in count.saturating_sub(BLOCK_ROWS)..count {
+                let loc = self.hdrs[order(k)].loc();
+                if loc != NO_LOC {
+                    protect.push(Pages::<Square>::page_of(loc));
                 }
-            };
-            if unpack {
-                row.unpack_into(&mut self.slabs);
             }
         }
-    }
 
-    /// The run of plain rows starting at the `k`-th (oldest first), at most
-    /// a block of them, as their raw indices; `k` moves past them. The rows
-    /// of a decoded block before `keep` (see [`Self::keep_decoded_from`])
-    /// are unpacked into it. Empty when the row at `k` is compressed, or
-    /// has no cells (headroom).
-    fn next_run(
-        &mut self,
-        order: &impl Fn(usize) -> usize,
-        count: usize,
-        keep: usize,
-        k: &mut usize,
-        run: &mut Vec<usize>,
-    ) {
-        run.clear();
-        while *k < count && run.len() < BLOCK_ROWS {
-            let index = order(*k);
-            let row = &mut self.inner[index];
-            match &row.packed {
-                Some(block) if block.is_decoded() && *k < keep => {
-                    row.unpack_into(&mut self.slabs);
-                }
-                Some(_) => break,
-                None if row.inner.is_empty() => break,
-                None => {}
-            }
-            run.push(index);
-            *k += 1;
-        }
-    }
-
-    /// The encoding part of [`Self::compress_from`], from the `k`-th row.
-    fn encode_from(
-        &mut self,
-        order: impl Fn(usize) -> usize,
-        count: usize,
-        mut k: usize,
-        max_blocks: Option<usize>,
-        ring: (usize, usize, usize),
-        resume: &mut Option<compress::Resume>,
-    ) -> bool {
-        let keep = Self::keep_decoded_from(count, max_blocks.is_some());
+        let filling = self.pages.filling();
         let mut made = 0;
-        let mut run = Vec::with_capacity(BLOCK_ROWS);
-        while k < count {
-            self.next_run(&order, count, keep, &mut k, &mut run);
-            let full = run.len() == BLOCK_ROWS;
-            let before_packed = k < count;
-            if run.is_empty() || !(full || before_packed) {
-                // A compressed row, or the newest rows short of a block.
-                k += 1;
+        for p in pages {
+            let page = &self.pages.pages()[p];
+            // Only pages the history owns whole, and not the one still
+            // being filled.
+            if page.live != hist[p] || Some(p) == filling {
                 continue;
             }
+            let pool = self.pages.pool();
+            let block = match &page.state {
+                PageState::Live(buf) => compress::encode(buf.as_slice(), pool),
+                PageState::Packed(block)
+                    if block.is_decoded() && !protect.contains(&p) =>
+                {
+                    compress::encode(block.cells(), pool)
+                }
+                _ => continue,
+            };
             if max_blocks.is_some_and(|max| made >= max) {
-                *resume = Some(compress::Resume {
-                    ring,
-                    k: k - run.len(),
-                });
                 return true;
             }
-            let rows: Vec<&Row<Square>> = run.iter().map(|&j| &self.inner[j]).collect();
-            let block = Arc::new(compress::encode(&rows, self.slabs.pool()));
-            for (at, &j) in run.iter().enumerate() {
-                let row = &mut self.inner[j];
-                row.inner = super::cells::Cells::new();
-                row.packed_at = at as u16;
-                row.packed = Some(block.clone());
-            }
+            self.pages.page_mut(p).state = PageState::Packed(Arc::new(block));
             made += 1;
         }
         false
@@ -866,41 +892,48 @@ impl Storage<Square> {
     /// compressed and not.
     pub(crate) fn memory_from(&self, newest: usize) -> HistoryMemory {
         let mut m = HistoryMemory::default();
-        // Rows of one encoding can be in two blocks (a copy without the
-        // decoded rows, and the one rows below `newest` keep): each is
-        // counted once.
-        let mut blocks: rustc_hash::FxHashSet<*const Block<Square>> = Default::default();
-        let mut encoded: rustc_hash::FxHashSet<*const compress::Encoded> =
-            Default::default();
-        let mut last: *const Block<Square> = std::ptr::null();
-        for p in newest..self.inner.len() {
-            let row = &self.inner[self.ring_index(p)];
-            match &row.packed {
-                // Headroom rows hold nothing yet.
-                None if row.inner.is_empty() => {}
-                None => m.plain_rows += 1,
-                Some(block) => {
+        let mut seen: rustc_hash::FxHashSet<usize> = Default::default();
+        for p in newest..self.hdrs.len() {
+            let loc = self.hdrs[self.ring_index(p)].loc();
+            // Headroom rows hold nothing yet.
+            if loc == NO_LOC {
+                continue;
+            }
+            let page = Pages::<Square>::page_of(loc);
+            match &self.pages.pages()[page].state {
+                PageState::Live(_) => m.plain_rows += 1,
+                PageState::Packed(block) => {
                     m.compressed_rows += 1;
-                    let key = Arc::as_ptr(block);
-                    if key == last || !blocks.insert(key) {
-                        last = key;
-                        continue;
-                    }
-                    last = key;
-                    m.decoded_bytes += block.decoded_bytes();
-                    let data = Arc::as_ptr(&block.data);
-                    if encoded.insert(data) {
+                    if seen.insert(page) {
+                        m.decoded_bytes += block.decoded_bytes();
                         m.compressed_bytes += block.encoded_bytes();
                     }
                 }
+                PageState::Free => {}
             }
         }
         m
+    }
+
+    /// Whether any page is compressed.
+    #[cfg(test)]
+    pub(crate) fn any_compressed(&self) -> bool {
+        self.pages
+            .pages()
+            .iter()
+            .any(|p| matches!(p.state, PageState::Packed(_)))
+    }
+
+    /// Whether the row at `line` is in a compressed page.
+    #[cfg(test)]
+    pub(crate) fn is_compressed(&self, line: Line) -> bool {
+        self.pages.is_packed(self.hdr(line).loc())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::crosswords::grid::pages::{live_pages, PageState, NO_LOC, PAGE_ROWS};
     use crate::crosswords::grid::row::Row;
     use crate::crosswords::grid::storage::{Storage, MAX_CACHE_SIZE};
     use crate::crosswords::{Column, Line};
@@ -909,7 +942,7 @@ mod tests {
     fn with_capacity() {
         let storage = Storage::<char>::with_capacity(3, 1);
 
-        assert_eq!(storage.inner.len(), 3);
+        assert_eq!(storage.hdrs.len(), 3);
         assert_eq!(storage.len, 3);
         assert_eq!(storage.zero, 0);
         assert_eq!(storage.visible_lines, 3);
@@ -925,9 +958,9 @@ mod tests {
 
         storage.zero += 1;
 
-        assert_eq!(*storage.row_at(Line(0)), filled_row('2'));
-        assert_eq!(*storage.row_at(Line(1)), filled_row('0'));
-        assert_eq!(*storage.row_at(Line(2)), filled_row('1'));
+        assert_eq!(storage.row_owned(Line(0)), filled_row('2'));
+        assert_eq!(storage.row_owned(Line(1)), filled_row('0'));
+        assert_eq!(storage.row_owned(Line(2)), filled_row('1'));
     }
 
     #[test]
@@ -945,7 +978,7 @@ mod tests {
         assert_eq!(storage.zero, 2);
         storage.shrink_lines(2);
         assert_eq!(storage.len, 1);
-        assert_eq!(storage.inner.len(), 3);
+        assert_eq!(storage.hdrs.len(), 3);
         assert_eq!(storage.zero, 2);
     }
 
@@ -965,28 +998,22 @@ mod tests {
     #[test]
     fn grow_after_zero() {
         // Setup storage area.
-        let mut storage: Storage<char> = Storage {
-            inner: vec![filled_row('0'), filled_row('1'), filled_row('-')],
-            zero: 0,
-            visible_lines: 3,
-            len: 3,
-            free: Vec::new(),
-            slabs: Default::default(),
-            resume: None,
-        };
+        let mut storage: Storage<char> = Storage::from_rows(
+            vec![filled_row('0'), filled_row('1'), filled_row('-')],
+            0,
+            3,
+            3,
+        );
 
         // Grow buffer.
         storage.grow_visible_lines(4);
 
         // Make sure the result is correct.
-        let mut expected = Storage {
+        let mut expected = Expected {
             inner: vec![filled_row('0'), filled_row('1'), filled_row('-')],
             zero: 0,
             visible_lines: 4,
             len: 4,
-            free: Vec::new(),
-            slabs: Default::default(),
-            resume: None,
         };
         // Resize grows by exactly one line now (no scrollback over-alloc).
         expected.inner.push(filled_row('\0'));
@@ -1012,28 +1039,22 @@ mod tests {
     #[test]
     fn grow_before_zero() {
         // Setup storage area.
-        let mut storage: Storage<char> = Storage {
-            inner: vec![filled_row('-'), filled_row('0'), filled_row('1')],
-            zero: 1,
-            visible_lines: 3,
-            len: 3,
-            free: Vec::new(),
-            slabs: Default::default(),
-            resume: None,
-        };
+        let mut storage: Storage<char> = Storage::from_rows(
+            vec![filled_row('-'), filled_row('0'), filled_row('1')],
+            1,
+            3,
+            3,
+        );
 
         // Grow buffer.
         storage.grow_visible_lines(4);
 
         // Make sure the result is correct.
-        let mut expected = Storage {
+        let mut expected = Expected {
             inner: vec![filled_row('0'), filled_row('1'), filled_row('-')],
             zero: 0,
             visible_lines: 4,
             len: 4,
-            free: Vec::new(),
-            slabs: Default::default(),
-            resume: None,
         };
         // Resize grows by exactly one line now (no scrollback over-alloc).
         expected.inner.push(filled_row('\0'));
@@ -1056,31 +1077,25 @@ mod tests {
     #[test]
     fn shrink_before_zero() {
         // Setup storage area.
-        let mut storage: Storage<char> = Storage {
-            inner: vec![filled_row('2'), filled_row('0'), filled_row('1')],
-            zero: 1,
-            visible_lines: 3,
-            len: 3,
-            free: Vec::new(),
-            slabs: Default::default(),
-            resume: None,
-        };
+        let mut storage: Storage<char> = Storage::from_rows(
+            vec![filled_row('2'), filled_row('0'), filled_row('1')],
+            1,
+            3,
+            3,
+        );
 
         // Shrink buffer.
         storage.shrink_visible_lines(2);
 
         // Make sure the result is correct.
-        let expected = Storage {
+        let expected = Expected {
             inner: vec![filled_row('2'), filled_row('0'), filled_row('1')],
             zero: 1,
             visible_lines: 2,
             len: 2,
-            free: Vec::new(),
-            slabs: Default::default(),
-            resume: None,
         };
         assert_eq!(storage.visible_lines, expected.visible_lines);
-        assert_eq!(storage.inner, expected.inner);
+        assert_eq!(raw_rows(&storage), expected.inner);
         assert_eq!(storage.zero, expected.zero);
         assert_eq!(storage.len, expected.len);
     }
@@ -1098,31 +1113,25 @@ mod tests {
     #[test]
     fn shrink_after_zero() {
         // Setup storage area.
-        let mut storage: Storage<char> = Storage {
-            inner: vec![filled_row('0'), filled_row('1'), filled_row('2')],
-            zero: 0,
-            visible_lines: 3,
-            len: 3,
-            free: Vec::new(),
-            slabs: Default::default(),
-            resume: None,
-        };
+        let mut storage: Storage<char> = Storage::from_rows(
+            vec![filled_row('0'), filled_row('1'), filled_row('2')],
+            0,
+            3,
+            3,
+        );
 
         // Shrink buffer.
         storage.shrink_visible_lines(2);
 
         // Make sure the result is correct.
-        let expected = Storage {
+        let expected = Expected {
             inner: vec![filled_row('0'), filled_row('1'), filled_row('2')],
             zero: 0,
             visible_lines: 2,
             len: 2,
-            free: Vec::new(),
-            slabs: Default::default(),
-            resume: None,
         };
         assert_eq!(storage.visible_lines, expected.visible_lines);
-        assert_eq!(storage.inner, expected.inner);
+        assert_eq!(raw_rows(&storage), expected.inner);
         assert_eq!(storage.zero, expected.zero);
         assert_eq!(storage.len, expected.len);
     }
@@ -1146,8 +1155,8 @@ mod tests {
     #[test]
     fn shrink_before_and_after_zero() {
         // Setup storage area.
-        let mut storage: Storage<char> = Storage {
-            inner: vec![
+        let mut storage: Storage<char> = Storage::from_rows(
+            vec![
                 filled_row('4'),
                 filled_row('5'),
                 filled_row('0'),
@@ -1155,19 +1164,16 @@ mod tests {
                 filled_row('2'),
                 filled_row('3'),
             ],
-            zero: 2,
-            visible_lines: 6,
-            len: 6,
-            free: Vec::new(),
-            slabs: Default::default(),
-            resume: None,
-        };
+            2,
+            6,
+            6,
+        );
 
         // Shrink buffer.
         storage.shrink_visible_lines(2);
 
         // Make sure the result is correct.
-        let expected = Storage {
+        let expected = Expected {
             inner: vec![
                 filled_row('4'),
                 filled_row('5'),
@@ -1179,12 +1185,9 @@ mod tests {
             zero: 2,
             visible_lines: 2,
             len: 2,
-            free: Vec::new(),
-            slabs: Default::default(),
-            resume: None,
         };
         assert_eq!(storage.visible_lines, expected.visible_lines);
-        assert_eq!(storage.inner, expected.inner);
+        assert_eq!(raw_rows(&storage), expected.inner);
         assert_eq!(storage.zero, expected.zero);
         assert_eq!(storage.len, expected.len);
     }
@@ -1204,8 +1207,8 @@ mod tests {
     #[test]
     fn truncate_invisible_lines() {
         // Setup storage area.
-        let mut storage: Storage<char> = Storage {
-            inner: vec![
+        let mut storage: Storage<char> = Storage::from_rows(
+            vec![
                 filled_row('4'),
                 filled_row('5'),
                 filled_row('0'),
@@ -1213,29 +1216,23 @@ mod tests {
                 filled_row('2'),
                 filled_row('3'),
             ],
-            zero: 2,
-            visible_lines: 1,
-            len: 2,
-            free: Vec::new(),
-            slabs: Default::default(),
-            resume: None,
-        };
+            2,
+            1,
+            2,
+        );
 
         // Truncate buffer.
         storage.truncate();
 
         // Make sure the result is correct.
-        let expected = Storage {
+        let expected = Expected {
             inner: vec![filled_row('0'), filled_row('1')],
             zero: 0,
             visible_lines: 1,
             len: 2,
-            free: Vec::new(),
-            slabs: Default::default(),
-            resume: None,
         };
         assert_eq!(storage.visible_lines, expected.visible_lines);
-        assert_eq!(storage.inner, expected.inner);
+        assert_eq!(raw_rows(&storage), expected.inner);
         assert_eq!(storage.zero, expected.zero);
         assert_eq!(storage.len, expected.len);
     }
@@ -1252,31 +1249,25 @@ mod tests {
     #[test]
     fn truncate_invisible_lines_beginning() {
         // Setup storage area.
-        let mut storage: Storage<char> = Storage {
-            inner: vec![filled_row('1'), filled_row('2'), filled_row('0')],
-            zero: 2,
-            visible_lines: 1,
-            len: 2,
-            free: Vec::new(),
-            slabs: Default::default(),
-            resume: None,
-        };
+        let mut storage: Storage<char> = Storage::from_rows(
+            vec![filled_row('1'), filled_row('2'), filled_row('0')],
+            2,
+            1,
+            2,
+        );
 
         // Truncate buffer.
         storage.truncate();
 
         // Make sure the result is correct.
-        let expected = Storage {
+        let expected = Expected {
             inner: vec![filled_row('0'), filled_row('1')],
             zero: 0,
             visible_lines: 1,
             len: 2,
-            free: Vec::new(),
-            slabs: Default::default(),
-            resume: None,
         };
         assert_eq!(storage.visible_lines, expected.visible_lines);
-        assert_eq!(storage.inner, expected.inner);
+        assert_eq!(raw_rows(&storage), expected.inner);
         assert_eq!(storage.zero, expected.zero);
         assert_eq!(storage.len, expected.len);
     }
@@ -1308,8 +1299,8 @@ mod tests {
     #[test]
     fn shrink_then_grow() {
         // Setup storage area.
-        let mut storage: Storage<char> = Storage {
-            inner: vec![
+        let mut storage: Storage<char> = Storage::from_rows(
+            vec![
                 filled_row('4'),
                 filled_row('5'),
                 filled_row('0'),
@@ -1317,19 +1308,16 @@ mod tests {
                 filled_row('2'),
                 filled_row('3'),
             ],
-            zero: 2,
-            visible_lines: 0,
-            len: 6,
-            free: Vec::new(),
-            slabs: Default::default(),
-            resume: None,
-        };
+            2,
+            0,
+            6,
+        );
 
         // Shrink buffer.
         storage.shrink_lines(3);
 
         // Make sure the result after shrinking is correct.
-        let shrinking_expected = Storage {
+        let shrinking_expected = Expected {
             inner: vec![
                 filled_row('4'),
                 filled_row('5'),
@@ -1341,11 +1329,8 @@ mod tests {
             zero: 2,
             visible_lines: 0,
             len: 3,
-            free: Vec::new(),
-            slabs: Default::default(),
-            resume: None,
         };
-        assert_eq!(storage.inner, shrinking_expected.inner);
+        assert_eq!(raw_rows(&storage), shrinking_expected.inner);
         assert_eq!(storage.zero, shrinking_expected.zero);
         assert_eq!(storage.len, shrinking_expected.len);
 
@@ -1353,7 +1338,7 @@ mod tests {
         storage.initialize(1, 1);
 
         // Make sure the previously freed elements are reused.
-        let growing_expected = Storage {
+        let growing_expected = Expected {
             inner: vec![
                 filled_row('4'),
                 filled_row('5'),
@@ -1365,12 +1350,9 @@ mod tests {
             zero: 2,
             visible_lines: 0,
             len: 4,
-            free: Vec::new(),
-            slabs: Default::default(),
-            resume: None,
         };
 
-        assert_eq!(storage.inner, growing_expected.inner);
+        assert_eq!(raw_rows(&storage), growing_expected.inner);
         assert_eq!(storage.zero, growing_expected.zero);
         assert_eq!(storage.len, growing_expected.len);
     }
@@ -1378,8 +1360,8 @@ mod tests {
     #[test]
     fn initialize() {
         // Setup storage area.
-        let mut storage: Storage<char> = Storage {
-            inner: vec![
+        let mut storage: Storage<char> = Storage::from_rows(
+            vec![
                 filled_row('4'),
                 filled_row('5'),
                 filled_row('0'),
@@ -1387,13 +1369,10 @@ mod tests {
                 filled_row('2'),
                 filled_row('3'),
             ],
-            zero: 2,
-            visible_lines: 0,
-            len: 6,
-            free: Vec::new(),
-            slabs: Default::default(),
-            resume: None,
-        };
+            2,
+            0,
+            6,
+        );
 
         // Initialize additional lines.
         let init_size = 3;
@@ -1412,14 +1391,11 @@ mod tests {
         // The rows now in use have cells; the headroom has none.
         expected_inner.append(&mut vec![filled_row('\0'); init_size]);
         expected_inner.append(&mut vec![Row::default(); expected_init_size - init_size]);
-        let expected_storage = Storage {
+        let expected_storage = Expected {
             inner: expected_inner,
             zero: 0,
             visible_lines: 0,
             len: 9,
-            free: Vec::new(),
-            slabs: Default::default(),
-            resume: None,
         };
 
         assert_eq!(storage.len, expected_storage.len);
@@ -1431,8 +1407,8 @@ mod tests {
         use crate::crosswords::Square;
 
         // Setup storage area.
-        let mut storage: Storage<Square> = Storage {
-            inner: vec![
+        let mut storage: Storage<Square> = Storage::from_rows(
+            vec![
                 Row::default(),
                 Row::default(),
                 Row::default(),
@@ -1440,20 +1416,17 @@ mod tests {
                 Row::default(),
                 Row::default(),
             ],
-            zero: 2,
-            visible_lines: 25,
-            len: 6,
-            free: Vec::new(),
-            slabs: Default::default(),
-            resume: None,
-        };
+            2,
+            25,
+            6,
+        );
 
         // Initialize additional lines.
         let init_size = 5;
         storage.initialize(init_size, 1);
 
         // Generate expected grid.
-        let expected_inner = vec![
+        let expected_inner: Vec<Row<Square>> = vec![
             Row::default(),
             Row::default(),
             Row::default(),
@@ -1461,36 +1434,30 @@ mod tests {
             Row::default(),
             Row::default(),
         ];
-        let expected_storage: Storage<Square> = Storage {
+        let expected_storage = Expected {
             inner: expected_inner,
             zero: 0,
             visible_lines: 25,
             len: 11,
-            free: Vec::new(),
-            slabs: Default::default(),
-            resume: None,
         };
 
         assert_eq!(storage.len, expected_storage.len);
         assert_eq!(storage.visible_lines, expected_storage.visible_lines);
-        assert!(storage.inner.len() >= storage.len);
+        assert!(storage.hdrs.len() >= storage.len);
     }
 
     #[test]
     fn rotate_wrap_zero() {
-        let mut storage: Storage<char> = Storage {
-            inner: vec![filled_row('-'), filled_row('-'), filled_row('-')],
-            zero: 2,
-            visible_lines: 0,
-            len: 3,
-            free: Vec::new(),
-            slabs: Default::default(),
-            resume: None,
-        };
+        let mut storage: Storage<char> = Storage::from_rows(
+            vec![filled_row('-'), filled_row('-'), filled_row('-')],
+            2,
+            0,
+            3,
+        );
 
         storage.rotate(2);
 
-        assert!(storage.zero < storage.inner.len());
+        assert!(storage.zero < storage.hdrs.len());
     }
 
     /// The ring's headroom has no cells until its rows are in use, and a
@@ -1501,7 +1468,7 @@ mod tests {
             Storage::with_capacity(3, 4);
         storage.initialize(1, 4);
         let empty = |s: &Storage<crate::crosswords::square::Square>| {
-            s.inner.iter().filter(|r| r.inner.is_empty()).count()
+            s.hdrs.iter().filter(|h| h.loc() == NO_LOC).count()
         };
         assert_eq!(storage.len, 4);
         assert_eq!(empty(&storage), MAX_CACHE_SIZE - 1);
@@ -1510,20 +1477,41 @@ mod tests {
             storage.initialize(1, 4);
             storage.rotate(-1);
             let bottom = storage.compute_index(Line(2));
-            assert_eq!(storage.inner[bottom].len(), 4);
+            assert_eq!(storage.cells_of(storage.hdrs[bottom]).len(), 4);
         }
         // The lines in use all have their cells.
         for i in 0..storage.len {
-            let row = &storage.inner[(storage.zero + i) % storage.inner.len()];
-            assert_eq!(row.len(), 4, "row {i}");
+            let hdr = storage.hdrs[(storage.zero + i) % storage.hdrs.len()];
+            assert_eq!(storage.cells_of(hdr).len(), 4, "row {i}");
         }
+    }
+
+    /// What a storage should come to (the parts the ring tests compare).
+    struct Expected<T> {
+        inner: Vec<Row<T>>,
+        zero: usize,
+        visible_lines: usize,
+        len: usize,
+    }
+
+    /// The stored rows, in raw order: a headroom row has no cells.
+    fn raw_rows<T: Clone + Default>(s: &Storage<T>) -> Vec<Row<T>> {
+        s.hdrs
+            .iter()
+            .map(|&hdr| {
+                let mut row = Row::default();
+                row.inner = s.cells_of(hdr).to_vec();
+                row
+            })
+            .collect()
     }
 
     /// The rows in ring order, from `zero`: growing the ring may leave
     /// `zero` anywhere, the order is what matters.
-    fn in_ring_order<T: Clone>(s: &Storage<T>) -> Vec<Row<T>> {
-        let n = s.inner.len();
-        (0..n).map(|i| s.inner[(s.zero + i) % n].clone()).collect()
+    fn in_ring_order<T: Clone + Default>(s: &Storage<T>) -> Vec<Row<T>> {
+        let rows = raw_rows(s);
+        let n = rows.len();
+        (0..n).map(|i| rows[(s.zero + i) % n].clone()).collect()
     }
 
     fn filled_row(content: char) -> Row<char> {
@@ -1532,65 +1520,104 @@ mod tests {
         row
     }
 
-    // Rows truncated off the ring wait in the pool, up to MAX_CACHE_SIZE
-    // of them, and a later growth takes them back blank at the current
-    // width, in slab slots.
+    // Rows truncated off the ring give their slots back: the pages they
+    // filled go to the OS (or the pool) with the last of them, and a later
+    // growth gets blank cells at the current width.
     #[test]
-    fn truncated_rows_are_pooled_and_handed_back_blank() {
+    fn truncated_rows_give_their_pages_back() {
+        let before = live_pages();
         let mut storage = Storage::<char>::with_capacity(3, 2);
         storage.initialize(1500, 2);
         assert_eq!(storage.len, 1503);
-        assert_eq!(storage.inner.len(), 1503);
-        for row in &mut storage.inner[400..1500] {
-            row[Column(0)] = 'x';
-            row[Column(1)] = 'y';
-        }
+        assert_eq!(storage.hdrs.len(), 1503);
+        let pages_for_1503 = live_pages() - before;
+        assert_eq!(pages_for_1503, 1503usize.div_ceil(PAGE_ROWS));
 
         // Shrinking far enough past the cache headroom truncates the
-        // ring: the rows past `len` go to the pool, the excess is freed.
+        // ring: the rows past `len` give up their cells.
         storage.shrink_lines(1200);
         assert_eq!(storage.len, 303);
-        assert_eq!(storage.inner.len(), 303);
-        assert_eq!(storage.free.len(), MAX_CACHE_SIZE);
-        // Pooled rows let go of their slab slots (the slabs go once all
-        // their rows did).
-        assert!(storage.free.iter().all(|row| row.inner.is_empty()));
+        assert_eq!(storage.hdrs.len(), 303);
+        assert_eq!(live_pages() - before, 303usize.div_ceil(PAGE_ROWS));
 
-        // Growing again drains the pool: the row that comes into use gets
-        // cells in a slab slot, blank; the headroom rows get theirs when
-        // they come into use.
+        // Growing again: the row that comes into use gets blank cells;
+        // the headroom rows get theirs when they come into use.
         storage.initialize(1, 2);
         assert_eq!(storage.len, 304);
-        assert_eq!(storage.inner.len(), 303 + MAX_CACHE_SIZE);
-        assert!(storage.free.is_empty());
-        let used = &storage.inner[303];
-        assert!(used.inner.in_slab());
-        assert_eq!(used.inner.len(), 2);
-        assert!(
-            used.inner.iter().all(|c| *c == char::default()),
-            "a recycled row is blank"
-        );
+        assert_eq!(storage.hdrs.len(), 303 + MAX_CACHE_SIZE);
+        let used = storage.hdrs[303];
+        assert_ne!(used.loc(), NO_LOC);
+        assert_eq!(storage.cells_of(used), &[char::default(); 2]);
         assert_eq!(used.occ(), 0);
-        for row in &storage.inner[304..] {
-            assert!(row.inner.is_empty(), "headroom has no cells yet");
-            assert_eq!(row.occ(), 0);
+        for hdr in &storage.hdrs[304..] {
+            assert_eq!(hdr.loc(), NO_LOC, "headroom has no cells yet");
+            assert_eq!(hdr.occ(), 0);
         }
+        drop(storage);
+        assert_eq!(live_pages(), before, "every page went with its storage");
     }
 
-    // The pool never grows past MAX_CACHE_SIZE: a second truncation
-    // with the pool already full frees the rows instead.
+    // Writing a row of a compressed page makes the whole page live; a row
+    // overwritten whole gives its slot up instead (the page goes with its
+    // last row) and nothing is decoded. The other rows read as they were.
     #[test]
-    fn the_pool_is_capped() {
-        let mut storage = Storage::<char>::with_capacity(3, 1);
-        storage.initialize(4000, 1);
-        storage.shrink_lines(1500);
-        assert_eq!(storage.free.len(), MAX_CACHE_SIZE);
-        let pooled: Vec<*const char> =
-            storage.free.iter().map(|row| row.inner.as_ptr()).collect();
-        storage.shrink_lines(1500);
-        assert_eq!(storage.free.len(), MAX_CACHE_SIZE);
-        let still: Vec<*const char> =
-            storage.free.iter().map(|row| row.inner.as_ptr()).collect();
-        assert_eq!(pooled, still, "a full pool keeps what it had");
+    fn discarding_a_row_of_a_compressed_page_decodes_nothing() {
+        use crate::crosswords::grid::compress::DECODES;
+        use crate::crosswords::square::Square;
+        let mut storage = Storage::<Square>::with_capacity(2, 3);
+        storage.initialize(PAGE_ROWS * 3, 3);
+        let tag = |n: usize| Square::from_char((b'a' + (n % 26) as u8) as char);
+        // The row `n` up from the bottom line: the first page has the
+        // screen in it, the next two are all history, the last is filling.
+        let at = |n: usize| Line(1 - n as i32);
+        for n in 0..storage.len {
+            *storage.cell_mut(at(n), Column(0)) = tag(n);
+        }
+        storage.compress_from(2, None);
+        let packed = |s: &Storage<Square>| {
+            s.pages
+                .pages()
+                .iter()
+                .filter(|p| matches!(p.state, PageState::Packed(_)))
+                .count()
+        };
+        assert_eq!(packed(&storage), 2, "the two history pages");
+        assert!(!storage.is_compressed(at(0)), "the screen's page");
+        assert!(
+            !storage.is_compressed(at(3 * PAGE_ROWS)),
+            "the page being filled"
+        );
+
+        // A row overwritten whole: no decode, a slot of its own.
+        let first = PAGE_ROWS;
+        let decodes = DECODES.with(|d| d.get());
+        assert!(storage.is_compressed(at(first)));
+        storage.row_mut_discard(at(first)).reset(&Square::default());
+        assert_eq!(DECODES.with(|d| d.get()), decodes);
+        assert!(!storage.is_compressed(at(first)), "it has a live slot now");
+        assert_eq!(storage[at(first)][Column(0)], Square::default());
+        assert_eq!(packed(&storage), 2, "the page stays compressed");
+
+        // Its neighbour reads as it was (decoding the page), then is
+        // written: the whole page is live again.
+        assert_eq!(storage[at(first + 1)][Column(0)], tag(first + 1));
+        assert!(DECODES.with(|d| d.get()) > decodes);
+        *storage.cell_mut(at(first + 1), Column(1)) = tag(5);
+        assert!(!storage.is_compressed(at(first + 1)));
+        assert_eq!(packed(&storage), 1);
+        assert_eq!(storage[at(first + 2)][Column(0)], tag(first + 2));
+        assert_eq!(storage[at(first + 1)][Column(0)], tag(first + 1));
+
+        // Discarding every row of the other page frees it, with no decode.
+        let pages = live_pages();
+        let second = 2 * PAGE_ROWS;
+        let decodes = DECODES.with(|d| d.get());
+        for n in second..second + PAGE_ROWS {
+            storage.row_mut_discard(at(n)).reset(&Square::default());
+        }
+        assert_eq!(DECODES.with(|d| d.get()), decodes);
+        assert_eq!(packed(&storage), 0);
+        // (The discarded rows' new slots took a page of their own.)
+        assert_eq!(live_pages(), pages + 1);
     }
 }

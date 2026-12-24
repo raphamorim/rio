@@ -5,9 +5,10 @@
 //! storage (like Ghostty's row headers and page memory), so no `&Row`
 //! exists for a row in the grid.
 
-use super::marks::Marks;
+use super::marks::{Marks, NO_MARKS};
 use super::row::{RowFlags, RowHdr, SemanticPrompt};
 use crate::crosswords::{Column, GridSquare};
+use rustc_hash::FxHashMap;
 use std::cmp::{max, min};
 use std::ops::{
     Deref, DerefMut, Index, IndexMut, Range, RangeFrom, RangeFull, RangeTo,
@@ -370,12 +371,23 @@ macro_rules! read_only_index {
 
 read_only_index!(RowRef<'_, T>, [T]);
 
+/// Where a [`RowMut`]'s marks are: with a [`Row`](super::row::Row) of its
+/// own, or in the storage's table, by the row's cells location (read only
+/// when the header says there are some).
+pub(crate) enum MarksMut<'a> {
+    Row(&'a mut Marks),
+    Table {
+        map: &'a mut FxHashMap<u32, Marks>,
+        loc: u32,
+    },
+}
+
 /// A row for writing: what's written through it keeps the header (`occ`,
 /// `fill_tail`, the dirty bit) in step.
 pub struct RowMut<'a, T> {
     pub(crate) hdr: &'a mut RowHdr,
     pub(crate) cells: &'a mut [T],
-    pub(crate) marks: &'a mut Marks,
+    pub(crate) marks: MarksMut<'a>,
 }
 
 impl<'a, T> RowMut<'a, T> {
@@ -384,17 +396,64 @@ impl<'a, T> RowMut<'a, T> {
         self.hdr
     }
 
+    /// The row's marks to change (the row gets an entry in the storage's
+    /// table if it had none).
     #[inline]
     pub fn marks(&mut self) -> &mut Marks {
-        self.marks
+        match &mut self.marks {
+            MarksMut::Row(marks) => marks,
+            MarksMut::Table { map, loc } => {
+                self.hdr.set_has_marks(true);
+                map.entry(*loc).or_default()
+            }
+        }
+    }
+
+    /// The marks the row has, if it has any: nothing is created.
+    #[inline]
+    fn marks_existing(&mut self) -> Option<&mut Marks> {
+        match &mut self.marks {
+            MarksMut::Row(marks) => Some(marks),
+            MarksMut::Table { map, loc } => {
+                if self.hdr.has_marks() {
+                    map.get_mut(loc)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// Drop the row's marks.
+    #[inline]
+    fn clear_marks(&mut self) {
+        match &mut self.marks {
+            MarksMut::Row(marks) => marks.clear(),
+            MarksMut::Table { map, loc } => {
+                if self.hdr.has_marks() {
+                    map.remove(loc);
+                    self.hdr.set_has_marks(false);
+                }
+            }
+        }
     }
 
     #[inline]
     pub fn as_ref(&self) -> RowRef<'_, T> {
+        let marks = match &self.marks {
+            MarksMut::Row(marks) => &**marks,
+            MarksMut::Table { map, loc } => {
+                if self.hdr.has_marks() {
+                    map.get(loc).unwrap_or(&NO_MARKS)
+                } else {
+                    &NO_MARKS
+                }
+            }
+        };
         RowRef {
             hdr: *self.hdr,
             cells: self.cells,
-            marks: self.marks,
+            marks,
         }
     }
 
@@ -426,19 +485,7 @@ impl<'a, T> RowMut<'a, T> {
     /// (`None`: all).
     #[inline]
     pub(crate) fn touch(&mut self, end: Option<usize>) {
-        match end {
-            Some(end) => {
-                self.hdr.set_occ(max(self.hdr.occ(), end));
-                if end >= self.cells.len() {
-                    self.hdr.or_fill_tail(true);
-                }
-            }
-            None => {
-                self.hdr.set_occ(self.cells.len());
-                self.hdr.or_fill_tail(true);
-            }
-        }
-        self.hdr.set_dirty(true);
+        self.hdr.touch(self.cells.len(), end);
     }
 
     /// Write `blank` to `start..end`, lowering `occ` when the tail is fill.
@@ -454,7 +501,9 @@ impl<'a, T> RowMut<'a, T> {
             blank.is_fill() && (end == len || (end >= occ && self.cells[end] == blank));
         let tail_was_blank = occ < len && self.cells[occ] == blank;
         self.cells[start..end].fill(blank);
-        self.marks.clear_range(start, end);
+        if let Some(marks) = self.marks_existing() {
+            marks.clear_range(start, end);
+        }
         self.hdr.set_dirty(true);
         if end == len && end > start {
             self.hdr.set_fill_tail(ends_with_fill(&[blank]));
@@ -481,7 +530,9 @@ impl<'a, T> RowMut<'a, T> {
         let tail_was_blank = occ == len || self.cells[occ] == blank;
         self.cells.copy_within(start + count..len, start);
         self.cells[len - count..].fill(blank);
-        self.marks.delete(start, count);
+        if let Some(marks) = self.marks_existing() {
+            marks.delete(start, count);
+        }
         self.hdr.set_dirty(true);
         if count > 0 {
             self.hdr.set_fill_tail(ends_with_fill(&[blank]));
@@ -513,7 +564,9 @@ impl<'a, T> RowMut<'a, T> {
         let tail_was_blank = occ < len && self.cells[occ] == blank;
         self.cells.copy_within(start..len - count, start + count);
         self.cells[start..start + count].fill(blank);
-        self.marks.insert(start, count, len);
+        if let Some(marks) = self.marks_existing() {
+            marks.insert(start, count, len);
+        }
         self.hdr.set_fill_tail(true);
         self.hdr.set_dirty(true);
         self.hdr.set_occ(if occ > start {
@@ -564,7 +617,7 @@ impl<'a, T> RowMut<'a, T> {
         self.hdr
             .set_fill_tail(ends_with_fill(std::slice::from_ref(&proto)));
         self.hdr.set_dirty(true);
-        self.marks.clear();
+        self.clear_marks();
     }
 }
 

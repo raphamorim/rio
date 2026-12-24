@@ -2260,10 +2260,10 @@ impl<U: EventListener> Crosswords<U> {
         }
         let fresh = !self.grid[row][column].has_grapheme();
         let mut line = self.grid.row_mut(row);
-        if !fresh && line.marks.get(column.0).len() >= MAX_ZEROWIDTH_PER_CELL {
+        if !fresh && line.as_ref().marks().get(column.0).len() >= MAX_ZEROWIDTH_PER_CELL {
             return false;
         }
-        line.marks.push(column.0, c, fresh);
+        line.marks().push(column.0, c, fresh);
         line[column].insert_cell_flag(CellFlags::GRAPHEME);
         // The attach mutated an already-painted cell and the input
         // paths return without touching the write-path damage
@@ -8748,15 +8748,15 @@ mod tests {
 
     fn assert_occ_contract<T: EventListener>(cw: &Crosswords<T>, context: &str) {
         for (i, row) in cw.grid.raw.rows().enumerate() {
-            if let Some(last) = row.inner.last() {
+            if let Some(last) = row.cells().last() {
                 assert!(
                     row.fill_tail()
                         || !(GridSquare::is_fill(last) && *last != Square::default()),
                     "row {i}: ends in fill without the fill_tail hint: {context}"
                 );
             }
-            let occ = row.occ().min(row.inner.len());
-            let tail = &row.inner[occ..];
+            let occ = row.occ().min(row.cells().len());
+            let tail = &row.cells()[occ..];
             let Some(first) = tail.first() else { continue };
             let split = tail.iter().position(|c| c != first).unwrap_or(tail.len());
             assert!(
@@ -8947,7 +8947,7 @@ mod tests {
         let lines = cw.grid.screen_lines();
         let fast_eligible = cw.grid.raw.rows().all(|row| {
             row.occ() <= columns
-                || row.inner.get(columns..).is_none_or(|tail| {
+                || row.cells().get(columns..).is_none_or(|tail| {
                     tail.iter().all(|c| GridSquare::is_empty(c) || c.is_fill())
                 })
         });
@@ -9331,7 +9331,7 @@ mod tests {
         cw.resize(CrosswordsSize::new(4, 4));
         cw.grid.reclaim_styles();
         let found = cw.grid.raw.rows().any(|row| {
-            row.inner
+            row.cells()
                 .iter()
                 .any(|sq| !sq.is_bg_only() && cw.grid.style_of(sq).bg == purple)
         });
@@ -9372,7 +9372,7 @@ mod tests {
         // style still resolving against the swept table.
         cw.resize(CrosswordsSize::new(4, 4));
         let found = cw.grid.raw.rows().any(|row| {
-            row.inner
+            row.cells()
                 .iter()
                 .any(|sq| !sq.is_bg_only() && cw.grid.style_of(sq).bg == green)
         });
@@ -9543,16 +9543,14 @@ mod tests {
     }
 
     #[test]
-    fn grid_iterator_survives_narrow_rows() {
+    fn grid_iterator_survives_stale_positions() {
         let mut cw = make_crosswords();
         for _ in 0..6 {
             cw.linefeed();
         }
-        // No resize path leaves a row narrower than the grid, but a
-        // walk must survive one all the same (#1713); make one by hand.
-        cw.grid.raw.row_at_mut(Line(-2)).inner.truncate(2);
+        // Every row has the grid's width (the storage's pages have one),
+        // so a walk reaches the end of the history.
         let start = Pos::new(Line(-3), Column(0));
-        // Must not panic; may end early at the narrow row.
         let _ = cw.grid.iter_from(start).count();
 
         // A stale position beyond the grid's history must end the
