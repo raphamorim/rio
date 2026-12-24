@@ -175,12 +175,9 @@ impl Grid<Square> {
             let last_is_history = stream.len() == history_rows;
 
             // Check if reflowing should be performed.
-            let reflowing = stream
-                .last_mut()
-                .is_some_and(|last_row| should_reflow(last_row.as_ref()));
+            let reflowing = stream.last().is_some_and(should_reflow);
             if !reflowing {
-                let row = stream.take_src(i);
-                stream.push(row);
+                stream.push_src(i);
                 history_rows += (i >= self.lines) as usize;
                 if let Some(r) = remap.as_mut() {
                     r.new_pos[old_len - 1 - i] = (stream.len() - 1) as i64;
@@ -201,7 +198,7 @@ impl Grid<Square> {
                 (src.semantic_prompt(), src.command_start(), src.len())
             };
 
-            let last_row = stream.last_mut().expect("the row being joined");
+            let mut last_row = stream.last_mut().expect("the row being joined");
             if src_prompt != SemanticPrompt::None
                 && (src_prompt == SemanticPrompt::Prompt
                     || last_row.semantic_prompt() == SemanticPrompt::None)
@@ -220,7 +217,7 @@ impl Grid<Square> {
             // Remove leading spacers when reflowing wide char to the previous line.
             let mut last_len = last_row.len();
             if last_len >= 1
-                && matches!(last_row[Column(last_len - 1)].wide(), Wide::LeadingSpacer)
+                && matches!(last_row.cell(last_len - 1).wide(), Wide::LeadingSpacer)
             {
                 last_row.shrink(last_len - 1);
                 last_len -= 1;
@@ -247,17 +244,17 @@ impl Grid<Square> {
             }
             let mut row = stream.append_front_to_last(i, moved);
             if seam_is_wide {
-                let last_row = stream.last_mut().expect("the row being joined");
+                let mut last_row = stream.last_mut().expect("the row being joined");
                 let mut spacer = Square::default();
                 spacer.set_wide(Wide::LeadingSpacer);
-                last_row.inner.push(spacer);
-                last_row.set_occ(last_row.occ() + 1);
+                last_row.push_cell(spacer);
             }
             if src_prompt != SemanticPrompt::None {
-                row.set_semantic_prompt(SemanticPrompt::PromptContinuation);
+                row.hdr_mut()
+                    .set_semantic_prompt(SemanticPrompt::PromptContinuation);
             }
             if src_command_start {
-                row.remove_flags(RowFlags::COMMAND_START);
+                row.hdr_mut().remove_flags(RowFlags::COMMAND_START);
             }
 
             // The old row's first cell just landed at the end of the
@@ -294,7 +291,7 @@ impl Grid<Square> {
                 // after it on this row, follows them: it is after them
                 // on the previous row. Only when they filled that row to
                 // the last column does it stay on it with a pending wrap.
-                if target_col == 0 && row.is_clear() {
+                if target_col == 0 && stream.is_clear(&row) {
                     line_delta = 1;
                     target_col = last_len + moved;
                     if target_col >= columns {
@@ -308,16 +305,16 @@ impl Grid<Square> {
                 // delta is always `0` or `1`. A cursor row left blank by
                 // the move is dropped like any other blank row, viewport
                 // adjustment included.
-                if line_delta != 0 && row.is_clear() {
+                if line_delta != 0 && stream.is_clear(&row) {
                     if i < self.display_offset {
                         self.display_offset = self.display_offset.saturating_sub(1);
                     }
-                    stream.recycle(row);
+                    stream.discard(row);
                     continue;
                 }
 
                 cursor_line_delta += line_delta;
-            } else if row.is_clear() {
+            } else if stream.is_clear(&row) {
                 if i < self.display_offset {
                     // Since we removed a line, rotate down the viewport.
                     self.display_offset = self.display_offset.saturating_sub(1);
@@ -329,17 +326,14 @@ impl Grid<Square> {
                 }
 
                 // Don't push line into the new buffer.
-                stream.recycle(row);
+                stream.discard(row);
                 continue;
             }
 
-            if let Some(cell) = stream.last_mut().and_then(|last_row| last_row.last_mut())
-            {
-                // Set wrap flag if next line still has cells.
-                cell.set_wrapline(true);
-            }
+            // Set wrap flag if next line still has cells.
+            stream.with_last_cell(|cell| cell.set_wrapline(true));
 
-            stream.push(row);
+            stream.push_slotted(row);
             history_rows += (i >= self.lines) as usize;
             if !first_cell_moved {
                 if let Some(r) = remap.as_mut() {
@@ -638,9 +632,7 @@ impl Grid<Square> {
                 }
 
                 // Set line as wrapped if cells got removed.
-                if let Some(cell) = stream.last_mut().and_then(|r| r.last_mut()) {
-                    cell.set_wrapline(true);
-                }
+                stream.with_last_cell(|cell| cell.set_wrapline(true));
 
                 // The cells this push kept on the row: `columns`, less a
                 // wide char the spacer displaced into the next row.

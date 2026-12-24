@@ -4,7 +4,7 @@
 
 use std::cmp::{max, PartialEq};
 use std::mem;
-use std::ops::{Index, IndexMut};
+use std::ops::{Deref, DerefMut, Index, IndexMut};
 use std::slice;
 use std::sync::Arc;
 
@@ -437,6 +437,7 @@ impl<T> Storage<T> {
 
     /// Every stored row, in raw ring order (a compressed row's page is
     /// decoded as it is read).
+    #[cfg(test)]
     pub(crate) fn rows(&self) -> impl ExactSizeIterator<Item = RowRef<'_, T>> + '_ {
         self.hdrs.iter().map(|&hdr| RowRef {
             hdr,
@@ -767,12 +768,97 @@ impl<T> Storage<T> {
     }
 }
 
+/// A row of a reflow that lives in a slot of the new pages but isn't in
+/// the header list yet: the newest row, which later rows may join, or a
+/// remainder on its way to being pushed. Its cells are `cells[..len]` of
+/// its slot; the slot's cells past `len` are filled in when it's
+/// committed.
+pub(crate) struct Slotted {
+    loc: u32,
+    hdr: RowHdr,
+    len: usize,
+    marks: Marks,
+}
+
+impl Slotted {
+    /// What the header says (prompt mark, flags).
+    pub(crate) fn hdr_mut(&mut self) -> &mut RowHdr {
+        &mut self.hdr
+    }
+}
+
+/// The newest row of a reflow, to edit in place in its slot (see
+/// [`Reflow::last_mut`]).
+pub(crate) struct TailMut<'a, T> {
+    row: &'a mut Slotted,
+    cells: &'a mut [T],
+}
+
+impl<T> Deref for TailMut<'_, T> {
+    type Target = RowHdr;
+
+    #[inline]
+    fn deref(&self) -> &RowHdr {
+        &self.row.hdr
+    }
+}
+
+impl<T> DerefMut for TailMut<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut RowHdr {
+        &mut self.row.hdr
+    }
+}
+
+impl<T: Default + PartialEq + GridSquare> TailMut<'_, T> {
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.row.len
+    }
+
+    /// The cell at `col`.
+    #[inline]
+    pub(crate) fn cell(&self, col: usize) -> &T {
+        &self.cells[..self.row.len][col]
+    }
+
+    /// The last cell, to change (the way `Row::last_mut` marks the row).
+    #[inline]
+    pub(crate) fn last_mut(&mut self) -> Option<&mut T> {
+        self.row.hdr.set_occ(self.row.len);
+        self.row.hdr.set_fill_tail(true);
+        self.row.hdr.set_dirty(true);
+        self.cells[..self.row.len].last_mut()
+    }
+
+    /// Drop the cells from `columns` on (`Row::truncate_columns`).
+    pub(crate) fn shrink(&mut self, columns: usize) {
+        if self.row.len > columns {
+            self.row.len = columns;
+            self.row.marks.truncate(columns);
+            let hdr = &mut self.row.hdr;
+            hdr.or_fill_tail(hdr.occ() >= columns);
+            hdr.set_occ(std::cmp::min(hdr.occ(), columns));
+            hdr.set_dirty(true);
+        }
+    }
+
+    /// One more cell on the end.
+    pub(crate) fn push_cell(&mut self, cell: T) {
+        self.cells[self.row.len] = cell;
+        self.row.len += 1;
+        let hdr = &mut self.row.hdr;
+        hdr.set_occ(hdr.occ() + 1);
+    }
+}
+
 /// A column reflow in progress, streaming like Ghostty's: rows come out of
-/// the old pages one at a time (`take_src`, oldest first) and go into new
-/// pages as they are finished (`push`), so a source page's mapping is back
-/// with the pool, for a new page to take, as soon as its last row is read,
-/// and nothing holds the whole history as owned rows. Only the newest row
-/// stays owned, for the rows that continue it to join.
+/// the old pages one at a time (oldest first) and go into new pages as
+/// they are finished, so a source page's mapping is back with the pool,
+/// for a new page to take, as soon as its last row is read, and nothing
+/// holds the whole history as owned rows. The newest row is already in its
+/// slot of the new pages, where the rows that continue it are written
+/// straight from the old pages (every cell is copied once).
 pub(crate) struct Reflow<T> {
     src_hdrs: Vec<RowHdr>,
     src_marks: MarksTable,
@@ -781,10 +867,8 @@ pub(crate) struct Reflow<T> {
     dst_marks: MarksTable,
     /// Finished rows' headers, in the order pushed (oldest first).
     dst_hdrs: Vec<RowHdr>,
-    /// The newest row, still owned for the reflow's edits (it's joined by
-    /// the rows that continue it); written into the pages when the next
-    /// one is pushed.
-    tail: Option<Row<T>>,
+    /// The newest row, still open to the rows that continue it.
+    tail: Option<Slotted>,
     /// Cell buffers of rows that are done with, for `take_src` to fill
     /// again: a reflow of a long history allocates a handful, not one a row.
     spare: Vec<Vec<T>>,
@@ -825,15 +909,26 @@ impl<T> Reflow<T> {
     /// The newest row.
     pub(crate) fn last(&self) -> Option<RowRef<'_, T>> {
         match &self.tail {
-            Some(row) => Some(row.as_ref()),
+            Some(row) => Some(self.slotted(row)),
             None => self.dst_hdrs.last().map(|&hdr| self.dst_row(hdr)),
+        }
+    }
+
+    /// A row not committed yet.
+    fn slotted<'a>(&'a self, row: &'a Slotted) -> RowRef<'a, T> {
+        RowRef {
+            hdr: row.hdr,
+            cells: &self.dst.cells(row.loc)[..row.len],
+            marks: &row.marks,
         }
     }
 
     /// The newest row to edit: the one last pushed (none after rows were
     /// taken back).
-    pub(crate) fn last_mut(&mut self) -> Option<&mut Row<T>> {
-        self.tail.as_mut()
+    pub(crate) fn last_mut(&mut self) -> Option<TailMut<'_, T>> {
+        let row = self.tail.as_mut()?;
+        let cells = self.dst.cells_mut(row.loc);
+        Some(TailMut { row, cells })
     }
 
     /// A row already in the new pages.
@@ -849,12 +944,21 @@ impl<T> Reflow<T> {
         }
     }
 
+    /// Whether a row from [`Self::append_front_to_last`] holds nothing.
+    pub(crate) fn is_clear(&self, row: &Slotted) -> bool
+    where
+        T: GridSquare,
+    {
+        self.slotted(row).is_clear()
+    }
+
     /// Forget the newest row.
     pub(crate) fn pop(&mut self)
     where
         T: Default,
     {
-        if self.tail.take().is_some() {
+        if let Some(row) = self.tail.take() {
+            self.dst.free(row.loc);
             return;
         }
         if let Some(hdr) = self.dst_hdrs.pop() {
@@ -880,7 +984,7 @@ impl<T> Reflow<T> {
     where
         T: GridSquare,
     {
-        let tail = self.tail.iter().map(|row| row.is_clear());
+        let tail = self.tail.iter().map(|row| self.slotted(row).is_clear());
         let done = self
             .dst_hdrs
             .iter()
@@ -894,6 +998,15 @@ impl<T> Reflow<T> {
 }
 
 impl<T: Clone + Default + PartialEq + GridSquare> Reflow<T> {
+    /// Change the last cell of the newest row, if it has one.
+    pub(crate) fn with_last_cell(&mut self, f: impl FnOnce(&mut T)) {
+        if let Some(mut row) = self.last_mut() {
+            if let Some(cell) = row.last_mut() {
+                f(cell);
+            }
+        }
+    }
+
     /// Take the `i`th source row (0 is the bottom line) out of its page.
     pub(crate) fn take_src(&mut self, i: usize) -> Row<T> {
         let hdr = self.src_hdrs[i];
@@ -954,12 +1067,35 @@ impl<T: Clone + Default + PartialEq + GridSquare> Reflow<T> {
         row
     }
 
+    /// Move the `i`th source row, whole, to be the newest row: its cells
+    /// go from the old page into the new one without an owned copy.
+    pub(crate) fn push_src(&mut self, i: usize) {
+        let hdr = self.src_hdrs[i];
+        let loc = hdr.loc();
+        let cells = self.src_pages.cells(loc);
+        let len = cells.len().min(self.columns);
+        let new = self.dst.alloc_copy(&cells[..len]);
+        let marks = if hdr.has_marks() {
+            self.src_marks.remove(loc).unwrap_or_default()
+        } else {
+            Marks::default()
+        };
+        self.src_pages.release_unscrubbed(loc);
+        let mut hdr = hdr;
+        hdr.set_loc(new);
+        self.open(Slotted {
+            loc: new,
+            hdr,
+            len,
+            marks,
+        });
+    }
+
     /// Move the first `count` cells of the `i`th source row onto the end of
-    /// the newest row, and take what's left of it as an owned row: the
-    /// cells are read once, from the old page into where they go (a
-    /// `take_src` followed by `Row::append_front_of` would copy the row
-    /// out, then the span, then shift the rest down).
-    pub(crate) fn append_front_to_last(&mut self, i: usize, count: usize) -> Row<T> {
+    /// the newest row, and make what's left of it a row of its own (not
+    /// pushed yet): the cells are read once, from the old page into where
+    /// they go.
+    pub(crate) fn append_front_to_last(&mut self, i: usize, count: usize) -> Slotted {
         let hdr = self.src_hdrs[i];
         let loc = hdr.loc();
         let cells = self.src_pages.cells(loc);
@@ -969,39 +1105,56 @@ impl<T: Clone + Default + PartialEq + GridSquare> Reflow<T> {
             Marks::default()
         };
         let front = marks.take_front(count);
+
         let tail = self.tail.as_mut().expect("a row to join");
-        tail.append_cells(&cells[..count], front);
+        let room = self.dst.cells_mut(tail.loc);
+        let at = tail.len;
+        room[at..at + count].clone_from_slice(&cells[..count]);
+        tail.len += count;
+        super::row::after_append(&mut tail.hdr, &room[..tail.len], &cells[..count]);
+        tail.marks.append_shifted(front, at);
 
         let rest = &cells[count..];
-        let want = self.columns.max(rest.len());
-        let mut inner = match self.spare.pop() {
-            Some(mut v) => {
-                v.reserve(want);
-                v
-            }
-            None => Vec::with_capacity(want),
+        let new = self.dst.alloc_copy(rest);
+        let mut hdr = hdr;
+        hdr.set_loc(new);
+        hdr.set_occ(hdr.occ().saturating_sub(count));
+        hdr.set_dirty(true);
+        let row = Slotted {
+            loc: new,
+            hdr,
+            len: rest.len(),
+            marks,
         };
-        inner.extend_from_slice(rest);
-        let mut row = Row::with_cells(inner);
-        row.hdr = hdr;
-        row.hdr.set_loc(NO_LOC);
-        row.set_occ(hdr.occ().saturating_sub(count));
-        row.set_dirty(true);
-        row.set_marks(marks);
         self.src_pages.release_unscrubbed(loc);
         row
     }
 
     /// Add a row at the newest end.
     pub(crate) fn push(&mut self, row: Row<T>) {
-        if let Some(prev) = self.tail.replace(row) {
-            self.commit(prev);
-        }
+        let len = row.len().min(self.columns);
+        let loc = self.dst.alloc_copy(&row.inner[..len]);
+        let mut hdr = row.hdr;
+        hdr.set_loc(loc);
+        let mut row = row;
+        let marks = mem::take(row.marks_mut());
+        self.keep(row.inner);
+        self.open(Slotted {
+            loc,
+            hdr,
+            len,
+            marks,
+        });
     }
 
-    /// A row that's done with (merged into another): its buffer is reused.
-    pub(crate) fn recycle(&mut self, row: Row<T>) {
-        self.keep(row.inner);
+    /// Add a row from [`Self::append_front_to_last`] at the newest end.
+    pub(crate) fn push_slotted(&mut self, row: Slotted) {
+        self.open(row);
+    }
+
+    /// A row that's done with (merged into another): its slot is freed.
+    pub(crate) fn discard(&mut self, row: Slotted) {
+        self.dst.free(row.loc);
     }
 
     fn keep(&mut self, mut inner: Vec<T>) {
@@ -1011,22 +1164,25 @@ impl<T: Clone + Default + PartialEq + GridSquare> Reflow<T> {
         }
     }
 
-    /// Write a finished row into the new pages.
-    fn commit(&mut self, mut row: Row<T>) {
-        if row.len() < self.columns {
-            row.grow(self.columns);
+    /// `row` becomes the newest; the one before it is finished.
+    fn open(&mut self, row: Slotted) {
+        if let Some(prev) = self.tail.replace(row) {
+            self.commit(prev);
         }
-        row.inner.truncate(self.columns);
-        let loc = self.dst.alloc_copy(&row.inner);
-        let mut hdr = row.hdr;
-        hdr.set_loc(loc);
-        let marks = mem::take(row.marks_mut());
-        hdr.set_has_marks(!marks.is_empty());
-        if !marks.is_empty() {
-            self.dst_marks.insert(loc, marks);
+    }
+
+    /// Finish a row in the new pages: the cells after its own are filled in
+    /// and its header and marks are filed.
+    fn commit(&mut self, mut row: Slotted) {
+        if row.len < self.columns {
+            let cells = self.dst.cells_mut(row.loc);
+            row.hdr = Storage::grow_row(row.hdr, row.len, cells);
         }
-        self.dst_hdrs.push(hdr);
-        self.keep(row.inner);
+        row.hdr.set_has_marks(!row.marks.is_empty());
+        if !row.marks.is_empty() {
+            self.dst_marks.insert(row.loc, row.marks);
+        }
+        self.dst_hdrs.push(row.hdr);
     }
 }
 
