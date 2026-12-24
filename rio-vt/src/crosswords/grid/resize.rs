@@ -556,7 +556,7 @@ impl Grid<Square> {
                         // Spacer that followed it so it cannot claim a row
                         // of its own.
                         row[Column(columns - 1)] = Square::default();
-                        row.marks.remove(columns - 1);
+                        row.marks_mut().remove(columns - 1);
                         while matches!(
                             wrapped.first().map(|cell| cell.wide()),
                             Some(Wide::Spacer)
@@ -572,7 +572,7 @@ impl Grid<Square> {
                             mem::replace(&mut row[Column(columns - 1)], spacer);
                         wrapped.insert(0, wide_char);
                         wrapped_marks.insert(0, 1, usize::MAX);
-                        wrapped_marks.set(0, row.marks.remove(columns - 1));
+                        wrapped_marks.set(0, row.marks_mut().remove(columns - 1));
                         displaced = 1;
                     }
                 }
@@ -686,7 +686,7 @@ impl Grid<Square> {
                         wrapped.resize(columns, fill.unwrap_or_default());
                     }
                     row = Row::from_vec(wrapped, occ);
-                    row.marks = wrapped_marks;
+                    row.set_marks(wrapped_marks);
                     if marked {
                         row.set_semantic_prompt(SemanticPrompt::PromptContinuation);
                     }

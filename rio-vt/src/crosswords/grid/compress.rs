@@ -275,7 +275,7 @@ fn encode_with(
         .map(|r| RowMeta {
             len: r.inner.len() as u32,
             hdr: r.hdr,
-            marks: r.marks.clone(),
+            marks: r.marks().clone(),
         })
         .collect();
     Block {
@@ -484,13 +484,10 @@ fn decode_with(
             let mut hdr = m.hdr;
             // Read through a block, a row is always worth copying.
             hdr.set_dirty(true);
-            Row {
-                inner,
-                hdr,
-                marks: m.marks.clone(),
-                packed: None,
-                packed_at: 0,
-            }
+            let mut row = Row::with_cells(inner);
+            row.hdr = hdr;
+            row.set_marks(m.marks.clone());
+            row
         })
         .collect()
 }

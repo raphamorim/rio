@@ -539,7 +539,7 @@ impl RenderState {
         if !square.has_grapheme() {
             return None;
         }
-        let marks = row.marks.get(column);
+        let marks = row.marks().get(column);
         if marks.is_empty() {
             None
         } else {
@@ -817,7 +817,7 @@ impl RenderState {
 
                 let style = self.style_at(line, col, square);
                 let combining: &[char] = if square.has_grapheme() {
-                    row.marks.get(col)
+                    row.marks().get(col)
                 } else {
                     &[]
                 };
@@ -1015,7 +1015,7 @@ impl RenderState {
             let c = if square.is_bg_only() { ' ' } else { square.c() };
             text.push(if c == '\0' { ' ' } else { c });
             if square.has_grapheme() {
-                text.extend(row.marks.get(column));
+                text.extend(row.marks().get(column));
             }
         }
         text.trim_end().to_string()

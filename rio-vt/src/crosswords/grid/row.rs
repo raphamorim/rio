@@ -193,7 +193,7 @@ pub struct Row<T> {
     /// block, `inner` is empty, and the header stays as it was. Read
     /// through [`Row::resolved`] (the storage's `Index` does).
     pub(crate) packed: Option<Arc<Block<T>>>,
-    pub marks: Marks,
+    marks: Marks,
 }
 
 impl<T> Default for Row<T> {
@@ -481,6 +481,22 @@ impl<T> Row<T> {
     #[inline]
     pub fn set_semantic_prompt(&mut self, prompt: SemanticPrompt) {
         self.hdr.set_prompt(prompt);
+    }
+
+    /// The marks (combining characters) attached to cells of this row.
+    #[inline]
+    pub fn marks(&self) -> &Marks {
+        &self.marks
+    }
+
+    #[inline]
+    pub fn marks_mut(&mut self) -> &mut Marks {
+        &mut self.marks
+    }
+
+    #[inline]
+    pub fn set_marks(&mut self, marks: Marks) {
+        self.marks = marks;
     }
 
     /// The rarely set marks of the row.

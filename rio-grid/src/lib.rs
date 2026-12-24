@@ -1748,7 +1748,7 @@ fn push_cluster_text(rasterizer: &mut GridGlyphRasterizer, marks: &[char]) {
 #[inline]
 pub fn cell_marks(row: &Row<Square>, col: usize, sq: Square) -> &[char] {
     if sq.has_grapheme() {
-        row.marks.get(col)
+        row.marks().get(col)
     } else {
         &[]
     }
