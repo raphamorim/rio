@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use super::compress::{self, Block, HistoryMemory, BLOCK_ROWS};
 use super::marks::{Marks, MarksTable, NO_MARKS};
-use super::pages::{PageState, Pages, Pool, NO_LOC};
+use super::pages::{PageState, Pages, Pool, INHERIT_DEPTH, INHERIT_MIN_PAGES, NO_LOC};
 use super::row::RowHdr;
 use super::view::{MarksMut, RowCells, RowMut, RowRef};
 use super::{GridSquare, Row};
@@ -1055,7 +1055,7 @@ impl<T: Clone + Default + PartialEq + GridSquare> Reflow<T> {
         if hdr.has_marks() {
             row.set_marks(self.src_marks.remove(loc).unwrap_or_default());
         }
-        self.src_pages.release_unscrubbed(loc);
+        self.src_pages.release_unscrubbed_to(loc, &mut self.dst);
         row
     }
 
@@ -1090,7 +1090,7 @@ impl<T: Clone + Default + PartialEq + GridSquare> Reflow<T> {
         row.set_dirty(true);
         row.set_has_extras(true);
         row.or_has_styles(carries_style);
-        self.src_pages.release_unscrubbed(loc);
+        self.src_pages.release_unscrubbed_to(loc, &mut self.dst);
         row
     }
 
@@ -1107,7 +1107,7 @@ impl<T: Clone + Default + PartialEq + GridSquare> Reflow<T> {
         } else {
             Marks::default()
         };
-        self.src_pages.release_unscrubbed(loc);
+        self.src_pages.release_unscrubbed_to(loc, &mut self.dst);
         let mut hdr = hdr;
         hdr.set_loc(new);
         self.open(Slotted {
@@ -1153,7 +1153,7 @@ impl<T: Clone + Default + PartialEq + GridSquare> Reflow<T> {
             len: rest.len(),
             marks,
         };
-        self.src_pages.release_unscrubbed(loc);
+        self.src_pages.release_unscrubbed_to(loc, &mut self.dst);
         row
     }
 
@@ -1238,11 +1238,19 @@ impl<T: Clone + Default + PartialEq + GridSquare> Storage<T> {
         let src_marks = mem::take(&mut self.marks);
         self.len = 0;
         self.zero = 0;
+        // A history of many pages (more than the caches hold) is read
+        // through a few pages behind the one being written (see
+        // `INHERIT_DEPTH`); a shorter one takes the pool's.
+        let mut dst = Pages::with_stride(columns, stride, pool);
+        let used = src_pages.pages().iter().filter(|p| p.live > 0).count();
+        if used > INHERIT_MIN_PAGES {
+            dst.inherit_from(INHERIT_DEPTH);
+        }
         Reflow {
             src_hdrs,
             src_marks,
             src_pages,
-            dst: Pages::with_stride(columns, stride, pool),
+            dst,
             dst_marks: MarksTable::default(),
             dst_hdrs: Vec::new(),
             tail: None,
@@ -1259,6 +1267,7 @@ impl<T: Clone + Default + PartialEq + GridSquare> Storage<T> {
         if let Some(row) = r.tail.take() {
             r.commit(row);
         }
+        r.dst.drop_inherited();
         r.dst.seal();
         // Raw order is the bottom line first: the newest row.
         r.dst_hdrs.reverse();
@@ -1479,7 +1488,8 @@ impl<T: Clone + Default> Storage<T> {
     /// one pass), so a line that scrolls in costs no write of its own, and
     /// the slot given up isn't scrubbed (nothing reads it, and its page is
     /// cleared when its last row is gone). For a row nothing refers to any
-    /// more, the one that left the history.
+    /// more, the one that left the history. (A row that held little is
+    /// reset in place.)
     #[inline]
     pub fn blank_line(&mut self, line: Line, template: &T)
     where
@@ -1487,6 +1497,13 @@ impl<T: Clone + Default> Storage<T> {
     {
         let index = self.compute_index(line);
         let old = self.hdrs[index];
+        // A row that held little is cheaper reset where it is (only what it
+        // held is written) than replaced (a row's width of fresh page is
+        // cleared): the row that left stands for the lines coming.
+        if old.loc() != NO_LOC && old.occ() * 2 <= self.pages.width() {
+            self.row_mut_discard(line).reset(template);
+            return;
+        }
         self.forget();
         let loc = self.pages.alloc();
         if old.loc() != NO_LOC {

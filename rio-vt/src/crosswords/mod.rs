@@ -10222,10 +10222,55 @@ mod tests {
     }
 
     #[test]
+    fn a_long_history_survives_a_reflow_there_and_back_and_frees_its_pages() {
+        use crate::performer::handler::Processor;
+        let before = crate::crosswords::grid::pages::live_pages();
+        {
+            let mut cw = Crosswords::new(
+                CrosswordsSize::new(20, 5),
+                CursorShape::Block,
+                VoidListener {},
+                crate::event::WindowId::from(0),
+                0,
+                40_000,
+            );
+            let mut parser = Processor::default();
+            let mut buf = String::new();
+            for i in 0..30_000 {
+                buf.push_str(&format!("{i:06} abcdefghijklmnopqrstuvwxyz\r\n"));
+            }
+            parser.advance(&mut cw, buf.as_bytes());
+            let text = |cw: &Crosswords<VoidListener>| -> Vec<String> {
+                let top = -(cw.grid.history_size() as i32);
+                (top..cw.grid.screen_lines() as i32)
+                    .map(|l| {
+                        let row = &cw.grid[Line(l)];
+                        (0..cw.grid.columns())
+                            .map(|c| row[Column(c)].c())
+                            .collect::<String>()
+                    })
+                    .collect()
+            };
+            // More pages than a reflow reads through without holding some back.
+            assert!(cw.grid.history_size() > 128 * 256);
+            let original = text(&cw);
+            cw.resize(CrosswordsSize::new(30, 5));
+            assert_ne!(text(&cw), original);
+            cw.resize(CrosswordsSize::new(20, 5));
+            assert_eq!(text(&cw), original);
+        }
+        assert_eq!(
+            crate::crosswords::grid::pages::live_pages(),
+            before,
+            "every page of the reflow is dropped with the terminal"
+        );
+    }
+
+    #[test]
     fn scrolling_a_full_history_gives_blank_lines_without_growing_the_pages() {
         use crate::performer::handler::Processor;
         let mut cw = Crosswords::new(
-            CrosswordsSize::new(20, 5),
+            CrosswordsSize::new(40, 5),
             CursorShape::Block,
             VoidListener {},
             crate::event::WindowId::from(0),
@@ -10239,7 +10284,7 @@ mod tests {
                     to: usize| {
             let mut buf = String::new();
             for i in from..to {
-                buf.push_str(&format!("line {i}\r\n"));
+                buf.push_str(&format!("line {i} xxxxxxxxxxxx\r\n"));
             }
             parser.advance(cw, buf.as_bytes());
         };
@@ -10255,7 +10300,7 @@ mod tests {
         assert_eq!(first, 300);
         let text = |cw: &Crosswords<VoidListener>, line: i32| -> String {
             let row = &cw.grid[Line(line)];
-            (0..20).map(|c| row[Column(c)].c()).collect::<String>()
+            (0..40).map(|c| row[Column(c)].c()).collect::<String>()
         };
         assert!(text(&cw, -300).starts_with("line 19696"), "{}", text(&cw, -300));
         assert!(text(&cw, -1).starts_with("line 19995"), "{}", text(&cw, -1));
@@ -10269,7 +10314,7 @@ mod tests {
         let template_style = cw.grid.cursor.template.style_id();
         assert_ne!(template_style, crate::crosswords::style::DEFAULT_STYLE_ID);
         assert_eq!(cw.grid[last][Column(0)].style_id(), template_style);
-        assert_eq!(cw.grid[last][Column(19)].style_id(), template_style);
+        assert_eq!(cw.grid[last][Column(39)].style_id(), template_style);
         assert!(cw.grid.hdr(last).has_styles());
     }
 

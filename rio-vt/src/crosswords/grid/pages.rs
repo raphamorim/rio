@@ -23,6 +23,7 @@
 //! values are never dropped, only unmapped.
 
 use super::compress::{Block, BLOCK_ROWS};
+use std::collections::VecDeque;
 use std::fmt;
 use std::mem;
 use std::ptr::{self, NonNull};
@@ -434,7 +435,23 @@ pub(crate) struct Pages<T> {
     /// yet (`alloc_copy`): `seal` writes them.
     unsealed: Option<(u32, u16)>,
     pool: Pool,
+    /// Buffers of the old pages a reflow has read, in the order they went
+    /// (see [`Self::inherit_from`]).
+    inherited: VecDeque<PageBuf<T>>,
+    /// How many of `inherited` are held back from the next new page: 0
+    /// when nothing is inherited.
+    inherit_depth: usize,
 }
+
+/// How many pages a big reflow holds back before writing into the oldest
+/// buffer of the ones it has read. Writing a page into the mapping just
+/// read (the pool's most recent) is slower than into one read a while ago:
+/// 100k fully wrapped lines grow in 2.7 ms against 4.8.
+pub(crate) const INHERIT_DEPTH: usize = 16;
+
+/// Pages a reflow has to read for that to pay: a smaller history stays in
+/// the caches, and takes the pool's mapping as soon as it's free.
+pub(crate) const INHERIT_MIN_PAGES: usize = 128;
 
 impl<T> Pages<T> {
     pub(crate) fn new(width: usize, pool: Pool) -> Pages<T> {
@@ -451,7 +468,21 @@ impl<T> Pages<T> {
             cur: None,
             unsealed: None,
             pool,
+            inherited: VecDeque::new(),
+            inherit_depth: 0,
         }
+    }
+
+    /// Take over the buffers of pages that `old` gives up through
+    /// [`Self::release_unscrubbed_to`], `depth` of them held back (`0`:
+    /// they go back to the pool as soon as they're free).
+    pub(crate) fn inherit_from(&mut self, depth: usize) {
+        self.inherit_depth = depth;
+    }
+
+    /// Let the inherited buffers go (to the pool).
+    pub(crate) fn drop_inherited(&mut self) {
+        self.inherited.clear();
     }
 
     #[inline]
@@ -590,7 +621,10 @@ impl<T: Default> Pages<T> {
             Some((p, next)) if (next as usize) < PAGE_ROWS => (p, next),
             _ => {
                 self.seal();
-                let buf = PageBuf::new(PAGE_ROWS * self.stride, &self.pool);
+                let buf = match self.inherited.len() > self.inherit_depth {
+                    true => self.inherited.pop_front().expect("one inherited"),
+                    false => PageBuf::new(PAGE_ROWS * self.stride, &self.pool),
+                };
                 let p = self.insert_page(Page {
                     state: PageState::Live(buf),
                     live: 0,
@@ -670,6 +704,28 @@ impl<T: Default> Pages<T> {
         }
     }
 
+    /// [`Self::release_unscrubbed`], the buffer of a page that goes handed to
+    /// `heir` (when it holds pages back, see [`Self::inherit_from`]).
+    pub(crate) fn release_unscrubbed_to(&mut self, loc: u32, heir: &mut Pages<T>) {
+        let (p, _) = Self::split(loc);
+        let page = &mut self.pages[p];
+        page.live -= 1;
+        if page.live != 0 {
+            return;
+        }
+        if heir.inherit_depth > 0 {
+            if let PageState::Live(buf) = &page.state {
+                if buf.len() == PAGE_ROWS * heir.stride {
+                    if let PageState::Live(buf) = mem::replace(&mut page.state, PageState::Free)
+                    {
+                        heir.inherited.push_back(buf);
+                    }
+                }
+            }
+        }
+        self.drop_page(p);
+    }
+
     /// Page `p` has no row left: it's free, and not the one being filled.
     fn drop_page(&mut self, p: usize) {
         self.pages[p].state = PageState::Free;
@@ -716,6 +772,8 @@ impl<T> Clone for Pages<T> {
                     live: page.live,
                 })
                 .collect(),
+            inherited: VecDeque::new(),
+            inherit_depth: 0,
             free: self.free.clone(),
             width: self.width,
             stride: self.stride,
