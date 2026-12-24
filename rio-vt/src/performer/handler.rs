@@ -496,6 +496,17 @@ pub trait Handler {
         None
     }
 
+    /// An APC body no built-in protocol claimed, without the `ESC _`
+    /// introducer or the terminator.
+    ///
+    /// Calls that speak another APC protocol (tmux passthrough, iTerm2
+    /// inline images, ...) can pick it up here. Kitty graphics (`G`) and
+    /// Glyph Protocol (`25a1;`) keep precedence, so their bodies never
+    /// reach this. The body arrives whole, however it was chunked on
+    /// the wire; a protocol that expects a reply writes it to the pty
+    /// itself.
+    fn apc(&mut self, _data: &[u8]) {}
+
     // Set SCP control.
     fn set_scp(&mut self, _char_path: ScpCharPath, _update_mode: ScpUpdateMode) {}
 }
@@ -744,6 +755,7 @@ impl<'a, H: Handler + 'a> Performer<'a, H> {
                     "[process_apc_buffer] Unknown APC 2 sequence: {}",
                     String::from_utf8_lossy(&data[..data.len().min(20)])
                 );
+                self.handler.apc(data);
             }
             return;
         }
@@ -852,6 +864,7 @@ impl<'a, H: Handler + 'a> Performer<'a, H> {
                 "[process_apc_buffer] Unknown APC sequence: {}",
                 String::from_utf8_lossy(&buffer[..buffer.len().min(20)])
             );
+            self.handler.apc(data);
         }
     }
 
@@ -2354,6 +2367,57 @@ mod tests {
         processor.advance(&mut handler, b"\x1b_25a1s\x1b\\");
         processor.advance(&mut handler, b"\x1b_2\x1b\\");
         assert_eq!(handler.replies.len(), 1);
+    }
+
+    /// Records the bodies of the APCs no built-in protocol claimed.
+    #[derive(Default)]
+    struct ApcHandler {
+        bodies: Vec<Vec<u8>>,
+    }
+
+    impl Handler for ApcHandler {
+        fn apc(&mut self, data: &[u8]) {
+            self.bodies.push(data.to_vec());
+        }
+    }
+
+    #[test]
+    fn unclaimed_apc_reaches_handler() {
+        let mut handler = ApcHandler::default();
+        let mut processor = Processor::default();
+
+        // No built-in protocol claims these bodies.
+        processor.advance(&mut handler, b"\x1b_99;payload\x1b\\");
+        // `APC 2` without the Glyph Protocol identifier is unclaimed too.
+        processor.advance(&mut handler, b"\x1b_25a2;s\x1b\\");
+        // A BEL terminator is not part of the body.
+        processor.advance(&mut handler, b"\x1b_tmux;data\x07");
+        // The body arrives whole when the input is split across writes.
+        processor.advance(&mut handler, b"\x1b_iTerm");
+        processor.advance(&mut handler, b"2;AAAA\x1b\\");
+
+        assert_eq!(
+            handler.bodies,
+            vec![
+                b"99;payload".to_vec(),
+                b"25a2;s".to_vec(),
+                b"tmux;data".to_vec(),
+                b"iTerm2;AAAA".to_vec(),
+            ]
+        );
+    }
+
+    #[test]
+    fn claimed_or_empty_apc_bodies_do_not_reach_handler() {
+        let mut handler = ApcHandler::default();
+        let mut processor = Processor::default();
+
+        // Glyph Protocol and kitty graphics keep precedence.
+        processor.advance(&mut handler, b"\x1b_25a1;s\x1b\\");
+        processor.advance(&mut handler, b"\x1b_Ga=t;AAAA\x1b\\");
+        // An APC without a body is dropped before dispatch.
+        processor.advance(&mut handler, b"\x1b_\x1b\\");
+        assert!(handler.bodies.is_empty());
     }
 
     /// Captures kitty graphics replies and simulates an image store, so
