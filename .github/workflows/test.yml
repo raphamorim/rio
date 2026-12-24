@@ -80,10 +80,10 @@ jobs:
       with:
         msystem: ${{ matrix.sys }}
         # Reuse the MSYS2 preinstalled on the runner image instead of
-        # downloading a fresh one, and skip the full pacman system
-        # upgrade: the snapshot is fresh enough for a build check.
+        # downloading a fresh one, but refresh packages so rust:p meets
+        # the MSRV in rust-toolchain.toml.
         release: false
-        update: false
+        update: true
         install: base-devel git
         pacboy: >-
           rust:p
