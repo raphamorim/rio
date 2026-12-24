@@ -533,10 +533,14 @@ impl Grid<Square> {
             loop {
                 // Remove all cells which require reflowing.
                 let fill = row.inner.last().copied().filter(GridSquare::is_fill);
+                let out = stream.spare_vec(columns);
                 let (mut wrapped, mut wrapped_marks) =
-                    match row.shrink_with_marks(columns) {
-                        Some(wrapped) if reflow => wrapped,
-                        _ => {
+                    match row.shrink_into(columns, out) {
+                        Ok(wrapped) if reflow => wrapped,
+                        other => {
+                            match other {
+                                Ok((cells, _)) | Err(cells) => stream.give_back(cells),
+                            }
                             if reflow && i == cursor_i && self.cursor.pos.col > columns {
                                 // If there are empty cells before the cursor, we assume it is explicit
                                 // whitespace and need to wrap it like normal content.

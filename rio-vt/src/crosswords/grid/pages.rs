@@ -616,6 +616,12 @@ impl<T: Default> Pages<T> {
     /// so [`Self::seal`] must be called after the last. Nothing else is
     /// called between.
     pub(crate) fn alloc_copy(&mut self, src: &[T]) -> u32 {
+        self.alloc_copy_at(src).0
+    }
+
+    /// [`Self::alloc_copy`], also giving the slot's first cell (it stays
+    /// where it is until the page goes).
+    pub(crate) fn alloc_copy_at(&mut self, src: &[T]) -> (u32, *mut T) {
         debug_assert!(src.len() <= self.width);
         let (p, slot) = match self.cur {
             Some((p, next)) if (next as usize) < PAGE_ROWS => (p, next),
@@ -637,6 +643,7 @@ impl<T: Default> Pages<T> {
         let stride = self.stride;
         let page = &mut self.pages[p as usize];
         page.live += 1;
+        let mut first = ptr::null_mut();
         if let PageState::Live(buf) = &mut page.state {
             let base = slot as usize * stride;
             // SAFETY: the slot is in the buffer and unwritten; `src` is
@@ -644,6 +651,7 @@ impl<T: Default> Pages<T> {
             // (the page's invariant); the slack past them is written here.
             unsafe {
                 let dst = buf.ptr.as_ptr().add(base);
+                first = dst;
                 ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len());
                 for i in src.len()..stride {
                     ptr::write(dst.add(i), T::default());
@@ -653,7 +661,7 @@ impl<T: Default> Pages<T> {
         if let Some(u) = &mut self.unsealed {
             u.1 = slot + 1;
         }
-        p * PAGE_ROWS as u32 + slot as u32
+        (p * PAGE_ROWS as u32 + slot as u32, first)
     }
 
     /// Write the defaults the page `alloc_copy` was filling is still

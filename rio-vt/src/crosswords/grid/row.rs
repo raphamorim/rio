@@ -368,6 +368,43 @@ impl<T: Clone + Default> Row<T> {
         }
     }
 
+    /// [`Self::shrink_with_marks`] writing the cells it takes off into `out`
+    /// (a buffer to reuse, cleared first). Nothing taken off gives `out`
+    /// back.
+    pub(crate) fn shrink_into(
+        &mut self,
+        columns: usize,
+        mut out: Vec<T>,
+    ) -> Result<(Vec<T>, Marks), Vec<T>>
+    where
+        T: Clone + GridSquare,
+    {
+        if self.inner.len() <= columns {
+            return Err(out);
+        }
+
+        out.clear();
+        out.extend_from_slice(&self.inner[columns..]);
+        self.inner.truncate(columns);
+        let index = out
+            .iter()
+            .rposition(|c| !c.is_empty() && !c.is_fill())
+            .map_or(0, |i| i + 1);
+        out.truncate(index);
+        let mut marks = self.marks.split_off(columns);
+        marks.truncate(index);
+
+        self.or_fill_tail(self.occ() >= columns);
+        self.set_occ(min(self.occ(), columns));
+        self.set_dirty(true);
+
+        if out.is_empty() {
+            Err(out)
+        } else {
+            Ok((out, marks))
+        }
+    }
+
     /// Reset all cells in the row to the `template` cell.
     #[inline]
     pub fn reset(&mut self, template: &T)
