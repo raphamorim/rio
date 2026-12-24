@@ -673,6 +673,188 @@ impl<T> Storage<T> {
     }
 }
 
+/// A column reflow in progress, streaming like Ghostty's: rows come out of
+/// the old pages one at a time (`take_src`, oldest first) and go into new
+/// pages as they are finished (`push`), so a source page's mapping is back
+/// with the pool, for a new page to take, as soon as its last row is read,
+/// and nothing holds the whole history as owned rows. The newest `window`
+/// rows stay owned until the end, for the reflow's edits to the bottom of
+/// the buffer.
+pub(crate) struct Reflow<T> {
+    src_hdrs: Vec<RowHdr>,
+    src_marks: FxHashMap<u32, Marks>,
+    src_pages: Pages<T>,
+    dst: Pages<T>,
+    dst_marks: FxHashMap<u32, Marks>,
+    /// Finished rows' headers, in the order pushed (oldest first).
+    dst_hdrs: Vec<RowHdr>,
+    pending: std::collections::VecDeque<Row<T>>,
+    window: usize,
+    columns: usize,
+}
+
+impl<T> Reflow<T> {
+    /// Rows left to take.
+    pub(crate) fn src_len(&self) -> usize {
+        self.src_hdrs.len()
+    }
+
+    /// The `i`th source row (0 is the bottom line), still there.
+    pub(crate) fn src_row(&self, i: usize) -> RowRef<'_, T> {
+        let hdr = self.src_hdrs[i];
+        RowRef {
+            hdr,
+            cells: self.src_pages.cells(hdr.loc()),
+            marks: if hdr.has_marks() {
+                self.src_marks.get(&hdr.loc()).unwrap_or(&NO_MARKS)
+            } else {
+                &NO_MARKS
+            },
+        }
+    }
+
+    /// Rows pushed so far.
+    pub(crate) fn len(&self) -> usize {
+        self.dst_hdrs.len() + self.pending.len()
+    }
+
+    pub(crate) fn last(&self) -> Option<&Row<T>> {
+        self.pending.back()
+    }
+
+    pub(crate) fn last_mut(&mut self) -> Option<&mut Row<T>> {
+        self.pending.back_mut()
+    }
+
+    /// Take the newest row back (of those within the window).
+    pub(crate) fn pop(&mut self) -> Option<Row<T>> {
+        self.pending.pop_back()
+    }
+
+    /// Forget the newest `n` rows (within the window).
+    pub(crate) fn drop_newest(&mut self, n: usize) {
+        let keep = self.pending.len().saturating_sub(n);
+        self.pending.truncate(keep);
+    }
+
+    /// How many of the newest rows (within the window) are clear, in a run.
+    pub(crate) fn clear_newest(&self) -> usize
+    where
+        T: GridSquare,
+    {
+        self.pending
+            .iter()
+            .rev()
+            .take_while(|row| row.is_clear())
+            .count()
+    }
+}
+
+impl<T: Clone + Default + PartialEq + GridSquare> Reflow<T> {
+    /// Take the `i`th source row (0 is the bottom line) out of its page.
+    pub(crate) fn take_src(&mut self, i: usize) -> Row<T> {
+        let hdr = self.src_hdrs[i];
+        let loc = hdr.loc();
+        let cells = self.src_pages.cells(loc);
+        // Room for the cells a merge brings, so appending doesn't move them.
+        let mut inner = Vec::with_capacity(self.columns.max(cells.len()));
+        inner.extend_from_slice(cells);
+        let mut row = Row::with_cells(inner);
+        row.hdr = hdr;
+        row.hdr.set_loc(NO_LOC);
+        if hdr.has_marks() {
+            row.set_marks(self.src_marks.remove(&loc).unwrap_or_default());
+        }
+        self.src_pages.release_unscrubbed(loc);
+        row
+    }
+
+    /// Add a row at the newest end.
+    pub(crate) fn push(&mut self, row: Row<T>) {
+        self.pending.push_back(row);
+        if self.pending.len() > self.window {
+            if let Some(row) = self.pending.pop_front() {
+                self.commit(row);
+            }
+        }
+    }
+
+    /// Write a finished row into the new pages.
+    fn commit(&mut self, mut row: Row<T>) {
+        if row.len() < self.columns {
+            row.grow(self.columns);
+        }
+        row.inner.truncate(self.columns);
+        let loc = self.dst.alloc_copy(&row.inner);
+        let mut hdr = row.hdr;
+        hdr.set_loc(loc);
+        let marks = row.marks();
+        hdr.set_has_marks(!marks.is_empty());
+        if !marks.is_empty() {
+            self.dst_marks.insert(loc, marks.clone());
+        }
+        self.dst_hdrs.push(hdr);
+    }
+}
+
+impl<T: Clone + Default + PartialEq + GridSquare> Storage<T> {
+    /// Start reflowing every row to `columns` (see [`Reflow`]). The storage
+    /// is empty until [`Self::finish_reflow`]. `window` is how many of the
+    /// newest rows the reflow may still change.
+    pub(crate) fn begin_reflow(&mut self, columns: usize, window: usize) -> Reflow<T> {
+        self.truncate();
+        let stride = {
+            let old = self.pages.stride();
+            // The same size as the pages being read, if the rows fit: their
+            // mappings are the new pages' as they free up.
+            if columns > old {
+                columns + columns / 8
+            } else if columns * 2 >= old {
+                old
+            } else {
+                columns
+            }
+        };
+        let pool = self.pages.pool().clone();
+        let src_pages = mem::replace(&mut self.pages, Pages::new(columns, pool.clone()));
+        let src_hdrs = mem::take(&mut self.hdrs);
+        let src_marks = mem::take(&mut self.marks);
+        self.len = 0;
+        self.zero = 0;
+        Reflow {
+            src_hdrs,
+            src_marks,
+            src_pages,
+            dst: Pages::with_stride(columns, stride, pool),
+            dst_marks: FxHashMap::default(),
+            dst_hdrs: Vec::new(),
+            pending: std::collections::VecDeque::new(),
+            window,
+            columns,
+        }
+    }
+
+    /// The reflow's rows are the storage's: oldest rows past `cap` (if
+    /// any) are dropped.
+    pub(crate) fn finish_reflow(&mut self, mut r: Reflow<T>, cap: Option<usize>) {
+        while let Some(row) = r.pending.pop_front() {
+            r.commit(row);
+        }
+        r.dst.seal();
+        // Raw order is the bottom line first: the newest row.
+        r.dst_hdrs.reverse();
+        self.len = r.dst_hdrs.len();
+        self.hdrs = r.dst_hdrs;
+        self.pages = r.dst;
+        self.marks = r.dst_marks;
+        self.zero = 0;
+        if let Some(cap) = cap {
+            self.len = self.len.min(cap);
+            self.truncate();
+        }
+    }
+}
+
 impl<T> Storage<T> {
     /// The row to read: its header, cells and marks (a compressed row's
     /// cells are read from its block).

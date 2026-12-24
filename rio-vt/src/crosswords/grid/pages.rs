@@ -618,6 +618,21 @@ impl<T: Default> Pages<T> {
         })
     }
 
+    /// Give `loc`'s slot up without clearing it: for rows whose cells were
+    /// just read out and whose page goes soon (a reflow consuming them).
+    pub(crate) fn release_unscrubbed(&mut self, loc: u32) {
+        let (p, _) = Self::split(loc);
+        let page = &mut self.pages[p];
+        page.live -= 1;
+        if page.live == 0 {
+            page.state = PageState::Free;
+            self.free.push(p as u32);
+            if self.cur.is_some_and(|(c, _)| c as usize == p) {
+                self.cur = None;
+            }
+        }
+    }
+
     /// Give `loc`'s slot up: its page goes with the last of them.
     pub(crate) fn free(&mut self, loc: u32) {
         let (p, slot) = Self::split(loc);

@@ -136,7 +136,6 @@ impl Grid<Square> {
 
         self.columns = columns;
 
-        let mut reversed: Vec<Row<Square>> = Vec::with_capacity(self.raw.len());
         let mut cursor_line_delta = 0;
 
         // Remove the linewrap special case, by moving the cursor outside of the grid.
@@ -145,8 +144,10 @@ impl Grid<Square> {
             self.cursor.pos.col += 1;
         }
 
-        let mut rows = self.raw.take_all();
-        let old_len = rows.len();
+        // The rows stream out of the old pages into new ones (see
+        // `Reflow`), the newest few staying owned for the edits below.
+        let mut stream = self.raw.begin_reflow(columns, self.lines + 4);
+        let old_len = stream.src_len();
         // Exact row tracking for image placements: rows are walked
         // oldest-first, and a row's absolute index is `base_abs +
         // oldest-first position` on both sides of the reflow.
@@ -159,20 +160,21 @@ impl Grid<Square> {
         // rows a shorter buffer would pull onto the screen.
         let mut history_rows = 0usize;
 
-        for (i, mut row) in rows.drain(..).enumerate().rev() {
+        for i in (0..old_len).rev() {
+            let mut row = stream.take_src(i);
             // Index of the merge target while `last_row` holds the
             // mutable borrow below.
-            let merge_target = reversed.len().wrapping_sub(1);
-            let last_is_history = reversed.len() == history_rows;
+            let merge_target = stream.len().wrapping_sub(1);
+            let last_is_history = stream.len() == history_rows;
 
             // Check if reflowing should be performed.
-            let last_row = match reversed.last_mut() {
+            let last_row = match stream.last_mut() {
                 Some(last_row) if should_reflow(last_row.as_ref()) => last_row,
                 _ => {
-                    reversed.push(row);
+                    stream.push(row);
                     history_rows += (i >= self.lines) as usize;
                     if let Some(r) = remap.as_mut() {
-                        r.new_pos[old_len - 1 - i] = (reversed.len() - 1) as i64;
+                        r.new_pos[old_len - 1 - i] = (stream.len() - 1) as i64;
                     }
                     continue;
                 }
@@ -314,20 +316,22 @@ impl Grid<Square> {
                 cell.set_wrapline(true);
             }
 
-            reversed.push(row);
+            stream.push(row);
             history_rows += (i >= self.lines) as usize;
             if !first_cell_moved {
                 if let Some(r) = remap.as_mut() {
-                    r.new_pos[old_len - 1 - i] = (reversed.len() - 1) as i64;
+                    r.new_pos[old_len - 1 - i] = (stream.len() - 1) as i64;
                 }
             }
         }
 
         // Make sure we have at least the viewport filled.
-        if reversed.len() < self.lines {
-            let delta = (self.lines - reversed.len()) as i32;
+        if stream.len() < self.lines {
+            let delta = (self.lines - stream.len()) as i32;
             self.cursor.pos.row = max(self.cursor.pos.row - delta, Line(0));
-            reversed.resize_with(self.lines, || Row::new(columns));
+            while stream.len() < self.lines {
+                stream.push(Row::new(columns));
+            }
         }
 
         // The cursor moved up onto the joined row. When that row is now
@@ -340,16 +344,12 @@ impl Grid<Square> {
             let target = self.cursor.pos.row - cursor_line_delta as i32;
             let mut pulled_down = 0;
             if target < Line(0) {
-                let blank_tail = reversed
-                    .iter()
-                    .rev()
-                    .take_while(|row| row.is_clear())
-                    .count();
+                let blank_tail = stream.clear_newest();
                 pulled_down = min(
                     min(-target.0 as usize, blank_tail),
-                    reversed.len() - self.lines,
+                    stream.len() - self.lines,
                 );
-                reversed.truncate(reversed.len() - pulled_down);
+                stream.drop_newest(pulled_down);
             }
             self.cursor.pos.row = max(target + pulled_down as i32, Line(0));
         }
@@ -362,31 +362,24 @@ impl Grid<Square> {
         // blank row at the bottom and the cursor goes up with its text.
         // Cleared output thus stays cleared across a shrink and grow.
         // A cursor on a row that itself came from history keeps it.
-        let history_after = reversed.len() - self.lines;
+        let history_after = stream.len() - self.lines;
         let pulled = history_rows.saturating_sub(history_after);
         let cursor_row = self.cursor.pos.row.0 as usize;
         let has_room = cursor_row + 1 < self.lines
-            && reversed.last().is_some_and(|row| row.is_clear());
+            && stream.last().is_some_and(|row| row.is_clear());
         let given_back = if has_room { min(pulled, cursor_row) } else { 0 };
         if given_back > 0 {
-            reversed.extend((0..given_back).map(|_| Row::new(columns)));
+            for _ in 0..given_back {
+                stream.push(Row::new(columns));
+            }
             self.cursor.pos.row -= given_back as i32;
             if self.display_offset > 0 {
                 self.display_offset += given_back;
             }
         }
 
-        // Restore oldest-first order in place and fill all rows that are
-        // still too short. Reusing `reversed` avoids allocating a second
-        // full row buffer, which matters when reflowing a long scrollback.
-        reversed.reverse();
-        for row in reversed.iter_mut() {
-            if row.len() < columns {
-                row.grow(columns);
-            }
-        }
-
-        self.raw.replace_inner(reversed);
+        // The rows still too short are grown as they go into the pages.
+        self.raw.finish_reflow(stream, None);
 
         // Clamp display offset in case lines above it got merged.
         self.display_offset = min(self.display_offset, self.history_size());
@@ -446,11 +439,10 @@ impl Grid<Square> {
             self.cursor.pos.col += 1;
         }
 
-        let mut new_raw = Vec::with_capacity(self.raw.len());
         let mut buffered: Option<(Vec<Square>, Marks)> = None;
 
-        let mut rows = self.raw.take_all();
-        let old_len = rows.len();
+        let mut stream = self.raw.begin_reflow(columns, self.lines + 4);
+        let old_len = stream.src_len();
 
         // The old row holding the cursor, counted from the bottom like
         // `i`. Fixed here: the cursor moves as its text does, and the
@@ -468,14 +460,15 @@ impl Grid<Square> {
         let under_cursor = self
             .lines
             .saturating_sub(self.cursor.pos.row.0 as usize + 1);
-        let blank_tail = rows
-            .iter()
-            .take(under_cursor)
-            .take_while(|row| row.is_clear())
+        let blank_tail = (0..under_cursor.min(old_len))
+            .take_while(|&i| stream.src_row(i).is_clear())
             .count();
-        let continuation = rows
-            .get(blank_tail)
-            .is_some_and(|above| above.inner.last().is_some_and(|cell| cell.wrapline()));
+        let continuation = blank_tail < old_len
+            && stream
+                .src_row(blank_tail)
+                .cells()
+                .last()
+                .is_some_and(|cell| cell.wrapline());
         let mut room = blank_tail.saturating_sub(continuation as usize);
         let mut pull = 0usize;
         // See `grow_columns`; `base_abs + position` also survives the
@@ -496,7 +489,8 @@ impl Grid<Square> {
         // prompt mark: the row they land on continues that prompt.
         let mut buffered_marked = false;
 
-        for (i, mut row) in rows.drain(..).enumerate().rev() {
+        for i in (0..old_len).rev() {
+            let mut row = stream.take_src(i);
             if remap.is_some() {
                 let own_first = buffered.as_ref().map_or(0, |b| b.0.len()) as i64;
                 trackers.push((old_len - 1 - i, own_first));
@@ -531,10 +525,10 @@ impl Grid<Square> {
                                 (Vec::new(), Marks::default())
                             } else {
                                 // Since it fits, just push the existing line without any reflow.
-                                new_raw.push(row);
+                                stream.push(row);
                                 if let Some(r) = remap.as_mut() {
                                     for (p, _) in trackers.drain(..) {
-                                        r.new_pos[p] = (new_raw.len() - 1) as i64;
+                                        r.new_pos[p] = (stream.len() - 1) as i64;
                                     }
                                 }
                                 break;
@@ -582,10 +576,10 @@ impl Grid<Square> {
                 if len > 0 && matches!(wrapped[len - 1].wide(), Wide::LeadingSpacer) {
                     if len == 1 {
                         row[Column(columns - 1)].set_wrapline(true);
-                        new_raw.push(row);
+                        stream.push(row);
                         if let Some(r) = remap.as_mut() {
                             for (p, _) in trackers.drain(..) {
-                                r.new_pos[p] = (new_raw.len() - 1) as i64;
+                                r.new_pos[p] = (stream.len() - 1) as i64;
                             }
                         }
                         break;
@@ -600,7 +594,7 @@ impl Grid<Square> {
                 // A row cut from a prompt's row continues that prompt,
                 // as it would have printed at this width (see `wrapline`).
                 let marked = row.semantic_prompt() != SemanticPrompt::None;
-                new_raw.push(row);
+                stream.push(row);
                 if let Some(r) = remap.as_mut() {
                     // This push consumed `columns` cells of the
                     // stream, minus a wide char the spacer displaced
@@ -608,7 +602,7 @@ impl Grid<Square> {
                     let consumed = columns as i64 - displaced;
                     trackers.retain(|&(p, off)| {
                         if off < consumed {
-                            r.new_pos[p] = (new_raw.len() - 1) as i64;
+                            r.new_pos[p] = (stream.len() - 1) as i64;
                             false
                         } else {
                             true
@@ -620,7 +614,7 @@ impl Grid<Square> {
                 }
 
                 // Set line as wrapped if cells got removed.
-                if let Some(cell) = new_raw.last_mut().and_then(|r| r.last_mut()) {
+                if let Some(cell) = stream.last_mut().and_then(|r| r.last_mut()) {
                     cell.set_wrapline(true);
                 }
 
@@ -705,12 +699,12 @@ impl Grid<Square> {
         // were below a scrolled viewport, which keeps its distance.
         let mut popped = 0usize;
         while popped < pull
-            && new_raw.len() > self.lines
-            && new_raw.last().is_some_and(|row| row.is_clear())
+            && stream.len() > self.lines
+            && stream.last().is_some_and(|row| row.is_clear())
         {
-            new_raw.pop();
+            stream.pop();
             if let Some(r) = remap.as_mut() {
-                let gone = new_raw.len() as i64;
+                let gone = stream.len() as i64;
                 for pos in r.new_pos.iter_mut() {
                     if *pos == gone {
                         *pos = -1;
@@ -725,18 +719,13 @@ impl Grid<Square> {
         let unpaid = pull - popped;
         self.cursor.pos.row = max(self.cursor.pos.row - unpaid, Line(0));
 
-        // Put the rows in storage order, newest first, in place, reusing
-        // the buffer as the new grid storage.
-        new_raw.reverse();
-        let mut reversed = new_raw;
         // Reflow can overflow the scrollback cap; the oldest lines
         // fall off the ring and must advance the absolute row base.
         let cap = self.max_scroll_limit + self.lines;
-        if reversed.len() > cap {
-            self.total_lines_scrolled += (reversed.len() - cap) as u64;
+        if stream.len() > cap {
+            self.total_lines_scrolled += (stream.len() - cap) as u64;
         }
-        reversed.truncate(cap);
-        self.raw.replace_inner(reversed);
+        self.raw.finish_reflow(stream, Some(cap));
 
         // Clamp display offset in case some lines went off.
         self.display_offset = min(self.display_offset, self.history_size());
