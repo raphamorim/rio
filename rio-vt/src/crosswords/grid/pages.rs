@@ -381,20 +381,35 @@ pub(crate) struct Pages<T> {
     pages: Vec<Page<T>>,
     /// Ids of `Free` pages.
     free: Vec<u32>,
+    /// Cells in a row.
     width: usize,
+    /// Cells a row's slot has room for (at least `width`): a column resize
+    /// that stays within it changes no cell but the ones it adds, like
+    /// Ghostty's page capacity.
+    stride: usize,
     /// The page being filled and its next slot: rows made together share
     /// pages. (Never compressed while it's being filled.)
     cur: Option<(u32, u16)>,
+    /// The page being filled has slots from here on that nothing wrote
+    /// yet (`alloc_copy`): `seal` writes them.
+    unsealed: Option<(u32, u16)>,
     pool: Pool,
 }
 
 impl<T> Pages<T> {
     pub(crate) fn new(width: usize, pool: Pool) -> Pages<T> {
+        Pages::with_stride(width, width, pool)
+    }
+
+    pub(crate) fn with_stride(width: usize, stride: usize, pool: Pool) -> Pages<T> {
+        debug_assert!(width <= stride);
         Pages {
             pages: Vec::new(),
             free: Vec::new(),
             width,
+            stride,
             cur: None,
+            unsealed: None,
             pool,
         }
     }
@@ -402,6 +417,18 @@ impl<T> Pages<T> {
     #[inline]
     pub(crate) fn width(&self) -> usize {
         self.width
+    }
+
+    #[inline]
+    pub(crate) fn stride(&self) -> usize {
+        self.stride
+    }
+
+    /// Change the width of every row, within the stride. The cells it
+    /// adds are the caller's to write.
+    pub(crate) fn set_width(&mut self, width: usize) {
+        assert!(width <= self.stride);
+        self.width = width;
     }
 
     pub(crate) fn pool(&self) -> &Pool {
@@ -419,13 +446,13 @@ impl<T> Pages<T> {
     #[inline]
     pub(crate) fn cells(&self, loc: u32) -> &[T] {
         let (p, slot) = Self::split(loc);
-        let w = self.width;
+        let (w, stride) = (self.width, self.stride);
         match &self.pages[p].state {
-            // SAFETY: slots `0..PAGE_ROWS` of `w` cells are in the buffer.
+            // SAFETY: slots `0..PAGE_ROWS` of `stride` cells are in the buffer.
             PageState::Live(buf) => unsafe {
-                slice::from_raw_parts(buf.ptr.as_ptr().add(slot * w), w)
+                slice::from_raw_parts(buf.ptr.as_ptr().add(slot * stride), w)
             },
-            PageState::Packed(block) => &block.cells()[slot * w..(slot + 1) * w],
+            PageState::Packed(block) => &block.cells()[slot * stride..slot * stride + w],
             PageState::Free => unreachable!("a row's page is in use"),
         }
     }
@@ -434,15 +461,22 @@ impl<T> Pages<T> {
     /// first.
     #[inline]
     pub(crate) fn cells_mut(&mut self, loc: u32) -> &mut [T] {
+        let w = self.width;
+        self.slot_mut(loc, w)
+    }
+
+    /// The whole slot of the row at `loc` (`stride` cells), made live.
+    pub(crate) fn slot_mut(&mut self, loc: u32, len: usize) -> &mut [T] {
         let (p, slot) = Self::split(loc);
         if !matches!(self.pages[p].state, PageState::Live(_)) {
             self.restore(p);
         }
-        let w = self.width;
+        let stride = self.stride;
+        debug_assert!(len <= stride);
         match &mut self.pages[p].state {
             // SAFETY: as in `cells`; `&mut self`.
             PageState::Live(buf) => unsafe {
-                slice::from_raw_parts_mut(buf.ptr.as_ptr().add(slot * w), w)
+                slice::from_raw_parts_mut(buf.ptr.as_ptr().add(slot * stride), len)
             },
             _ => unreachable!("restored"),
         }
@@ -495,6 +529,7 @@ impl<T: Default> Pages<T> {
     /// A slot of the page being filled (a new page when it is full): its
     /// cells are defaults.
     pub(crate) fn alloc(&mut self) -> u32 {
+        self.seal();
         let (p, slot) = match self.cur {
             Some((p, next)) if (next as usize) < PAGE_ROWS => (p, next),
             _ => (self.new_page(), 0),
@@ -504,13 +539,64 @@ impl<T: Default> Pages<T> {
         p * PAGE_ROWS as u32 + slot as u32
     }
 
-    /// A live page of default cells (taking a free page's place if any).
-    fn new_page(&mut self) -> u32 {
-        let buf = PageBuf::from_fn(PAGE_ROWS * self.width, &self.pool, |_| T::default());
-        let page = Page {
-            state: PageState::Live(buf),
-            live: 0,
+    /// A slot holding a copy of `src` (`width` cells), for loading many
+    /// rows at once: a page made here isn't filled with defaults first,
+    /// so [`Self::seal`] must be called after the last. Nothing else is
+    /// called between.
+    pub(crate) fn alloc_copy(&mut self, src: &[T]) -> u32 {
+        debug_assert_eq!(src.len(), self.width);
+        let (p, slot) = match self.cur {
+            Some((p, next)) if (next as usize) < PAGE_ROWS => (p, next),
+            _ => {
+                self.seal();
+                let buf = PageBuf::new(PAGE_ROWS * self.stride, &self.pool);
+                let p = self.insert_page(Page {
+                    state: PageState::Live(buf),
+                    live: 0,
+                });
+                self.unsealed = Some((p, 0));
+                (p, 0)
+            }
         };
+        self.cur = ((slot as usize) + 1 < PAGE_ROWS).then_some((p, slot + 1));
+        let stride = self.stride;
+        let page = &mut self.pages[p as usize];
+        page.live += 1;
+        if let PageState::Live(buf) = &mut page.state {
+            let base = slot as usize * stride;
+            // SAFETY: the slot is in the buffer and unwritten; `src` is
+            // `width <= stride` cells, apart from it, with no drop glue
+            // (the page's invariant); the slack past them is written here.
+            unsafe {
+                let dst = buf.ptr.as_ptr().add(base);
+                ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len());
+                for i in src.len()..stride {
+                    ptr::write(dst.add(i), T::default());
+                }
+            }
+        }
+        if let Some(u) = &mut self.unsealed {
+            u.1 = slot + 1;
+        }
+        p * PAGE_ROWS as u32 + slot as u32
+    }
+
+    /// Write the defaults the page `alloc_copy` was filling is still
+    /// without.
+    pub(crate) fn seal(&mut self) {
+        if let Some((p, from)) = self.unsealed.take() {
+            let stride = self.stride;
+            if let PageState::Live(buf) = &mut self.pages[p as usize].state {
+                let base = from as usize * stride;
+                for i in base..PAGE_ROWS * stride {
+                    // SAFETY: in the buffer, not written yet.
+                    unsafe { ptr::write(buf.ptr.as_ptr().add(i), T::default()) };
+                }
+            }
+        }
+    }
+
+    fn insert_page(&mut self, page: Page<T>) -> u32 {
         match self.free.pop() {
             Some(p) => {
                 self.pages[p as usize] = page;
@@ -523,14 +609,23 @@ impl<T: Default> Pages<T> {
         }
     }
 
+    /// A live page of default cells (taking a free page's place if any).
+    fn new_page(&mut self) -> u32 {
+        let buf = PageBuf::from_fn(PAGE_ROWS * self.stride, &self.pool, |_| T::default());
+        self.insert_page(Page {
+            state: PageState::Live(buf),
+            live: 0,
+        })
+    }
+
     /// Give `loc`'s slot up: its page goes with the last of them.
     pub(crate) fn free(&mut self, loc: u32) {
         let (p, slot) = Self::split(loc);
-        let w = self.width;
+        let stride = self.stride;
         let page = &mut self.pages[p];
         if let PageState::Live(buf) = &mut page.state {
             // Nothing stale in it for the page's cells to carry on.
-            buf.as_mut_slice()[slot * w..(slot + 1) * w].fill_with(T::default);
+            buf.as_mut_slice()[slot * stride..(slot + 1) * stride].fill_with(T::default);
         }
         page.live -= 1;
         if page.live == 0 {
@@ -563,7 +658,9 @@ impl<T> Clone for Pages<T> {
                 .collect(),
             free: self.free.clone(),
             width: self.width,
+            stride: self.stride,
             cur: self.cur,
+            unsealed: None,
             pool: self.pool.clone(),
         }
     }

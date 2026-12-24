@@ -411,18 +411,19 @@ impl<T> Storage<T> {
         }
     }
 
-    /// Move every row to pages of `columns` cells (the same rows in the
-    /// same ring places): `fill` writes each one's cells into the new
-    /// ones from the old, and returns its header (it has the new
-    /// location).
+    /// Move every row to pages of `columns` cells with room for `stride`
+    /// (the same rows in the same ring places): `fill` writes each one's
+    /// cells into the new ones from the old, and returns its header (it
+    /// has the new location).
     fn rewidth(
         &mut self,
         columns: usize,
+        stride: usize,
         mut fill: impl FnMut(RowHdr, &[T], &mut [T], Option<&mut Marks>) -> RowHdr,
     ) where
         T: Default,
     {
-        let mut pages = Pages::new(columns, self.pages.pool().clone());
+        let mut pages = Pages::with_stride(columns, stride, self.pages.pool().clone());
         let mut marks: FxHashMap<u32, Marks> = FxHashMap::default();
         for i in 0..self.hdrs.len() {
             let hdr = self.hdrs[i];
@@ -454,31 +455,57 @@ impl<T> Storage<T> {
         self.marks = marks;
     }
 
-    /// Grow every stored row to `columns`, in place. Used by the
-    /// no-reflow column grow fast path.
+    /// Grow every stored row to `columns`. Used by the no-reflow column
+    /// grow fast path. Within the pages' stride only the cells it adds are
+    /// written; past it the rows move to pages with some room to spare, so a
+    /// window dragged a column at a time doesn't move them every step.
     #[inline]
     pub fn grow_all_rows(&mut self, columns: usize)
     where
         T: Clone + Default + PartialEq + GridSquare,
     {
-        if columns <= self.columns() {
+        let old = self.columns();
+        if columns <= old {
             return;
         }
-        self.rewidth(columns, |hdr, old, new, _| {
-            new[..old.len()].clone_from_slice(old);
-            // The new cells are defaults, or the row's trailing fill
-            // repeated.
-            if hdr.fill_tail() && !old.is_empty() && super::view::ends_with_fill(old) {
-                let fill = old[old.len() - 1].clone();
-                new[old.len()..].fill(fill);
+        if columns > self.pages.stride() {
+            self.rewidth(columns, columns + columns / 8, |hdr, old, new, _| {
+                new[..old.len()].clone_from_slice(old);
+                Self::grow_row(hdr, old.len(), new)
+            });
+            return;
+        }
+        self.pages.set_width(columns);
+        for i in 0..self.hdrs.len() {
+            let hdr = self.hdrs[i];
+            if hdr.loc() != NO_LOC {
+                let cells = self.pages.cells_mut(hdr.loc());
+                Self::grow_row(hdr, old, cells);
             }
-            hdr
-        });
+        }
     }
 
-    /// Truncate every stored row to `columns`, in place. Used by the no-reflow
-    /// column shrink fast path, where the caller has verified no row has
-    /// content beyond `columns`.
+    /// Write the cells past `old` of a row grown: defaults, or the row's
+    /// trailing fill repeated.
+    #[inline]
+    fn grow_row(hdr: RowHdr, old: usize, cells: &mut [T]) -> RowHdr
+    where
+        T: Clone + Default + PartialEq + GridSquare,
+    {
+        if hdr.fill_tail() && old > 0 && super::view::ends_with_fill(&cells[..old]) {
+            let fill = cells[old - 1].clone();
+            cells[old..].fill(fill);
+        } else {
+            cells[old..].fill_with(T::default);
+        }
+        hdr
+    }
+
+    /// Truncate every stored row to `columns`. Used by the no-reflow column
+    /// shrink fast path, where the caller has verified no row has content
+    /// beyond `columns`. The cells stay where they are (the pages' stride
+    /// keeps its room for a grow), unless the rows would take less than half
+    /// the pages' memory.
     #[inline]
     pub fn shrink_all_rows(&mut self, columns: usize)
     where
@@ -487,16 +514,34 @@ impl<T> Storage<T> {
         if columns >= self.columns() {
             return;
         }
-        self.rewidth(columns, |mut hdr, old, new, marks| {
-            new.clone_from_slice(&old[..columns]);
-            if let Some(marks) = marks {
-                marks.truncate(columns);
-            }
+        let shrunk = |mut hdr: RowHdr| {
             hdr.or_fill_tail(hdr.occ() >= columns);
             hdr.set_occ(std::cmp::min(hdr.occ(), columns));
             hdr.set_dirty(true);
             hdr
-        });
+        };
+        if columns * 2 < self.pages.stride() {
+            self.rewidth(columns, columns, |hdr, old, new, marks| {
+                new.clone_from_slice(&old[..columns]);
+                if let Some(marks) = marks {
+                    marks.truncate(columns);
+                }
+                shrunk(hdr)
+            });
+            return;
+        }
+        self.pages.set_width(columns);
+        for hdr in &mut self.hdrs {
+            if hdr.loc() == NO_LOC {
+                continue;
+            }
+            if hdr.has_marks() {
+                if let Some(marks) = self.marks.get_mut(&hdr.loc()) {
+                    marks.truncate(columns);
+                }
+            }
+            *hdr = shrunk(*hdr);
+        }
     }
 
     /// Swap two lines' rows: their headers (the cells stay where they are).
@@ -541,11 +586,15 @@ impl<T> Storage<T> {
         let mut marks = FxHashMap::default();
         let mut hdrs = Vec::with_capacity(rows.len());
         for row in rows {
-            let loc = pages.alloc();
-            let cells = pages.cells_mut(loc);
             debug_assert_eq!(row.inner.len(), columns, "rows of one width");
-            let n = row.inner.len().min(columns);
-            cells[..n].clone_from_slice(&row.inner[..n]);
+            let loc = if row.inner.len() == columns {
+                pages.alloc_copy(&row.inner)
+            } else {
+                // Not the width of the others: padded or cut to it.
+                let mut cells = row.inner.clone();
+                cells.resize_with(columns, T::default);
+                pages.alloc_copy(&cells)
+            };
             let mut hdr = row.hdr;
             hdr.set_loc(loc);
             let row_marks = row.marks().clone();
@@ -555,6 +604,7 @@ impl<T> Storage<T> {
             }
             hdrs.push(hdr);
         }
+        pages.seal();
         self.len = hdrs.len();
         self.hdrs = hdrs;
         self.pages = pages;
