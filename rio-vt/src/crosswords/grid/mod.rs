@@ -515,6 +515,11 @@ impl<T: GridSquare + Default + PartialEq + Clone> Grid<T> {
             return false;
         }
 
+        // Whether the rows entering at the bottom came round from the top
+        // of the ring (the history's oldest, or its headroom): they need no
+        // clearing, only blank rows.
+        let mut rotated = false;
+
         // Only rotate the entire history if the active region starts at the top.
         if region.start == 0 {
             // A viewport scrolled into history stays pinned to the same
@@ -546,8 +551,10 @@ impl<T: GridSquare + Default + PartialEq + Clone> Grid<T> {
                 self.raw.swap(i, i + positions);
             }
 
-            // Rotate the entire line buffer upward.
-            self.raw.rotate(-(positions as isize));
+            // Rotate the entire line buffer upward. The rows that come
+            // round to the bottom are given blank ones below.
+            self.raw.rotate_unfilled(-(positions as isize));
+            rotated = true;
 
             // Swap the fixed lines at the bottom back into position.
             let screen_lines = self.screen_lines() as i32;
@@ -563,7 +570,11 @@ impl<T: GridSquare + Default + PartialEq + Clone> Grid<T> {
 
         // Ensure all new lines are fully cleared.
         for i in (region.end.0 - positions as i32..region.end.0).map(Line::from) {
-            self.raw.row_mut_discard(i).reset(&self.cursor.template);
+            if rotated {
+                self.raw.blank_line(i, &self.cursor.template);
+            } else {
+                self.raw.row_mut_discard(i).reset(&self.cursor.template);
+            }
         }
 
         true

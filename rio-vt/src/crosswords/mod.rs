@@ -10222,6 +10222,58 @@ mod tests {
     }
 
     #[test]
+    fn scrolling_a_full_history_gives_blank_lines_without_growing_the_pages() {
+        use crate::performer::handler::Processor;
+        let mut cw = Crosswords::new(
+            CrosswordsSize::new(20, 5),
+            CursorShape::Block,
+            VoidListener {},
+            crate::event::WindowId::from(0),
+            0,
+            300,
+        );
+        let mut parser = Processor::default();
+        let feed = |cw: &mut Crosswords<VoidListener>,
+                    parser: &mut Processor,
+                    from: usize,
+                    to: usize| {
+            let mut buf = String::new();
+            for i in from..to {
+                buf.push_str(&format!("line {i}\r\n"));
+            }
+            parser.advance(cw, buf.as_bytes());
+        };
+        feed(&mut cw, &mut parser, 0, 2000);
+        let pages = crate::crosswords::grid::pages::live_pages();
+        feed(&mut cw, &mut parser, 2000, 20_000);
+        assert!(
+            crate::crosswords::grid::pages::live_pages() <= pages + 1,
+            "pages of evicted rows are given back as the new ones fill"
+        );
+        // The oldest history rows are the latest ones that fit, in order.
+        let first = cw.grid.history_size();
+        assert_eq!(first, 300);
+        let text = |cw: &Crosswords<VoidListener>, line: i32| -> String {
+            let row = &cw.grid[Line(line)];
+            (0..20).map(|c| row[Column(c)].c()).collect::<String>()
+        };
+        assert!(text(&cw, -300).starts_with("line 19696"), "{}", text(&cw, -300));
+        assert!(text(&cw, -1).starts_with("line 19995"), "{}", text(&cw, -1));
+        // The line under the cursor came in blank.
+        assert!(text(&cw, 4).chars().all(|c| c == '\0'));
+
+        // With a background set, a line that scrolls in is that colour.
+        parser.advance(&mut cw, b"\x1b[44m");
+        feed(&mut cw, &mut parser, 20_000, 20_010);
+        let last = Line(4);
+        let template_style = cw.grid.cursor.template.style_id();
+        assert_ne!(template_style, crate::crosswords::style::DEFAULT_STYLE_ID);
+        assert_eq!(cw.grid[last][Column(0)].style_id(), template_style);
+        assert_eq!(cw.grid[last][Column(19)].style_id(), template_style);
+        assert!(cw.grid.hdr(last).has_styles());
+    }
+
+    #[test]
     fn scroll_up() {
         let size = CrosswordsSize::new(1, 10);
         let window_id = crate::event::WindowId::from(0);

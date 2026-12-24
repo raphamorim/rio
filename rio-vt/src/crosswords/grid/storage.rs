@@ -667,6 +667,23 @@ impl<T> Storage<T> {
         self.ensure_entrants(count);
     }
 
+    /// [`Self::rotate`] without giving the rows it brings into use their
+    /// cells, for a caller that gives each a blank row right after
+    /// ([`Self::blank_line`]).
+    #[inline]
+    pub fn rotate_unfilled(&mut self, count: isize) {
+        debug_assert!(count.unsigned_abs() <= self.hdrs.len());
+
+        let len = self.hdrs.len() as isize;
+        let mut zero = self.zero as isize + count;
+        if zero < 0 {
+            zero += len;
+        } else if zero >= len {
+            zero -= len;
+        }
+        self.zero = zero as usize;
+    }
+
     /// Rotate all existing lines down in history.
     #[inline]
     pub fn rotate_down(&mut self, count: usize)
@@ -1453,6 +1470,40 @@ impl<T: Clone + Default> Storage<T> {
             self.discard_packed(index);
         }
         self.row_mut_at(index)
+    }
+
+    /// Make the row of `line` a blank one by giving it a slot of the page
+    /// being filled, and its own slot back to the page it was in, as
+    /// Ghostty's `grow` takes the oldest page for the newest rows: the cells
+    /// of a new page are defaults (a recycled mapping is cleared whole, in
+    /// one pass), so a line that scrolls in costs no write of its own, and
+    /// the slot given up isn't scrubbed (nothing reads it, and its page is
+    /// cleared when its last row is gone). For a row nothing refers to any
+    /// more, the one that left the history.
+    #[inline]
+    pub fn blank_line(&mut self, line: Line, template: &T)
+    where
+        T: PartialEq + GridSquare,
+    {
+        let index = self.compute_index(line);
+        let old = self.hdrs[index];
+        self.forget();
+        let loc = self.pages.alloc();
+        if old.loc() != NO_LOC {
+            if old.has_marks() {
+                self.marks.remove(old.loc());
+            }
+            self.pages.release_unscrubbed(old.loc());
+        }
+        let mut hdr = RowHdr::NEW;
+        hdr.set_loc(loc);
+        self.hdrs[index] = hdr;
+        // A template that isn't a default cell is written to the cells.
+        let mut blank = T::default();
+        blank.reset(template);
+        if blank != T::default() {
+            self.row_mut_at(index).reset(template);
+        }
     }
 
     #[cold]
