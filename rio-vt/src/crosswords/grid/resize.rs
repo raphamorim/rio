@@ -161,24 +161,24 @@ impl Grid<Square> {
         let mut history_rows = 0usize;
 
         for i in (0..old_len).rev() {
-            let mut row = stream.take_src(i);
             // Index of the merge target while `last_row` holds the
             // mutable borrow below.
             let merge_target = stream.len().wrapping_sub(1);
             let last_is_history = stream.len() == history_rows;
 
             // Check if reflowing should be performed.
-            let last_row = match stream.last_mut() {
-                Some(last_row) if should_reflow(last_row.as_ref()) => last_row,
-                _ => {
-                    stream.push(row);
-                    history_rows += (i >= self.lines) as usize;
-                    if let Some(r) = remap.as_mut() {
-                        r.new_pos[old_len - 1 - i] = (stream.len() - 1) as i64;
-                    }
-                    continue;
+            let reflowing = stream
+                .last_mut()
+                .is_some_and(|last_row| should_reflow(last_row.as_ref()));
+            if !reflowing {
+                let row = stream.take_src(i);
+                stream.push(row);
+                history_rows += (i >= self.lines) as usize;
+                if let Some(r) = remap.as_mut() {
+                    r.new_pos[old_len - 1 - i] = (stream.len() - 1) as i64;
                 }
-            };
+                continue;
+            }
 
             // A screen row joining the last history row makes that row
             // part of the screen: its text was visible, so it is not
@@ -187,16 +187,20 @@ impl Grid<Square> {
                 history_rows -= 1;
             }
 
-            if row.semantic_prompt() != SemanticPrompt::None {
-                if row.semantic_prompt() == SemanticPrompt::Prompt
-                    || last_row.semantic_prompt() == SemanticPrompt::None
-                {
-                    last_row.set_semantic_prompt(row.semantic_prompt());
-                }
-                row.set_semantic_prompt(SemanticPrompt::PromptContinuation);
+            // What the old row says, before its cells are moved.
+            let (src_prompt, src_command_start, src_len) = {
+                let src = stream.src_row(i);
+                (src.semantic_prompt(), src.command_start(), src.len())
+            };
+
+            let last_row = stream.last_mut().expect("the row being joined");
+            if src_prompt != SemanticPrompt::None
+                && (src_prompt == SemanticPrompt::Prompt
+                    || last_row.semantic_prompt() == SemanticPrompt::None)
+            {
+                last_row.set_semantic_prompt(src_prompt);
             }
-            if row.command_start() {
-                row.remove_flags(RowFlags::COMMAND_START);
+            if src_command_start {
                 last_row.insert_flags(RowFlags::COMMAND_START);
             }
 
@@ -216,28 +220,36 @@ impl Grid<Square> {
 
             // Don't try to pull more cells from the next line than available.
             let num_wrapped = columns - last_len;
-            let len = min(row.len(), num_wrapped);
+            let len = min(src_len, num_wrapped);
 
-            // Move the wrapped cells from the front of `row` onto the end of
-            // `last_row`, in place (no per-row temporary allocation).
-            // `moved` is how many left this row: one fewer than `len`
-            // when a wide char at the seam stays behind its spacer.
+            // Move the wrapped cells from the front of the old row onto the
+            // end of `last_row`, reading them once out of the old page
+            // (`row` is what stays of the old row). `moved` is how many
+            // left it: one fewer than `len` when a wide char at the seam
+            // stays behind its spacer.
             let mut first_cell_moved = true;
             let mut moved = len;
-            if matches!(row[Column(len - 1)].wide(), Wide::Wide) {
+            let seam_is_wide =
+                matches!(stream.src_row(i)[Column(len - 1)].wide(), Wide::Wide);
+            if seam_is_wide {
                 // With a single free column, only the spacer is
                 // appended and the wide char stays on this row.
                 first_cell_moved = len > 1;
                 moved = len - 1;
-
-                last_row.append_front_of(&mut row, len - 1);
-
+            }
+            let mut row = stream.append_front_to_last(i, moved);
+            if seam_is_wide {
+                let last_row = stream.last_mut().expect("the row being joined");
                 let mut spacer = Square::default();
                 spacer.set_wide(Wide::LeadingSpacer);
                 last_row.inner.push(spacer);
                 last_row.set_occ(last_row.occ() + 1);
-            } else {
-                last_row.append_front_of(&mut row, len);
+            }
+            if src_prompt != SemanticPrompt::None {
+                row.set_semantic_prompt(SemanticPrompt::PromptContinuation);
+            }
+            if src_command_start {
+                row.remove_flags(RowFlags::COMMAND_START);
             }
 
             // The old row's first cell just landed at the end of the
@@ -313,7 +325,8 @@ impl Grid<Square> {
                 continue;
             }
 
-            if let Some(cell) = last_row.last_mut() {
+            if let Some(cell) = stream.last_mut().and_then(|last_row| last_row.last_mut())
+            {
                 // Set wrap flag if next line still has cells.
                 cell.set_wrapline(true);
             }
@@ -492,14 +505,13 @@ impl Grid<Square> {
         let mut buffered_marked = false;
 
         for i in (0..old_len).rev() {
-            let mut row = stream.take_src(i);
             if remap.is_some() {
                 let own_first = buffered.as_ref().map_or(0, |b| b.0.len()) as i64;
                 trackers.push((old_len - 1 - i, own_first));
             }
 
             // Append lines left over from the previous row.
-            if let Some((buffered, buffered_cell_marks)) = buffered.take() {
+            let mut row = if let Some((buffered, buffered_cell_marks)) = buffered.take() {
                 // Add a column for every cell added before the cursor, if it goes beyond the new
                 // width it is then later reflown. A cursor that arrived in
                 // the buffered cells is already placed.
@@ -508,11 +520,14 @@ impl Grid<Square> {
                 }
                 cursor_in_buffered = false;
 
-                row.append_front(buffered, buffered_cell_marks);
+                let mut row = stream.take_src_behind(i, buffered, buffered_cell_marks);
                 if buffered_marked && row.semantic_prompt() == SemanticPrompt::None {
                     row.set_semantic_prompt(SemanticPrompt::PromptContinuation);
                 }
-            }
+                row
+            } else {
+                stream.take_src(i)
+            };
 
             loop {
                 // Remove all cells which require reflowing.

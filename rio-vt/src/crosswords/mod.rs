@@ -2296,10 +2296,9 @@ impl<U: EventListener> Crosswords<U> {
         use crate::grapheme_lut::{class_of, is_break_lut, start_state};
 
         let row = self.grid.cursor.pos.row;
-        let Some(base_col) = self.prev_cell_col() else {
+        let Some((base_col, cell)) = self.prev_cell() else {
             return false;
         };
-        let cell = self.grid[row][Column(base_col)];
         if !matches!(
             cell.content_tag(),
             crate::crosswords::square::ContentTag::Codepoint
@@ -2681,6 +2680,12 @@ impl<U: EventListener> Crosswords<U> {
     /// the edge, otherwise the column before it, stepping over a wide
     /// pair's spacer to its lead. `None` when no such cell exists.
     fn prev_cell_col(&self) -> Option<usize> {
+        self.prev_cell().map(|(col, _)| col)
+    }
+
+    /// [`Self::prev_cell_col`] and the cell there, from one walk to the row.
+    #[inline(always)]
+    fn prev_cell(&self) -> Option<(usize, crate::crosswords::square::Square)> {
         let col = self.grid.cursor.pos.col.0;
         let col = if self.grid.cursor.should_wrap {
             col
@@ -2688,10 +2693,14 @@ impl<U: EventListener> Crosswords<U> {
             col.checked_sub(1)?
         };
         let row = self.grid.cursor.pos.row;
-        Some(match self.grid[row][Column(col)].wide() {
-            Wide::Spacer => col.checked_sub(1)?,
-            _ => col,
-        })
+        let cells = &self.grid[row];
+        let cell = cells[Column(col)];
+        if matches!(cell.wide(), Wide::Spacer) {
+            let col = col.checked_sub(1)?;
+            Some((col, cells[Column(col)]))
+        } else {
+            Some((col, cell))
+        }
     }
 
     /// Whether the narrow cell before the cursor can't be widened: it's in

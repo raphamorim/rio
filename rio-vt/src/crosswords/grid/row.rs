@@ -176,7 +176,7 @@ impl RowHdr {
     }
 
     #[inline]
-    pub(crate) fn set_loc(&mut self, loc: u32) {
+    pub(super) fn set_loc(&mut self, loc: u32) {
         self.0 = (self.0 & 0xffff_ffff) | (loc as u64) << Self::LOC_SHIFT;
     }
 
@@ -605,23 +605,34 @@ impl<T> Row<T> {
     #[inline]
     pub fn append_front_of(&mut self, src: &mut Row<T>, count: usize)
     where
-        T: Copy + Default + PartialEq + GridSquare,
+        T: Clone + Default + PartialEq + GridSquare,
     {
-        self.inner.extend_from_slice(&src.inner[..count]);
+        let front = src.marks.take_front(count);
+        self.append_cells(&src.inner[..count], front);
+
+        src.inner.drain(..count);
+        src.set_occ(src.occ().saturating_sub(count));
+        src.set_dirty(true);
+    }
+
+    /// Add `cells` (with their `marks`, by column within them) to the end
+    /// of the row.
+    #[inline]
+    pub fn append_cells(&mut self, cells: &[T], marks: Marks)
+    where
+        T: Clone + Default + PartialEq + GridSquare,
+    {
+        let count = cells.len();
+        self.inner.extend_from_slice(cells);
         if count > 0 {
             self.set_fill_tail(ends_with_fill(&self.inner));
         }
         self.set_occ(self.occ() + count);
         self.set_dirty(true);
         self.set_has_extras(true);
-        self.or_has_styles(src.inner[..count].iter().any(GridSquare::carries_style));
+        self.or_has_styles(cells.iter().any(GridSquare::carries_style));
         let offset = self.inner.len() - count;
-        self.marks
-            .append_shifted(src.marks.take_front(count), offset);
-
-        src.inner.drain(..count);
-        src.set_occ(src.occ().saturating_sub(count));
-        src.set_dirty(true);
+        self.marks.append_shifted(marks, offset);
     }
 
     #[inline]

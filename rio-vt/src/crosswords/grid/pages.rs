@@ -169,14 +169,15 @@ impl Pool {
         }
     }
 
-    /// A mapping of `bytes`: one kept, or a new one.
-    fn take(&self, bytes: usize, align: usize) -> Option<*mut u8> {
+    /// A mapping of `bytes`: one kept, or a new one. The flag says it's
+    /// new, so the OS zeroed it (a kept one holds what it held).
+    fn take(&self, bytes: usize, align: usize) -> Option<(*mut u8, bool)> {
         if let Ok(mut pool) = self.0.lock() {
             if let Some(m) = pool.take(bytes, align) {
-                return Some(m.into_ptr());
+                return Some((m.into_ptr(), false));
             }
         }
-        map(bytes, align)
+        map(bytes, align).map(|p| (p, true))
     }
 
     /// Keep the mapping for `take`, or unmap it (when it drops).
@@ -238,6 +239,19 @@ unsafe fn unmap(ptr: *mut u8, bytes: usize, align: usize) {
     std::alloc::dealloc(ptr, layout);
 }
 
+/// Whether `T::default()` is zero bytes throughout. A cell is a plain
+/// integer: there is no padding to read.
+#[inline]
+fn default_is_zeroed<T: Default>() -> bool {
+    let d = T::default();
+    // SAFETY: the `size_of::<T>()` bytes of a live value, which for the
+    // cell types held here are all initialized.
+    let bytes = unsafe {
+        slice::from_raw_parts((&d as *const T).cast::<u8>(), mem::size_of::<T>())
+    };
+    bytes.iter().all(|&b| b == 0)
+}
+
 /// A page's cells: [`PAGE_ROWS`] slots of the pages' width, in one mapping.
 pub(crate) struct PageBuf<T> {
     ptr: NonNull<T>,
@@ -254,35 +268,61 @@ impl<T> PageBuf<T> {
     /// A buffer of `cells` cells, NOT initialized: the caller writes every
     /// cell before anything reads one (`fill_with`, `copy_from`).
     pub(crate) fn new(cells: usize, pool: &Pool) -> PageBuf<T> {
+        Self::new_fresh(cells, pool).0
+    }
+
+    /// As `new`, and whether the memory is zero bytes throughout (it came
+    /// from the OS, which zeroes what it maps).
+    fn new_fresh(cells: usize, pool: &Pool) -> (PageBuf<T>, bool) {
         const {
             assert!(!mem::needs_drop::<T>() && mem::size_of::<T>() != 0);
         }
         #[cfg(test)]
         LIVE.with(|n| n.set(n.get() + 1));
         if cells == 0 {
-            return PageBuf {
+            let buf = PageBuf {
                 ptr: NonNull::dangling(),
                 cells: 0,
                 pool: pool.clone(),
             };
+            return (buf, true);
         }
         let bytes = cells
             .checked_mul(mem::size_of::<T>())
             .expect("a page's size");
-        let ptr = pool
+        let (ptr, fresh) = pool
             .take(bytes, mem::align_of::<T>())
-            .and_then(NonNull::new)
+            .and_then(|(p, fresh)| NonNull::new(p).map(|p| (p, fresh)))
             .unwrap_or_else(|| {
                 std::alloc::handle_alloc_error(
                     std::alloc::Layout::from_size_align(bytes, mem::align_of::<T>())
                         .expect("a page's layout"),
                 )
             });
-        PageBuf {
+        let buf = PageBuf {
             ptr: ptr.cast(),
             cells,
             pool: pool.clone(),
+        };
+        (buf, fresh)
+    }
+
+    /// A buffer of default cells. Memory fresh from the OS is zero bytes,
+    /// which is a default cell as it is (Ghostty's pages are the same: a
+    /// zeroed cell is an empty one), so it's not written: the pages of a
+    /// growing history cost their faults and nothing else.
+    pub(crate) fn defaults(cells: usize, pool: &Pool) -> PageBuf<T>
+    where
+        T: Default,
+    {
+        let (buf, fresh) = Self::new_fresh(cells, pool);
+        if !(fresh && default_is_zeroed::<T>()) {
+            for i in 0..cells {
+                // In bounds, and written once.
+                unsafe { ptr::write(buf.ptr.as_ptr().add(i), T::default()) };
+            }
         }
+        buf
     }
 
     /// A buffer of `cells` cells, the `i`th `f(i)`.
@@ -611,7 +651,7 @@ impl<T: Default> Pages<T> {
 
     /// A live page of default cells (taking a free page's place if any).
     fn new_page(&mut self) -> u32 {
-        let buf = PageBuf::from_fn(PAGE_ROWS * self.stride, &self.pool, |_| T::default());
+        let buf = PageBuf::defaults(PAGE_ROWS * self.stride, &self.pool);
         self.insert_page(Page {
             state: PageState::Live(buf),
             live: 0,
@@ -625,11 +665,19 @@ impl<T: Default> Pages<T> {
         let page = &mut self.pages[p];
         page.live -= 1;
         if page.live == 0 {
-            page.state = PageState::Free;
-            self.free.push(p as u32);
-            if self.cur.is_some_and(|(c, _)| c as usize == p) {
-                self.cur = None;
-            }
+            self.drop_page(p);
+        }
+    }
+
+    /// Page `p` has no row left: it's free, and not the one being filled.
+    fn drop_page(&mut self, p: usize) {
+        self.pages[p].state = PageState::Free;
+        self.free.push(p as u32);
+        if self.cur.is_some_and(|(c, _)| c as usize == p) {
+            self.cur = None;
+        }
+        if self.unsealed.is_some_and(|(u, _)| u as usize == p) {
+            self.unsealed = None;
         }
     }
 
@@ -644,11 +692,7 @@ impl<T: Default> Pages<T> {
         }
         page.live -= 1;
         if page.live == 0 {
-            page.state = PageState::Free;
-            self.free.push(p as u32);
-            if self.cur.is_some_and(|(c, _)| c as usize == p) {
-                self.cur = None;
-            }
+            self.drop_page(p);
         }
     }
 }

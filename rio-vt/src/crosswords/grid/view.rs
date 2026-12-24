@@ -427,7 +427,11 @@ impl<'a, T> RowMut<'a, T> {
             MarksMut::Row(marks) => marks.clear(),
             MarksMut::Table { map, loc } => {
                 if self.hdr.has_marks() {
-                    map.remove(*loc);
+                    // Emptied, not removed: the next marks this row gets
+                    // (a recycled row printed to again) reuse its list.
+                    if let Some(marks) = map.get_mut(*loc) {
+                        marks.clear();
+                    }
                     self.hdr.set_has_marks(false);
                 }
             }
