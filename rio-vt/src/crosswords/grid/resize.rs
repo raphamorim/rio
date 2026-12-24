@@ -292,6 +292,7 @@ impl Grid<Square> {
                     if i < self.display_offset {
                         self.display_offset = self.display_offset.saturating_sub(1);
                     }
+                    stream.recycle(row);
                     continue;
                 }
 
@@ -308,6 +309,7 @@ impl Grid<Square> {
                 }
 
                 // Don't push line into the new buffer.
+                stream.recycle(row);
                 continue;
             }
 

@@ -8,7 +8,7 @@ use std::ops::{Index, IndexMut};
 use std::sync::Arc;
 
 use super::compress::{self, Block, HistoryMemory, BLOCK_ROWS};
-use super::marks::{Marks, NO_MARKS};
+use super::marks::{Marks, MarksTable, NO_MARKS};
 use super::pages::{PageState, Pages, Pool, NO_LOC};
 use super::row::RowHdr;
 use super::view::{MarksMut, RowCells, RowMut, RowRef};
@@ -16,7 +16,6 @@ use super::{GridSquare, Row};
 use crate::crosswords::square::Square;
 use crate::crosswords::Column;
 use crate::crosswords::Line;
-use rustc_hash::FxHashMap;
 
 /// Maximum number of buffered lines outside of the grid for performance optimization.
 const MAX_CACHE_SIZE: usize = 1_000;
@@ -68,7 +67,7 @@ pub struct Storage<T> {
     /// The marks of the rows that have some, by cells location (stable
     /// while a row lives, whatever its place in the ring); read only for
     /// rows whose header says `has_marks`.
-    marks: FxHashMap<u32, Marks>,
+    marks: MarksTable,
 }
 
 impl<T: PartialEq> PartialEq for Storage<T> {
@@ -114,7 +113,7 @@ impl<T> Storage<T> {
             visible_lines,
             len: visible_lines,
             pages,
-            marks: FxHashMap::default(),
+            marks: MarksTable::default(),
         }
     }
 
@@ -139,7 +138,7 @@ impl<T> Storage<T> {
     #[inline]
     fn marks_of(&self, hdr: RowHdr) -> &Marks {
         if hdr.has_marks() {
-            self.marks.get(&hdr.loc()).unwrap_or(&NO_MARKS)
+            self.marks.get(hdr.loc()).unwrap_or(&NO_MARKS)
         } else {
             &NO_MARKS
         }
@@ -161,7 +160,7 @@ impl<T> Storage<T> {
             return;
         }
         if hdr.has_marks() {
-            self.marks.remove(&loc);
+            self.marks.remove(loc);
         }
         self.pages.free(loc);
     }
@@ -424,7 +423,7 @@ impl<T> Storage<T> {
         T: Default,
     {
         let mut pages = Pages::with_stride(columns, stride, self.pages.pool().clone());
-        let mut marks: FxHashMap<u32, Marks> = FxHashMap::default();
+        let mut marks: MarksTable = MarksTable::default();
         for i in 0..self.hdrs.len() {
             let hdr = self.hdrs[i];
             let loc = hdr.loc();
@@ -433,7 +432,7 @@ impl<T> Storage<T> {
             }
             let new_loc = pages.alloc();
             let mut row_marks = if hdr.has_marks() {
-                self.marks.remove(&loc)
+                self.marks.remove(loc)
             } else {
                 None
             };
@@ -536,7 +535,7 @@ impl<T> Storage<T> {
                 continue;
             }
             if hdr.has_marks() {
-                if let Some(marks) = self.marks.get_mut(&hdr.loc()) {
+                if let Some(marks) = self.marks.get_mut(hdr.loc()) {
                     marks.truncate(columns);
                 }
             }
@@ -583,7 +582,7 @@ impl<T> Storage<T> {
     {
         let columns = rows.first().map_or(self.columns(), Row::len);
         let mut pages = Pages::new(columns, self.pages.pool().clone());
-        let mut marks = FxHashMap::default();
+        let mut marks = MarksTable::default();
         let mut hdrs = Vec::with_capacity(rows.len());
         for row in rows {
             debug_assert_eq!(row.inner.len(), columns, "rows of one width");
@@ -629,7 +628,7 @@ impl<T> Storage<T> {
                 row.hdr = hdr;
                 row.hdr.set_loc(NO_LOC);
                 if hdr.has_marks() {
-                    row.set_marks(marks.remove(&hdr.loc()).unwrap_or_default());
+                    row.set_marks(marks.remove(hdr.loc()).unwrap_or_default());
                 }
                 row
             })
@@ -682,16 +681,23 @@ impl<T> Storage<T> {
 /// the buffer.
 pub(crate) struct Reflow<T> {
     src_hdrs: Vec<RowHdr>,
-    src_marks: FxHashMap<u32, Marks>,
+    src_marks: MarksTable,
     src_pages: Pages<T>,
     dst: Pages<T>,
-    dst_marks: FxHashMap<u32, Marks>,
+    dst_marks: MarksTable,
     /// Finished rows' headers, in the order pushed (oldest first).
     dst_hdrs: Vec<RowHdr>,
     pending: std::collections::VecDeque<Row<T>>,
+    /// Cell buffers of rows that are done with, for `take_src` to fill
+    /// again: a reflow of a long history allocates a handful, not one a row.
+    spare: Vec<Vec<T>>,
     window: usize,
     columns: usize,
 }
+
+/// Cell buffers a reflow keeps for reuse (more than the window of rows it
+/// holds at once is never asked for).
+const SPARE_ROWS: usize = 64;
 
 impl<T> Reflow<T> {
     /// Rows left to take.
@@ -706,7 +712,7 @@ impl<T> Reflow<T> {
             hdr,
             cells: self.src_pages.cells(hdr.loc()),
             marks: if hdr.has_marks() {
-                self.src_marks.get(&hdr.loc()).unwrap_or(&NO_MARKS)
+                self.src_marks.get(hdr.loc()).unwrap_or(&NO_MARKS)
             } else {
                 &NO_MARKS
             },
@@ -757,13 +763,20 @@ impl<T: Clone + Default + PartialEq + GridSquare> Reflow<T> {
         let loc = hdr.loc();
         let cells = self.src_pages.cells(loc);
         // Room for the cells a merge brings, so appending doesn't move them.
-        let mut inner = Vec::with_capacity(self.columns.max(cells.len()));
+        let want = self.columns.max(cells.len());
+        let mut inner = match self.spare.pop() {
+            Some(mut v) => {
+                v.reserve(want);
+                v
+            }
+            None => Vec::with_capacity(want),
+        };
         inner.extend_from_slice(cells);
         let mut row = Row::with_cells(inner);
         row.hdr = hdr;
         row.hdr.set_loc(NO_LOC);
         if hdr.has_marks() {
-            row.set_marks(self.src_marks.remove(&loc).unwrap_or_default());
+            row.set_marks(self.src_marks.remove(loc).unwrap_or_default());
         }
         self.src_pages.release_unscrubbed(loc);
         row
@@ -779,6 +792,18 @@ impl<T: Clone + Default + PartialEq + GridSquare> Reflow<T> {
         }
     }
 
+    /// A row that's done with (merged into another): its buffer is reused.
+    pub(crate) fn recycle(&mut self, row: Row<T>) {
+        self.keep(row.inner);
+    }
+
+    fn keep(&mut self, mut inner: Vec<T>) {
+        if self.spare.len() < SPARE_ROWS {
+            inner.clear();
+            self.spare.push(inner);
+        }
+    }
+
     /// Write a finished row into the new pages.
     fn commit(&mut self, mut row: Row<T>) {
         if row.len() < self.columns {
@@ -788,12 +813,13 @@ impl<T: Clone + Default + PartialEq + GridSquare> Reflow<T> {
         let loc = self.dst.alloc_copy(&row.inner);
         let mut hdr = row.hdr;
         hdr.set_loc(loc);
-        let marks = row.marks();
+        let marks = mem::take(row.marks_mut());
         hdr.set_has_marks(!marks.is_empty());
         if !marks.is_empty() {
-            self.dst_marks.insert(loc, marks.clone());
+            self.dst_marks.insert(loc, marks);
         }
         self.dst_hdrs.push(hdr);
+        self.keep(row.inner);
     }
 }
 
@@ -826,9 +852,10 @@ impl<T: Clone + Default + PartialEq + GridSquare> Storage<T> {
             src_marks,
             src_pages,
             dst: Pages::with_stride(columns, stride, pool),
-            dst_marks: FxHashMap::default(),
+            dst_marks: MarksTable::default(),
             dst_hdrs: Vec::new(),
             pending: std::collections::VecDeque::new(),
+            spare: Vec::new(),
             window,
             columns,
         }
@@ -880,7 +907,7 @@ impl<T> Storage<T> {
         let mut hdr = row.hdr;
         hdr.set_loc(loc);
         hdr.set_has_marks(!row.marks().is_empty());
-        self.marks.remove(&loc);
+        self.marks.remove(loc);
         if !row.marks().is_empty() {
             self.marks.insert(loc, row.marks().clone());
         }

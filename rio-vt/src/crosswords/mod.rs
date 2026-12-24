@@ -2247,23 +2247,27 @@ impl<U: EventListener> Crosswords<U> {
         }
 
         let row = self.grid.cursor.pos.row;
-        if matches!(self.grid[row][column].wide(), Wide::Spacer) {
+        let mut cell = self.grid[row][column];
+        if matches!(cell.wide(), Wide::Spacer) {
             column.0 = column.saturating_sub(1);
+            cell = self.grid[row][column];
         }
 
         // A bg-only cell has no base character to attach to.
         if !matches!(
-            self.grid[row][column].content_tag(),
+            cell.content_tag(),
             crate::crosswords::square::ContentTag::Codepoint
         ) {
             return false;
         }
-        let fresh = !self.grid[row][column].has_grapheme();
+        let fresh = !cell.has_grapheme();
         let mut line = self.grid.row_mut(row);
-        if !fresh && line.as_ref().marks().get(column.0).len() >= MAX_ZEROWIDTH_PER_CELL {
+        // One lookup of the row's marks for the cap and the push.
+        let marks = line.marks();
+        if !fresh && marks.get(column.0).len() >= MAX_ZEROWIDTH_PER_CELL {
             return false;
         }
-        line.marks().push(column.0, c, fresh);
+        marks.push(column.0, c, fresh);
         line[column].insert_cell_flag(CellFlags::GRAPHEME);
         // The attach mutated an already-painted cell and the input
         // paths return without touching the write-path damage

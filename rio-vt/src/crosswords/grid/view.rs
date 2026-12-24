@@ -5,10 +5,9 @@
 //! storage (like Ghostty's row headers and page memory), so no `&Row`
 //! exists for a row in the grid.
 
-use super::marks::{Marks, NO_MARKS};
+use super::marks::{Marks, MarksTable, NO_MARKS};
 use super::row::{RowFlags, RowHdr, SemanticPrompt};
 use crate::crosswords::{Column, GridSquare};
-use rustc_hash::FxHashMap;
 use std::cmp::{max, min};
 use std::ops::{
     Deref, DerefMut, Index, IndexMut, Range, RangeFrom, RangeFull, RangeTo,
@@ -376,10 +375,7 @@ read_only_index!(RowRef<'_, T>, [T]);
 /// when the header says there are some).
 pub(crate) enum MarksMut<'a> {
     Row(&'a mut Marks),
-    Table {
-        map: &'a mut FxHashMap<u32, Marks>,
-        loc: u32,
-    },
+    Table { map: &'a mut MarksTable, loc: u32 },
 }
 
 /// A row for writing: what's written through it keeps the header (`occ`,
@@ -404,7 +400,7 @@ impl<'a, T> RowMut<'a, T> {
             MarksMut::Row(marks) => marks,
             MarksMut::Table { map, loc } => {
                 self.hdr.set_has_marks(true);
-                map.entry(*loc).or_default()
+                map.entry(*loc)
             }
         }
     }
@@ -416,7 +412,7 @@ impl<'a, T> RowMut<'a, T> {
             MarksMut::Row(marks) => Some(marks),
             MarksMut::Table { map, loc } => {
                 if self.hdr.has_marks() {
-                    map.get_mut(loc)
+                    map.get_mut(*loc)
                 } else {
                     None
                 }
@@ -431,7 +427,7 @@ impl<'a, T> RowMut<'a, T> {
             MarksMut::Row(marks) => marks.clear(),
             MarksMut::Table { map, loc } => {
                 if self.hdr.has_marks() {
-                    map.remove(loc);
+                    map.remove(*loc);
                     self.hdr.set_has_marks(false);
                 }
             }
@@ -444,7 +440,7 @@ impl<'a, T> RowMut<'a, T> {
             MarksMut::Row(marks) => &**marks,
             MarksMut::Table { map, loc } => {
                 if self.hdr.has_marks() {
-                    map.get(loc).unwrap_or(&NO_MARKS)
+                    map.get(*loc).unwrap_or(&NO_MARKS)
                 } else {
                     &NO_MARKS
                 }
