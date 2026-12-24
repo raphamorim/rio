@@ -3064,6 +3064,19 @@ impl<U: EventListener> Crosswords<U> {
         self.mode
     }
 
+    /// The colors Sixel images share, which the next one starts from
+    /// (with private ones off, `CSI ? 1070 l`). For a terminal rebuilt
+    /// from a snapshot, which has no way to carry them.
+    pub fn sixel_palette(&self) -> Option<&[ColorRgb]> {
+        self.graphics.sixel_shared_palette.as_deref()
+    }
+
+    /// Set the colors the next Sixel image starts from
+    /// ([`Crosswords::sixel_palette`]).
+    pub fn set_sixel_palette(&mut self, palette: Option<Vec<ColorRgb>>) {
+        self.graphics.sixel_shared_palette = palette;
+    }
+
     #[inline]
     pub fn cursor(&self) -> CursorState {
         let mut content = self.cursor_shape;
@@ -5626,7 +5639,12 @@ impl<U: EventListener> Handler for Crosswords<U> {
 
     #[inline]
     fn sixel_graphic_start(&mut self, params: &Params) {
-        let palette = self.graphics.sixel_shared_palette.take();
+        // A copy: the shared one changes only once the image is whole.
+        let palette = if self.mode.contains(Mode::SIXEL_PRIV_PALETTE) {
+            None
+        } else {
+            self.graphics.sixel_shared_palette.clone()
+        };
         self.graphics.sixel_parser = Some(Box::new(sixel::Parser::new(params, palette)));
     }
 

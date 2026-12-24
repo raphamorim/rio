@@ -21,7 +21,7 @@ use std::fmt::Write;
 
 // https://vt100.net/emu/dec_ansi_parser
 use super::osc;
-use super::parser::{Params, ParamsIter, Parser, Perform};
+use super::parser::{Continuation, Params, ParamsIter, Parser, Perform, StringKind};
 
 fn parse_sgr_color(params: &mut impl Iterator<Item = u16>) -> Option<AnsiColor> {
     match params.next() {
@@ -567,6 +567,8 @@ const APC_RETAIN_BYTES: usize = 1024 * 1024;
 pub struct Processor {
     state: ProcessorState,
     parser: Parser,
+    /// Kept on request only ([`Processor::track_continuation`]).
+    continuation: Option<Continuation>,
 }
 
 impl Processor {
@@ -582,6 +584,98 @@ impl Processor {
     {
         let mut performer = Performer::new(&mut self.state, handler);
         self.parser.advance(&mut performer, bytes);
+        if let Some(continuation) = &mut self.continuation {
+            continuation.after_read(&self.parser, bytes);
+        }
+    }
+
+    /// Keep the bytes of the sequence the input so far ends inside, up to
+    /// `max_bytes` of them, for [`Processor::continuation`]. 0 stops it.
+    ///
+    /// Costs nothing inside a read: only one that ends inside a sequence
+    /// has its last bytes copied.
+    pub fn track_continuation(&mut self, max_bytes: usize) {
+        self.continuation =
+            (max_bytes > 0).then(|| Continuation::new(max_bytes, &self.parser));
+    }
+
+    /// The input that brings a fresh processor to where this one is inside
+    /// a sequence or a UTF-8 character: what to feed a terminal rebuilt
+    /// from a snapshot before the input still to come, so it can be taken
+    /// at any point, not between sequences only. Empty between them
+    /// ([`Processor::is_ground`]).
+    ///
+    /// Feeding it prints nothing and does nothing a second time: the C0
+    /// controls inside a control sequence, acted on when they came, are
+    /// left out.
+    ///
+    /// None inside a sequence longer than what is kept
+    /// ([`Processor::track_continuation`]), or when none is: wait for its
+    /// end, or drop it ([`Processor::abort_string`]).
+    pub fn continuation(&self) -> Option<Vec<u8>> {
+        match self.parser.open_string() {
+            None => Some(self.parser.partial_utf8().to_vec()),
+            Some(open) => self.continuation.as_ref()?.replay(open),
+        }
+    }
+
+    /// Whether the input so far ends between sequences: no escape
+    /// sequence or UTF-8 character is half read. See [`Parser::is_ground`].
+    ///
+    /// A kitty graphics transfer sent in chunks (`m=1`) is between
+    /// sequences after each chunk, its image still incomplete; a snapshot
+    /// carries no images, so a terminal resumed there drops the rest.
+    #[inline]
+    pub fn is_ground(&self) -> bool {
+        self.parser.is_ground()
+    }
+
+    /// The sequence (a string, or a control or escape sequence before its
+    /// final byte) the input so far ends in, if it does. See
+    /// [`Parser::open_string`].
+    #[inline]
+    pub fn open_string(&self) -> Option<StringKind> {
+        self.parser.open_string()
+    }
+
+    /// Drop the sequence the input so far ends in ([`Processor::open_string`])
+    /// without acting on what is still to act on: a half OSC sets no title
+    /// or link, a half sixel isn't drawn (nor changes the shared palette),
+    /// a half XTGETTCAP isn't answered, a half kitty graphics chunk isn't
+    /// kept (an upload in chunks goes on from the ones before it, as if
+    /// this one had never been sent), a CSI without its final byte does
+    /// nothing. What came before stands: the C0 controls inside a control
+    /// sequence, and a DCS's header, acted on when it ended (`DCS = 1 s`
+    /// began a synchronized update). After it the processor is between
+    /// sequences ([`Processor::is_ground`]). Its kind, which says where the
+    /// rest of it ends ([`StringKind::rest`]): the caller skips that, or it
+    /// is parsed as text. For a host that can't wait for a sequence to end
+    /// (one a killed program left open takes all the output after it).
+    pub fn abort_string<H: Handler>(&mut self, handler: &mut H) -> Option<StringKind> {
+        let kind = self.parser.abort_string()?;
+        let xtgettcap = &mut self.state.xtgettcap_state;
+        xtgettcap.active = false;
+        xtgettcap.overflowed = false;
+        super::clear_or_release(&mut xtgettcap.buffer, XTGETTCAP_RETAIN_BYTES);
+        let apc = &mut self.state.apc_state;
+        apc.overflowed = false;
+        super::clear_or_release(&mut apc.buffer, APC_RETAIN_BYTES);
+        handler.sixel_graphic_reset();
+        Some(kind)
+    }
+
+    /// The last character printed, which REP (`CSI b`) repeats.
+    #[inline]
+    pub fn preceding_char(&self) -> Option<char> {
+        self.state.preceding_char
+    }
+
+    /// Set what REP repeats: for a processor that takes over from another
+    /// one (a terminal rebuilt from a snapshot, whose own printing leaves
+    /// the snapshot's last character here).
+    #[inline]
+    pub fn set_preceding_char(&mut self, c: Option<char>) {
+        self.state.preceding_char = c;
     }
 }
 
