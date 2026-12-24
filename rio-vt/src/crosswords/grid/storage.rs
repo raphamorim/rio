@@ -335,7 +335,9 @@ impl<T> Storage<T> {
     {
         let n = self.hdrs.len();
         for i in from..to {
-            let hdr = &mut self.hdrs[(self.zero + i) % n];
+            // `zero < n` and `i < n`: one wrap at most.
+            let at = self.zero + i;
+            let hdr = &mut self.hdrs[if at >= n { at - n } else { at }];
             if hdr.loc() == NO_LOC {
                 hdr.set_loc(self.pages.alloc());
             }
@@ -652,8 +654,16 @@ impl<T> Storage<T> {
     {
         debug_assert!(count.unsigned_abs() <= self.hdrs.len());
 
-        let len = self.hdrs.len();
-        self.zero = (self.zero as isize + count + len as isize) as usize % len;
+        // A compare, not a remainder (`zero < len` and `|count| <= len`):
+        // this runs for every line that scrolls.
+        let len = self.hdrs.len() as isize;
+        let mut zero = self.zero as isize + count;
+        if zero < 0 {
+            zero += len;
+        } else if zero >= len {
+            zero -= len;
+        }
+        self.zero = zero as usize;
         self.ensure_entrants(count);
     }
 

@@ -591,17 +591,29 @@ impl<'a, T> RowMut<'a, T> {
         // ends match what this reset writes, only the prefix needs work.
         let len = self.cells.len();
         let mut occ = self.hdr.occ();
+        let mut proto = T::default();
+        proto.reset(template);
         if occ < len {
-            let mut probe = self.cells[occ].clone();
-            probe.reset(template);
-            if probe != self.cells[occ] || probe != self.cells[len - 1] {
-                occ = len;
+            if !self.hdr.fill_tail() && proto == T::default() {
+                // The header says the last cell isn't a fill, so the tail is
+                // defaults throughout (a fill value is followed by defaults
+                // only where `grow` added them, which it does after a fill
+                // only with the hint set): what this reset writes, with no
+                // cell of the cold tail read.
+                debug_assert!(
+                    self.cells[occ..].iter().all(|c| *c == T::default()),
+                    "a tail without the fill hint holds defaults"
+                );
+            } else {
+                let mut probe = self.cells[occ].clone();
+                probe.reset(template);
+                if probe != self.cells[occ] || probe != self.cells[len - 1] {
+                    occ = len;
+                }
             }
         }
         if occ == len {
-            let mut proto = T::default();
-            proto.reset(template);
-            self.cells.fill(proto);
+            self.cells.fill(proto.clone());
         } else {
             for item in &mut self.cells[0..occ] {
                 item.reset(template);
@@ -612,8 +624,6 @@ impl<'a, T> RowMut<'a, T> {
         self.hdr.set_has_extras(false);
         self.hdr.set_has_styles(template.carries_style());
         self.hdr.set_prompt(SemanticPrompt::None);
-        let mut proto = T::default();
-        proto.reset(template);
         self.hdr
             .set_fill_tail(ends_with_fill(std::slice::from_ref(&proto)));
         self.hdr.set_dirty(true);
