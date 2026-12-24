@@ -380,6 +380,22 @@ impl<T: Clone + Default> Row<T> {
 
 use super::view::ends_with_fill;
 
+/// What a row's header says after `added` went on the end of its cells
+/// (`cells` is the row's cells after that).
+#[inline]
+pub(super) fn after_append<T>(hdr: &mut RowHdr, cells: &[T], added: &[T])
+where
+    T: Default + PartialEq + GridSquare,
+{
+    if !added.is_empty() {
+        hdr.set_fill_tail(ends_with_fill(cells));
+    }
+    hdr.set_occ(hdr.occ() + added.len());
+    hdr.set_dirty(true);
+    hdr.set_has_extras(true);
+    hdr.or_has_styles(added.iter().any(GridSquare::carries_style));
+}
+
 macro_rules! hdr_bit {
     ($($(#[$doc:meta])* $get:ident, $set:ident, $or:ident, $bit:ident;)*) => {
         impl RowHdr {
@@ -624,13 +640,7 @@ impl<T> Row<T> {
     {
         let count = cells.len();
         self.inner.extend_from_slice(cells);
-        if count > 0 {
-            self.set_fill_tail(ends_with_fill(&self.inner));
-        }
-        self.set_occ(self.occ() + count);
-        self.set_dirty(true);
-        self.set_has_extras(true);
-        self.or_has_styles(cells.iter().any(GridSquare::carries_style));
+        after_append(&mut self.hdr, &self.inner, cells);
         let offset = self.inner.len() - count;
         self.marks.append_shifted(marks, offset);
     }

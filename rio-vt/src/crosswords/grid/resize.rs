@@ -123,7 +123,15 @@ impl Grid<Square> {
         // equivalent while skipping `take_all` and the two temporary buffers.
         // Skipped when tracking image placements, since the full path also
         // builds their row remap.
-        if !self.track_reflow_remap && !self.raw.rows().any(should_reflow) {
+        // A row that continues on the next is full: its last cell, the one
+        // that says so, is occupied.
+        let width = self.columns;
+        if !self.track_reflow_remap
+            && !self
+                .raw
+                .rows_where(|hdr| hdr.occ() >= width)
+                .any(should_reflow)
+        {
             self.columns = columns;
             // Undo the linewrap special case exactly as the full path does.
             if self.cursor.should_wrap && reflow {
@@ -416,11 +424,10 @@ impl Grid<Square> {
             self.cursor.pos.col.0 + usize::from(self.cursor.should_wrap && reflow);
         if !self.track_reflow_remap
             && (!reflow || effective_cursor_col <= columns)
-            && self.raw.rows().all(|row| {
-                row.occ() <= columns
-                    || row.cells().get(columns..).is_none_or(|tail| {
-                        tail.iter().all(|cell| cell.is_empty() || cell.is_fill())
-                    })
+            && self.raw.rows_where(|hdr| hdr.occ() > columns).all(|row| {
+                row.cells().get(columns..).is_none_or(|tail| {
+                    tail.iter().all(|cell| cell.is_empty() || cell.is_fill())
+                })
             })
         {
             self.columns = columns;

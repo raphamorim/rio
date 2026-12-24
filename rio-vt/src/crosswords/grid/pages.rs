@@ -579,12 +579,13 @@ impl<T: Default> Pages<T> {
         p * PAGE_ROWS as u32 + slot as u32
     }
 
-    /// A slot holding a copy of `src` (`width` cells), for loading many
+    /// A slot holding a copy of `src` (at most `width` cells, defaults
+    /// after them), for loading many
     /// rows at once: a page made here isn't filled with defaults first,
     /// so [`Self::seal`] must be called after the last. Nothing else is
     /// called between.
     pub(crate) fn alloc_copy(&mut self, src: &[T]) -> u32 {
-        debug_assert_eq!(src.len(), self.width);
+        debug_assert!(src.len() <= self.width);
         let (p, slot) = match self.cur {
             Some((p, next)) if (next as usize) < PAGE_ROWS => (p, next),
             _ => {

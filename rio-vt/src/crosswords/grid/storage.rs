@@ -445,6 +445,25 @@ impl<T> Storage<T> {
         })
     }
 
+    /// The stored rows whose header satisfies `wanted`, in raw ring order: a
+    /// row's cells are only reached for those (a compressed row's page is
+    /// decoded as it is read). For predicates the header rules most rows
+    /// out of.
+    pub(crate) fn rows_where<'a>(
+        &'a self,
+        mut wanted: impl FnMut(RowHdr) -> bool + 'a,
+    ) -> impl Iterator<Item = RowRef<'a, T>> + 'a {
+        self.hdrs
+            .iter()
+            .copied()
+            .filter(move |&hdr| wanted(hdr))
+            .map(|hdr| RowRef {
+                hdr,
+                cells: self.cells_of(hdr),
+                marks: self.marks_of(hdr),
+            })
+    }
+
     /// Visit the cells of every stored row (the ring's spare rows too),
     /// as the mark-and-sweeps do: `row` gets each plain row's header and
     /// cells, `packed` each compressed page once (its cells aren't
