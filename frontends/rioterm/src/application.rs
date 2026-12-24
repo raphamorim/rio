@@ -1561,6 +1561,8 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                         let chrome_press = route.window.screen.take_chrome_press();
 
                         if let MouseButton::Left = button {
+                            route.window.screen.mouse.selecting = false;
+
                             // A press on a panel border starts a divider drag.
                             {
                                 let mx = route.window.screen.mouse.x as f32;
@@ -1702,6 +1704,7 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                             if let MouseButton::Left = button {
                                 let pos =
                                     route.window.screen.mouse_position(display_offset);
+                                route.window.screen.mouse.selecting = true;
                                 route
                                     .window
                                     .screen
@@ -1781,6 +1784,20 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                                 .screen
                                 .mouse_report(code, ElementState::Released);
                             return;
+                        }
+
+                        // Finishing a selection makes it the primary
+                        // selection, which middle click pastes; a no-op on
+                        // platforms without one. Only when this press made
+                        // the selection: a click on a tab must not take
+                        // PRIMARY back from another application.
+                        if button == MouseButton::Left
+                            && std::mem::take(&mut route.window.screen.mouse.selecting)
+                        {
+                            route.window.screen.copy_selection(
+                                ClipboardType::Selection,
+                                &mut self.router.clipboard,
+                            );
                         }
 
                         // Releasing a drag selection copies it (with
