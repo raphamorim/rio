@@ -143,8 +143,9 @@ impl<T: EventListener> Context<T> {
     ///
     /// Only the history outside the viewport is touched (what's on screen,
     /// and what's in view when scrolled back, stays as it is), a block at a
-    /// time, newest first; and only when no one else has the terminal: the
-    /// next look tries again.
+    /// time, oldest first; and only when the rows have stopped arriving for a
+    /// look (a second) and no one else has the terminal: the next look tries
+    /// again.
     pub fn compress_idle_scrollback(&mut self, until: std::time::Instant) -> Look {
         self.compress_while(|| std::time::Instant::now() < until)
     }
@@ -164,18 +165,20 @@ impl<T: EventListener> Context<T> {
         if !time_left() {
             return Look::Soon;
         }
-        // Rows still arriving (a build, `tail -f`): a slice of work a look,
-        // not a rush; the newest blocks go first, the oldest being the rows
-        // about to be dropped from the history.
+        // Rows still arriving (a build, `tail -f`): nothing is done until
+        // they pause for a look (the looks are a second apart), so a flood
+        // is left alone.
         let rows = (key.rows, key.evicted);
-        let flowing = self.idle.seen.replace(rows).is_some_and(|r| r != rows);
+        if self.idle.seen.replace(rows).is_some_and(|r| r != rows) {
+            return Look::Later;
+        }
         loop {
             if !terminal.compress_history(Some(1)) {
                 self.idle.done = Some(key);
                 return Look::Done;
             }
             if !time_left() {
-                return if flowing { Look::Later } else { Look::Soon };
+                return Look::Soon;
             }
         }
     }
@@ -1906,9 +1909,18 @@ pub mod test {
         ctx.terminal.lock().history_memory().plain_rows
     }
 
-    /// A look with all the time it wants.
-    fn look(ctx: &mut Context<VoidListener>) -> Look {
+    /// One look with all the time it wants (rows that arrived since the
+    /// last look make it a pause: it does nothing).
+    fn look_once(ctx: &mut Context<VoidListener>) -> Look {
         ctx.compress_while(|| true)
+    }
+
+    /// Looks, with all the time they want, until the rows have paused.
+    fn look(ctx: &mut Context<VoidListener>) -> Look {
+        match look_once(ctx) {
+            Look::Later => look_once(ctx),
+            done => done,
+        }
     }
 
     /// A look the clock allows `steps` steps (one: time is up after it).
@@ -2018,23 +2030,19 @@ pub mod test {
     }
 
     #[test]
-    fn flowing_output_gets_a_few_steps_a_look() {
+    fn flowing_output_is_left_alone_until_it_pauses() {
         let mut ctx = idle_test_context();
         feed_lines(&ctx, 0, 3_000);
         assert_eq!(look(&mut ctx), Look::Done);
         for round in 0..3 {
-            // A whole history's worth between two looks.
+            // A whole history's worth between two looks: no work, back in
+            // a second.
             feed_lines(&ctx, 3_000 + round * 10_000, 10_000);
-            // The look's time is up after one step: the rest waits for the
-            // next regular look (no one is asked to come back soon).
-            assert_eq!(look_for(&mut ctx, 1), Look::Later, "round {round}");
-            let left = plain(&ctx);
-            assert!(
-                (10_000 - 2 * 256..10_000).contains(&left),
-                "round {round}: {left} plain"
-            );
+            let before = plain(&ctx);
+            assert_eq!(look_once(&mut ctx), Look::Later, "round {round}");
+            assert_eq!(plain(&ctx), before, "round {round}");
         }
-        // Rows stop: the same short look says there's more to do now.
+        // Rows stop: the next look works, a step at a time.
         assert_eq!(look_for(&mut ctx, 1), Look::Soon);
         assert_eq!(look(&mut ctx), Look::Done);
         // (What's left plain: the screen and pages the history shares.)

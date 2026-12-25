@@ -1873,7 +1873,7 @@ impl Storage<Square> {
 
     /// Compress the pages whose rows are all history: not on the screen
     /// (the `screen_lines` rows at the bottom) nor in the viewport (that
-    /// many rows, `offset` up from the bottom), newest first, at most
+    /// many rows, `offset` up from the bottom), oldest first, at most
     /// `max_blocks` new blocks (`None`: no limit). The spare rows the ring
     /// keeps past the history count. A page decoded by reads is encoded
     /// again, dropping its copy; the page rows are still being added to
@@ -1927,12 +1927,12 @@ impl Storage<Square> {
                 }
             }
         }
-        // Newest first: with output flowing, the oldest rows are the ones
-        // about to be dropped from the history, and not worth the work.
+        // Oldest first: the history is packed in the order it was written,
+        // and an embedder that waits for the output to pause finds it quiet.
         let mut pages: Vec<usize> = (0..taken.len())
             .filter(|&p| !taken[p] && self.pages.pages()[p].live > 0)
             .collect();
-        pages.sort_unstable_by_key(|&p| std::cmp::Reverse(self.pages.pages()[p].seq));
+        pages.sort_unstable_by_key(|&p| self.pages.pages()[p].seq);
 
         let filling = self.pages.filling();
         let mut made = 0;

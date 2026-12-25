@@ -742,7 +742,7 @@ impl Grid<Square> {
     /// Compress cold history (see `grid::compress`): the history rows not
     /// in the viewport (above it and, scrolled back, below it), and the
     /// rows the ring keeps past the history for a later grow, a block of
-    /// rows at a time, newest first, at most `max_blocks`
+    /// rows at a time, oldest first, at most `max_blocks`
     /// new blocks (`None`: all of it). Also drops the decoded copies reads
     /// left. Returns whether there is more to do (`max_blocks` was hit).
     pub fn compress_history(&mut self, max_blocks: Option<usize>) -> bool {

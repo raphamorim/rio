@@ -656,19 +656,18 @@ mod tests {
     }
 
     #[test]
-    fn a_limited_pass_compresses_the_newest_pages_first() {
+    fn a_limited_pass_compresses_the_oldest_pages_first() {
         let mut a = T::new(30, 5, 2_000);
         a.feed(&output(1_200));
         assert!(a.term.compress_history(Some(1)));
         let top = -(a.term.history_size() as i32);
         let g = &a.term.grid;
-        // The oldest rows are the ones about to leave the history: the
-        // newest page made the block.
-        assert!(!g.raw.is_compressed(Line(top)), "the oldest row");
+        // The history is packed in the order it was written: the oldest
+        // page made the block.
+        assert!(g.raw.is_compressed(Line(top)), "the oldest row");
         let compressed = (top..-5).filter(|&l| g.raw.is_compressed(Line(l))).count();
         assert_eq!(compressed, super::BLOCK_ROWS);
-        let oldest = (top..-5).find(|&l| g.raw.is_compressed(Line(l))).unwrap();
-        assert!(oldest > top / 2, "{oldest} of {top}");
+        assert!(!g.raw.is_compressed(Line(-6)), "the newest history row");
     }
 
     #[test]
