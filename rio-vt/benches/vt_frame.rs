@@ -51,9 +51,9 @@ impl Snapshot {
     fn take_copied(&mut self) -> usize {
         let mut copied = 0;
         for row in &mut self.rows {
-            if row.dirty {
+            if row.dirty() {
                 copied += 1;
-                row.dirty = false;
+                row.set_dirty(false);
             }
         }
         copied

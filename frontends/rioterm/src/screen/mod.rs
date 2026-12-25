@@ -4536,7 +4536,7 @@ impl Screen<'_> {
                         #[allow(clippy::needless_range_loop)]
                         for y in 0..p.visible_rows.len() {
                             rebuild_row(p, y, grid, rasterizer);
-                            p.visible_rows[y].dirty = false;
+                            p.visible_rows[y].set_dirty(false);
                         }
                     }
                     RowsToRebuild::Dirty | RowsToRebuild::Scroll(_) => {
@@ -4554,11 +4554,11 @@ impl Screen<'_> {
                         // so next frame starts clean.
                         #[allow(clippy::needless_range_loop)]
                         for y in 0..p.visible_rows.len() {
-                            if !p.visible_rows[y].dirty && rotated {
+                            if !p.visible_rows[y].dirty() && rotated {
                                 continue;
                             }
                             rebuild_row(p, y, grid, rasterizer);
-                            p.visible_rows[y].dirty = false;
+                            p.visible_rows[y].set_dirty(false);
                         }
                     }
                 }
@@ -4579,7 +4579,7 @@ impl Screen<'_> {
                     {
                         if row < p.visible_rows.len() {
                             rebuild_row(p, row, grid, rasterizer);
-                            p.visible_rows[row].dirty = false;
+                            p.visible_rows[row].set_dirty(false);
                         }
                     }
                     self.last_preedit_row = current;
@@ -5082,7 +5082,10 @@ impl Screen<'_> {
                 }
                 let any = !dirty_lines.is_empty();
                 for line in dirty_lines {
-                    terminal.grid[rio_backend::crosswords::pos::Line(line)].dirty = true;
+                    terminal
+                        .grid
+                        .header_mut(rio_backend::crosswords::pos::Line(line))
+                        .set_dirty(true);
                 }
                 drop(terminal);
 

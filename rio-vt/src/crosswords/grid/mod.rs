@@ -2,10 +2,14 @@
 // https://github.com/alacritty/alacritty/blob/e35e5ad14fce8456afdd89f2b392b9924bb27471/alacritty_terminal/src/grid/mod.rs
 // which is licensed under Apache 2.0 license.
 
+pub(crate) mod buffer;
+pub mod compress;
 pub mod marks;
+pub(crate) mod pages;
 pub mod resize;
 pub mod row;
 pub mod storage;
+pub mod view;
 
 #[cfg(test)]
 mod tests;
@@ -13,10 +17,11 @@ mod tests;
 use crate::crosswords::pos::Pos;
 use crate::crosswords::Cursor;
 use crate::crosswords::{Column, Line};
-use row::Row;
+use row::{Row, RowHeader};
 use std::cmp::{max, min};
 use std::ops::{Bound, Deref, Index, IndexMut, Range, RangeBounds};
 use storage::Storage;
+use view::{RowCells, RowMut, RowRef};
 
 #[derive(Debug, Copy, Clone)]
 pub enum Scroll {
@@ -423,7 +428,7 @@ impl<T: GridSquare + Default + PartialEq + Clone> Grid<T> {
         // When rotating the entire region, just reset everything.
         if region.end - region.start <= positions {
             for i in (region.start.0..region.end.0).map(Line::from) {
-                self.raw[i].reset(&self.cursor.template);
+                self.raw.row_mut_discard(i).reset(&self.cursor.template);
             }
 
             return false;
@@ -452,7 +457,7 @@ impl<T: GridSquare + Default + PartialEq + Clone> Grid<T> {
 
             // Ensure all new lines are fully cleared.
             for i in (0..positions).map(Line::from) {
-                self.raw[i].reset(&self.cursor.template);
+                self.raw.row_mut_discard(i).reset(&self.cursor.template);
             }
 
             // Swap the fixed lines at the top back into position.
@@ -468,7 +473,7 @@ impl<T: GridSquare + Default + PartialEq + Clone> Grid<T> {
 
             let range = region.start.0..(region.start + positions).0;
             for line in range.rev().map(Line::from) {
-                self.raw[line].reset(&self.cursor.template);
+                self.raw.row_mut_discard(line).reset(&self.cursor.template);
             }
         }
 
@@ -476,8 +481,8 @@ impl<T: GridSquare + Default + PartialEq + Clone> Grid<T> {
     }
 
     pub fn cursor_square(&mut self) -> &mut T {
-        let pos = &self.cursor.pos;
-        &mut self.raw[pos.row][pos.col]
+        let pos = self.cursor.pos;
+        self.raw.cell_mut(pos.row, pos.col)
     }
 
     /// Move lines at the bottom toward the top.
@@ -505,11 +510,16 @@ impl<T: GridSquare + Default + PartialEq + Clone> Grid<T> {
         // When rotating the entire region with fixed lines at the top, just reset everything.
         if region.end - region.start <= positions && region.start != 0 {
             for i in (region.start.0..region.end.0).map(Line::from) {
-                self.raw[i].reset(&self.cursor.template);
+                self.raw.row_mut_discard(i).reset(&self.cursor.template);
             }
 
             return false;
         }
+
+        // Whether the rows entering at the bottom came round from the top
+        // of the ring (the history's oldest, or its headroom): they need no
+        // clearing, only blank rows.
+        let mut rotated = false;
 
         // Only rotate the entire history if the active region starts at the top.
         if region.start == 0 {
@@ -542,8 +552,10 @@ impl<T: GridSquare + Default + PartialEq + Clone> Grid<T> {
                 self.raw.swap(i, i + positions);
             }
 
-            // Rotate the entire line buffer upward.
-            self.raw.rotate(-(positions as isize));
+            // Rotate the entire line buffer upward. The rows that come
+            // round to the bottom are given blank ones below.
+            self.raw.rotate_unfilled(-(positions as isize));
+            rotated = true;
 
             // Swap the fixed lines at the bottom back into position.
             let screen_lines = self.screen_lines() as i32;
@@ -559,7 +571,11 @@ impl<T: GridSquare + Default + PartialEq + Clone> Grid<T> {
 
         // Ensure all new lines are fully cleared.
         for i in (region.end.0 - positions as i32..region.end.0).map(Line::from) {
-            self.raw[i].reset(&self.cursor.template);
+            if rotated {
+                self.raw.blank_line(i, &self.cursor.template);
+            } else {
+                self.raw.row_mut_discard(i).reset(&self.cursor.template);
+            }
         }
 
         true
@@ -583,7 +599,7 @@ impl<T: GridSquare + Default + PartialEq + Clone> Grid<T> {
 
         // Reset rotated lines.
         for line in (0..(self.lines - positions)).map(Line::from) {
-            self.raw[line].reset(&self.cursor.template);
+            self.raw.row_mut_discard(line).reset(&self.cursor.template);
         }
     }
 
@@ -600,12 +616,12 @@ impl<T: GridSquare + Default + PartialEq + Clone> Grid<T> {
         // Reset all visible lines.
         let range = self.topmost_line().0..(self.screen_lines() as i32);
         for line in range.map(Line::from) {
-            self.raw[line].reset(&self.cursor.template);
+            self.raw.row_mut_discard(line).reset(&self.cursor.template);
         }
     }
 }
 
-impl<T> Grid<T> {
+impl<T: Default> Grid<T> {
     /// Reset a visible region within the grid.
     pub fn reset_region<R: RangeBounds<Line>>(&mut self, bounds: R)
     where
@@ -627,7 +643,7 @@ impl<T> Grid<T> {
         debug_assert!(end <= self.screen_lines() as i32);
 
         for line in (start.0..end.0).map(Line::from) {
-            self.raw[line].reset(&self.cursor.template);
+            self.raw.row_mut_discard(line).reset(&self.cursor.template);
         }
     }
 
@@ -705,20 +721,42 @@ impl<T> Grid<T> {
     }
 
     #[inline]
-    pub fn cursor_cell(&mut self) -> &mut T {
+    pub fn cursor_cell(&mut self) -> &mut T
+    where
+        T: Clone,
+    {
         let point = self.cursor.pos;
-        &mut self[point.row][point.col]
+        self.raw.cell_mut(point.row, point.col)
     }
 }
 
 use crate::crosswords::square::Square;
 
-#[cfg(target_pointer_width = "64")]
-const _: () =
-    assert!(std::mem::size_of::<Row<Square>>() == 5 * std::mem::size_of::<usize>());
 use crate::crosswords::style::{Style, StyleId, DEFAULT_STYLE_ID};
 
+// A guard on a row's size in the ring (every row pays for it): one `u64`.
+// Set it again, on purpose, when a field is added.
+const _: () = assert!(std::mem::size_of::<RowHeader>() == 8);
+
 impl Grid<Square> {
+    /// Compress cold history (see `grid::compress`): the history rows
+    /// above the viewport, and the rows the ring keeps past the history
+    /// for a later grow, a block of rows at a time, at most `max_blocks`
+    /// new blocks (`None`: all of it). Also drops the decoded copies reads
+    /// left. Returns whether there is more to do (`max_blocks` was hit).
+    pub fn compress_history(&mut self, max_blocks: Option<usize>) -> bool {
+        // (The ring's shape is the resume cursor's key; the viewport
+        // moving changes `newest`.)
+        let newest = self.screen_lines() + self.display_offset;
+        self.raw.compress_from(newest, max_blocks)
+    }
+
+    /// How much of the history (and the rows the ring keeps past it) is
+    /// compressed, and its memory.
+    pub fn history_memory(&self) -> compress::HistoryMemory {
+        self.raw.memory_from(self.screen_lines())
+    }
+
     /// The full text of the cell at `pos`: its base character followed by any
     /// zero-width marks (combining accents, ZWJ joiners, variation selectors).
     ///
@@ -727,7 +765,7 @@ impl Grid<Square> {
     pub fn cell_text(&self, pos: Pos) -> impl Iterator<Item = char> + '_ {
         let square = self[pos];
         let marks = if square.has_grapheme() {
-            self[pos.row].marks.get(pos.col.0)
+            self.row(pos.row).marks().get(pos.col.0)
         } else {
             &[]
         };
@@ -737,7 +775,7 @@ impl Grid<Square> {
     /// The zero-width marks attached to the cell at `pos`.
     pub fn marks_at(&self, pos: Pos) -> &[char] {
         if self[pos].has_grapheme() {
-            self[pos.row].marks.get(pos.col.0)
+            self.row(pos.row).marks().get(pos.col.0)
         } else {
             &[]
         }
@@ -766,8 +804,11 @@ impl Grid<Square> {
     }
 
     pub fn reclaim_extras(&mut self) {
-        let live =
-            self.collect_live_ids(|sq| sq.extras_id_checked(), |row| !row.has_extras);
+        let live = self.collect_live_ids(
+            |sq| sq.extras_id_checked(),
+            |header| !header.has_extras(),
+            |b| &b.extras,
+        );
         self.extras_table.sweep_unmarked(&live);
     }
 
@@ -785,28 +826,35 @@ impl Grid<Square> {
     fn collect_live_ids(
         &self,
         id_of: impl Fn(&Square) -> Option<u16>,
-        skip_row: impl Fn(&Row<Square>) -> bool,
+        skip_row: impl Fn(RowHeader) -> bool,
+        packed_ids: impl Fn(&compress::Block<Square>) -> &[u16],
     ) -> Vec<u64> {
         let mut live = vec![0u64; ID_BITSET_WORDS];
-        let mut mark = |sq: &Square| {
-            if let Some(id) = id_of(sq) {
-                live[id as usize / 64] |= 1u64 << (id % 64);
-            }
-        };
-        for row in self.raw.rows() {
-            if skip_row(row) {
+        let mut set = |id: u16| live[id as usize / 64] |= 1u64 << (id % 64);
+        self.raw.for_each_plain_row(|header, cells| {
+            if skip_row(header) {
                 debug_assert!(
-                    row.inner.iter().all(|sq| id_of(sq).is_none()),
+                    cells.iter().all(|sq| id_of(sq).is_none()),
                     "skip_row excluded a row that still carries live ids",
                 );
-                continue;
+                return;
             }
-            for sq in &row.inner {
-                mark(sq);
+            for id in cells.iter().filter_map(&id_of) {
+                set(id);
+            }
+        });
+        // A compressed page's ids are its block's, kept beside it: marked
+        // once per block, nothing decoded.
+        self.raw.for_each_packed(|block| {
+            for &id in packed_ids(block) {
+                set(id);
+            }
+        });
+        for template in [&self.cursor.template, &self.saved_cursor.template] {
+            if let Some(id) = id_of(template) {
+                set(id);
             }
         }
-        mark(&self.cursor.template);
-        mark(&self.saved_cursor.template);
         live
     }
 
@@ -844,17 +892,17 @@ impl Grid<Square> {
     /// style; their color travels inline in the cell itself. Snapshots
     /// carry these resolved values instead of ids, so id reuse by the
     /// sweep can never affect rows copied on earlier frames.
-    pub fn resolve_row_styles(&self, src: &Row<Square>, out: &mut Vec<Style>) {
+    pub fn resolve_row_styles(&self, src: RowRef<'_, Square>, out: &mut Vec<Style>) {
         out.clear();
-        if !src.has_styles {
-            out.resize(src.inner.len(), Style::default());
+        if !src.has_styles() {
+            out.resize(src.len(), Style::default());
             return;
         }
         // One lookup per change of style id, one write per cell: a row
         // is a handful of runs, and the lookup costs more than the write.
         let mut last_id = None;
         let mut last_style = Style::default();
-        out.extend(src.inner.iter().map(|sq| {
+        out.extend(src.iter().map(|sq| {
             let id = sq.style_id_checked();
             if id != last_id {
                 last_id = id;
@@ -943,7 +991,8 @@ impl Grid<Square> {
                 sq.style_id_checked()
                     .filter(|&id| id != crate::crosswords::style::DEFAULT_STYLE_ID)
             },
-            |row| !row.has_styles,
+            |header| !header.has_styles(),
+            |b| &b.styles,
         );
         // Scale the post-sweep re-arm floor with the walk cost, so a big
         // ring cannot be re-walked more than once per ~256 cells of it.
@@ -953,10 +1002,10 @@ impl Grid<Square> {
         // the walk skips the rest.
         let walked_cells = self
             .raw
-            .rows()
-            .filter(|row| row.has_styles)
-            .map(|row| row.inner.len())
-            .sum::<usize>();
+            .headers()
+            .filter(|header| header.has_styles())
+            .count()
+            * self.raw.columns();
         let min_novel = (walked_cells / 256).min(u16::MAX as usize / 4);
         self.style_set.sweep_unmarked(&live, min_novel);
     }
@@ -1026,18 +1075,60 @@ impl<T: PartialEq> PartialEq for Grid<T> {
     }
 }
 
+impl<T> Grid<T> {
+    /// The row to read (see [`Storage::row`]).
+    #[inline]
+    pub fn row(&self, line: Line) -> RowRef<'_, T> {
+        self.raw.row(line)
+    }
+
+    /// The row's header, its cells left alone (see [`Storage::header`]).
+    #[inline]
+    pub fn header(&self, line: Line) -> RowHeader {
+        self.raw.header(line)
+    }
+
+    /// The row's header to change (see [`Storage::header_mut`]).
+    #[inline]
+    pub fn header_mut(&mut self, line: Line) -> &mut RowHeader {
+        self.raw.header_mut(line)
+    }
+}
+
+impl<T: Clone> Grid<T> {
+    /// The row to write (see [`Storage::row_mut`]).
+    #[inline]
+    pub fn row_mut(&mut self, line: Line) -> RowMut<'_, T> {
+        self.raw.row_mut(line)
+    }
+
+    /// The cell to write (see [`Storage::cell_mut`]).
+    #[inline]
+    pub fn cell_mut(&mut self, line: Line, column: Column) -> &mut T {
+        self.raw.cell_mut(line, column)
+    }
+}
+
+impl<T: Clone + Default> Grid<T> {
+    /// The row to overwrite whole (see [`Storage::row_mut_discard`]).
+    #[inline]
+    pub fn row_mut_discard(&mut self, line: Line) -> RowMut<'_, T> {
+        self.raw.row_mut_discard(line)
+    }
+}
+
 impl<T> Index<Line> for Grid<T> {
-    type Output = Row<T>;
+    type Output = RowCells<T>;
 
     #[inline]
-    fn index(&self, index: Line) -> &Row<T> {
+    fn index(&self, index: Line) -> &RowCells<T> {
         &self.raw[index]
     }
 }
 
-impl<T> IndexMut<Line> for Grid<T> {
+impl<T: Clone> IndexMut<Line> for Grid<T> {
     #[inline]
-    fn index_mut(&mut self, index: Line) -> &mut Row<T> {
+    fn index_mut(&mut self, index: Line) -> &mut RowCells<T> {
         &mut self.raw[index]
     }
 }
@@ -1047,14 +1138,14 @@ impl<T> Index<Pos> for Grid<T> {
 
     #[inline]
     fn index(&self, pos: Pos) -> &T {
-        &self[pos.row][pos.col]
+        &self.raw[pos.row][pos.col]
     }
 }
 
-impl<T> IndexMut<Pos> for Grid<T> {
+impl<T: Clone> IndexMut<Pos> for Grid<T> {
     #[inline]
     fn index_mut(&mut self, pos: Pos) -> &mut T {
-        &mut self[pos.row][pos.col]
+        self.raw.cell_mut(pos.row, pos.col)
     }
 }
 
@@ -1229,12 +1320,12 @@ impl<'a, T> GridIterator<'a, T> {
         if pos.row.0 >= screen_lines || pos.row < self.grid.topmost_line() {
             return None;
         }
-        let row = &self.grid[pos.row];
+        let row = self.grid.row(pos.row);
         if pos.col.0 >= row.len() {
             return None;
         }
         Some(Indexed {
-            square: &row[pos.col],
+            square: &row.cells()[pos.col.0],
             pos,
         })
     }
