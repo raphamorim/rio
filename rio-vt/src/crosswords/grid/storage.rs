@@ -27,7 +27,7 @@ const MAX_CACHE_SIZE: usize = 1_000;
 /// is a run of accesses to one row (a cursor writing along a row, a row
 /// recycled by a scroll then printed to), and each would otherwise walk
 /// ring header, page table and page again; this keeps the walk to the
-/// first, as Ghostty's cursor keeps the pointers to its row and cell.
+/// first, the way a cursor that keeps pointers to its row and cell does.
 ///
 /// It's valid while the header at `index` keeps its cells location and the
 /// page holding them keeps its buffer. Everything that can end that
@@ -468,30 +468,23 @@ impl<T> Storage<T> {
             })
     }
 
-    /// Visit the cells of every stored row (the ring's spare rows too),
-    /// as the mark-and-sweeps do: `row` gets each plain row's header and
-    /// cells, `packed` each compressed page once (its cells aren't
-    /// decoded).
-    pub(crate) fn walk_cells(
-        &self,
-        mut row: impl FnMut(RowHeader, &[T]),
-        mut packed: impl FnMut(&Block<T>),
-    ) {
-        let mut seen = vec![false; self.pages.pages().len()];
+    /// Visit the header and cells of every stored row (the ring's spare
+    /// rows too) that isn't in a compressed page, as the mark-and-sweeps
+    /// do; the compressed ones are [`Self::for_each_packed`]'s.
+    pub(crate) fn for_each_plain_row(&self, mut visit: impl FnMut(RowHeader, &[T])) {
         for &header in &self.headers {
             let loc = header.loc();
-            if loc == NO_LOC {
-                continue;
+            if loc != NO_LOC && !self.pages.is_packed(loc) {
+                visit(header, self.pages.cells(loc));
             }
-            let p = Pages::<T>::page_of(loc);
-            match &self.pages.pages()[p].state {
-                PageState::Live(_) => row(header, self.pages.cells(loc)),
-                PageState::Packed(block) => {
-                    if !mem::replace(&mut seen[p], true) {
-                        packed(block);
-                    }
-                }
-                PageState::Free => {}
+        }
+    }
+
+    /// Visit each compressed page's block once (its cells aren't decoded).
+    pub(crate) fn for_each_packed(&self, mut visit: impl FnMut(&Block<T>)) {
+        for page in self.pages.pages() {
+            if let PageState::Packed(block) = &page.state {
+                visit(block);
             }
         }
     }
@@ -885,7 +878,7 @@ impl<T: Default + PartialEq + GridSquare> TailMut<'_, T> {
     }
 }
 
-/// A column reflow in progress, streaming like Ghostty's: rows come out of
+/// A column reflow in progress, streaming: rows come out of
 /// the old pages one at a time (oldest first) and go into new pages as
 /// they are finished, so a source page's mapping is back with the pool,
 /// for a new page to take, as soon as its last row is read, and nothing
@@ -1719,8 +1712,8 @@ impl<T: Clone + Default> Storage<T> {
     }
 
     /// Make the row of `line` a blank one by giving it a slot of the page
-    /// being filled, and its own slot back to the page it was in, as
-    /// Ghostty's `grow` takes the oldest page for the newest rows: the cells
+    /// being filled, and its own slot back to the page it was in (the
+    /// oldest page takes the place of the newest rows): the cells
     /// of a new page are defaults (a recycled mapping is cleared whole, in
     /// one pass), so a line that scrolls in costs no write of its own, and
     /// the slot given up isn't scrubbed (nothing reads it, and its page is

@@ -42,19 +42,28 @@ pub const BLOCK_ROWS: usize = if cfg!(test) { 16 } else { 256 };
 /// A block's cells' byte planes (the lowest byte first).
 #[derive(Debug)]
 struct Body {
+    /// The planes that aren't constant, one after the other: one
+    /// allocation a block, however many there are.
+    data: Box<[u8]>,
     planes: [Plane; 8],
 }
 
 /// One byte plane of a block's cells.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 enum Plane {
     /// The same byte in every cell.
     Same(u8),
-    /// An LZ4 block of the plane.
-    Lz4(Box<[u8]>),
+    /// An LZ4 block of the plane: `data[at..at + len]`.
+    Lz4 { at: u32, len: u32 },
     /// The plane as it is, where LZ4 wouldn't make it smaller (binary
-    /// output): a block is never bigger than its cells.
-    Raw(Box<[u8]>),
+    /// output): a block is never bigger than its cells. `data[at..at + len]`.
+    Raw { at: u32, len: u32 },
+}
+
+impl Body {
+    fn bytes(&self, at: u32, len: u32) -> &[u8] {
+        &self.data[at as usize..at as usize + len as usize]
+    }
 }
 
 /// A page's cells, compressed; shared by `Arc` with a copy of the storage.
@@ -104,9 +113,6 @@ impl<T> Block<T> {
     #[cold]
     #[inline(never)]
     fn decode_slow(&self) -> &[T] {
-        if let Some(cells) = transient_cells(self) {
-            return cells;
-        }
         let buf = self.cache.get_or_init(|| (self.decode)(self));
         // Decoded for good: its encoding goes (the next compression pass
         // encodes the cells again, as they are by then).
@@ -121,15 +127,7 @@ impl<T> Block<T> {
 
     /// Heap bytes the encoded block keeps, its decoded cells aside.
     pub(crate) fn encoded_bytes(&self) -> usize {
-        let body = self.body().as_ref().map_or(0, |b| {
-            b.planes
-                .iter()
-                .map(|p| match p {
-                    Plane::Same(_) => 0,
-                    Plane::Lz4(b) | Plane::Raw(b) => b.len(),
-                })
-                .sum::<usize>()
-        });
+        let body = self.body().as_ref().map_or(0, |b| b.data.len());
         body + (self.styles.len() + self.extras.len()) * 2
     }
 
@@ -142,13 +140,18 @@ impl<T> Block<T> {
 }
 
 /// Buffers the encoder and decoder work in, kept per thread: freed after
-/// each block, a block's worth (a quarter of a megabyte at 120 columns)
-/// would stay with the allocator.
+/// each block, they would be allocated again for the next (a block is
+/// encoded or decoded in well under a millisecond).
 #[derive(Default)]
 struct Scratch {
-    bits: Vec<u64>,
+    /// One byte plane of the cells.
     plane: Vec<u8>,
+    /// What LZ4 makes of it.
     lz4: Vec<u8>,
+    /// The planes that were kept, one after the other.
+    out: Vec<u8>,
+    styles: Vec<u16>,
+    extras: Vec<u16>,
 }
 
 thread_local! {
@@ -162,13 +165,17 @@ pub(crate) fn encode(cells: &[Square], pool: &Pool) -> Block<Square> {
 
 fn encode_with(squares: &[Square], pool: &Pool, scratch: &mut Scratch) -> Block<Square> {
     let cells = squares.len();
-    let Scratch { bits, plane, lz4 } = scratch;
-    bits.clear();
-    bits.reserve(cells);
-    let mut styles = Vec::new();
-    let mut extras = Vec::new();
+    let Scratch {
+        plane,
+        lz4,
+        out,
+        styles,
+        extras,
+    } = scratch;
+    styles.clear();
+    extras.clear();
+    out.clear();
     for sq in squares {
-        bits.push(sq.raw());
         if let Some(id) = sq
             .style_id_checked()
             .filter(|&id| id != crate::crosswords::style::DEFAULT_STYLE_ID)
@@ -179,14 +186,14 @@ fn encode_with(squares: &[Square], pool: &Pool, scratch: &mut Scratch) -> Block<
             extras.push(id);
         }
     }
-    // A plane at a time: one sequential pass each.
+    // A plane at a time, read from the cells: one sequential pass each.
     plane.clear();
     plane.resize(cells, 0);
     lz4.clear();
     lz4.resize(lz4_flex::block::get_maximum_output_size(cells), 0);
     let planes = std::array::from_fn(|b| {
-        for (byte, cell) in plane.iter_mut().zip(bits.iter()) {
-            *byte = (cell >> (8 * b)) as u8;
+        for (byte, sq) in plane.iter_mut().zip(squares) {
+            *byte = (sq.raw() >> (8 * b)) as u8;
         }
         match plane.first() {
             Some(&first) if plane.iter().all(|&x| x == first) => Plane::Same(first),
@@ -194,151 +201,36 @@ fn encode_with(squares: &[Square], pool: &Pool, scratch: &mut Scratch) -> Block<
             _ => {
                 let n = lz4_flex::block::compress_into(plane, lz4)
                     .expect("room for any block's worst case");
+                let at = out.len() as u32;
                 if n < cells {
-                    Plane::Lz4(Box::from(&lz4[..n]))
+                    out.extend_from_slice(&lz4[..n]);
+                    Plane::Lz4 { at, len: n as u32 }
                 } else {
-                    Plane::Raw(Box::from(&plane[..]))
+                    out.extend_from_slice(plane);
+                    Plane::Raw {
+                        at,
+                        len: cells as u32,
+                    }
                 }
             }
         }
     });
-    for ids in [&mut styles, &mut extras] {
+    for ids in [&mut *styles, &mut *extras] {
         ids.sort_unstable();
         ids.dedup();
     }
     Block {
-        body: std::sync::Mutex::new(Some(Body { planes })),
+        body: std::sync::Mutex::new(Some(Body {
+            data: Box::from(&out[..]),
+            planes,
+        })),
         cells,
-        styles: styles.into_boxed_slice(),
-        extras: extras.into_boxed_slice(),
+        styles: Box::from(&styles[..]),
+        extras: Box::from(&extras[..]),
         cache: OnceLock::new(),
         decode: decode_squares,
         pool: pool.clone(),
     }
-}
-
-/// Blocks a bulk read on this thread decoded for itself (see
-/// [`transient_reads`]), each a `Box<PageBuf<T>>` as a thin pointer with
-/// what drops it, keyed by the block. (By its address alone: the blocks a
-/// scope reads are alive and borrowed for all of it, and all are
-/// `Block<Square>`; a second cell type read in the same scope would need
-/// its type in the key.)
-/// One block's cells in the scratch: the block, the cells, what drops them.
-type Decoded = (*const (), *mut (), unsafe fn(*mut ()));
-
-#[derive(Default)]
-struct Transient {
-    depth: usize,
-    decoded: Vec<Decoded>,
-    /// Where each block (by address) is in `decoded`.
-    index: rustc_hash::FxHashMap<usize, usize>,
-    /// The last one looked up: a read stays in a block for its rows.
-    last: usize,
-}
-
-thread_local! {
-    static TRANSIENT: std::cell::RefCell<Transient> = std::cell::RefCell::default();
-}
-
-unsafe fn drop_transient<T>(cells: *mut ()) {
-    // SAFETY: made by `transient_cells::<T>` from a `Box<PageBuf<T>>`,
-    // dropped once (the list is taken as the outermost scope ends).
-    drop(unsafe { Box::from_raw(cells as *mut PageBuf<T>) });
-}
-
-/// Run `f` with this thread's reads of compressed history (`Block::cells`)
-/// decoding blocks no one decoded yet into a scratch of its own, freed
-/// when the outermost such call returns, instead of into the blocks'
-/// caches: a search over the history or a snapshot of it leaves nothing
-/// decoded behind (and asks for no compression pass to drop it). Blocks
-/// decoded already (the viewport's) are read as they are, and a block is
-/// decoded once per call however often it's read.
-///
-/// # Safety
-///
-/// No reference into a grid obtained in `f` may be used after it returns:
-/// rows it reads may live in the scratch. Its callers return owned values
-/// (text, bytes, positions) and keep no reference past it, and `f` runs
-/// no code but rio-vt's own: anything else it calls (a caller's
-/// `io::Write`) goes through [`outside_transient_reads`], or that code
-/// could keep a row read in the scope past it.
-pub(crate) unsafe fn transient_reads<R>(f: impl FnOnce() -> R) -> R {
-    struct Scope;
-    impl Drop for Scope {
-        fn drop(&mut self) {
-            let decoded = TRANSIENT.with(|t| {
-                let mut t = t.borrow_mut();
-                t.depth -= 1;
-                if t.depth > 0 {
-                    return Vec::new();
-                }
-                t.last = 0;
-                t.index.clear();
-                std::mem::take(&mut t.decoded)
-            });
-            for (_, cells, drop) in decoded {
-                // SAFETY: each made once by `transient_cells`, and no
-                // reference to it outlives the scope (the caller's word).
-                unsafe { drop(cells) };
-            }
-        }
-    }
-    TRANSIENT.with(|t| t.borrow_mut().depth += 1);
-    let _scope = Scope;
-    f()
-}
-
-/// Run `f` as if outside any [`transient_reads`]: what it reads goes
-/// through the blocks' caches, as everywhere else, so it may keep it. For
-/// code inside a scope that isn't the read's own, such as the caller's
-/// `io::Write` a snapshot streams to (which could read the terminal).
-/// The scope's scratch stays where it is meanwhile, and is back after.
-pub(crate) fn outside_transient_reads<R>(f: impl FnOnce() -> R) -> R {
-    struct Restore(Transient);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            let saved = std::mem::take(&mut self.0);
-            // Whatever `f` opened has closed (its scopes freed their own).
-            TRANSIENT.with(|t| *t.borrow_mut() = saved);
-        }
-    }
-    let _restore = Restore(TRANSIENT.with(|t| std::mem::take(&mut *t.borrow_mut())));
-    f()
-}
-
-/// `block`'s cells from this thread's bulk-read scratch, decoding them into
-/// it if need be; `None` outside [`transient_reads`].
-#[cold]
-fn transient_cells<T>(block: &Block<T>) -> Option<&[T]> {
-    TRANSIENT.with(|t| {
-        let mut t = t.borrow_mut();
-        if t.depth == 0 {
-            return None;
-        }
-        let key = block as *const Block<T> as *const ();
-        let last = t.last;
-        let found = if t.decoded.get(last).is_some_and(|e| e.0 == key) {
-            Some(last)
-        } else {
-            t.index.get(&(key as usize)).copied()
-        };
-        let at = found.unwrap_or_else(|| {
-            let cells: Box<PageBuf<T>> = Box::new((block.decode)(block));
-            t.decoded
-                .push((key, Box::into_raw(cells) as *mut (), drop_transient::<T>));
-            let at = t.decoded.len() - 1;
-            t.index.insert(key as usize, at);
-            at
-        });
-        t.last = at;
-        let cells = t.decoded[at].1 as *const PageBuf<T>;
-        // SAFETY: the cells stay where they are (behind their own box)
-        // until the outermost scope ends, which outlives every use of what
-        // `f` read (`transient_reads`'s contract). The key is a live block:
-        // the grid it's in is borrowed for the whole read, so no other
-        // block takes its address meanwhile.
-        Some(unsafe { (*cells).as_slice() })
-    })
 }
 
 #[cfg(test)]
@@ -350,52 +242,51 @@ thread_local! {
 fn decode_squares(block: &Block<Square>) -> PageBuf<Square> {
     #[cfg(test)]
     DECODES.with(|d| d.set(d.get() + 1));
-    SCRATCH.with(|scratch| {
-        let Scratch { bits, plane, .. } = &mut *scratch.borrow_mut();
-        decode_with(block, bits, plane)
-    })
+    SCRATCH.with(|scratch| decode_with(block, &mut scratch.borrow_mut().plane))
 }
 
-fn decode_with(
-    block: &Block<Square>,
-    bits: &mut Vec<u64>,
-    plane: &mut Vec<u8>,
-) -> PageBuf<Square> {
+/// The block's cells, decoded straight into a mapping of their own (unmapped
+/// with the decoded copy: reading history leaves nothing with the allocator).
+fn decode_with(block: &Block<Square>, plane: &mut Vec<u8>) -> PageBuf<Square> {
     let cells = block.cells;
     let body = block.body();
     let body = body
         .as_ref()
         .expect("a block's data is kept until its cells are decoded for good");
-    let planes = &body.planes;
     // The constant planes at once, then the others a plane at a time.
-    let same = planes.iter().enumerate().fold(0u64, |acc, (b, p)| match p {
-        Plane::Same(byte) => acc | (*byte as u64) << (8 * b),
-        Plane::Lz4(_) | Plane::Raw(_) => acc,
-    });
-    bits.clear();
-    bits.resize(cells, same);
+    let same = body
+        .planes
+        .iter()
+        .enumerate()
+        .fold(0u64, |acc, (b, p)| match p {
+            Plane::Same(byte) => acc | (*byte as u64) << (8 * b),
+            Plane::Lz4 { .. } | Plane::Raw { .. } => acc,
+        });
     plane.clear();
     plane.resize(cells, 0);
-    for (b, p) in planes.iter().enumerate() {
-        let bytes: &[u8] = match p {
-            Plane::Same(_) => continue,
-            Plane::Raw(raw) => raw,
-            Plane::Lz4(lz4) => {
-                // Encoded here from this size; anything else is memory
-                // corruption.
-                let n = lz4_flex::block::decompress_into(lz4, plane)
-                    .expect("a compressed history block decodes");
-                assert_eq!(n, cells, "a compressed history block's size");
-                plane
+    // SAFETY: a `Square` is its 64 bits, any of them.
+    unsafe {
+        PageBuf::from_bits(cells, &block.pool, same, |bits| {
+            for (b, p) in body.planes.iter().enumerate() {
+                let bytes: &[u8] = match *p {
+                    Plane::Same(_) => continue,
+                    Plane::Raw { at, len } => body.bytes(at, len),
+                    Plane::Lz4 { at, len } => {
+                        // Encoded here from this size; anything else is
+                        // memory corruption.
+                        let n =
+                            lz4_flex::block::decompress_into(body.bytes(at, len), plane)
+                                .expect("a compressed history block decodes");
+                        assert_eq!(n, cells, "a compressed history block's size");
+                        plane
+                    }
+                };
+                for (cell, &byte) in bits.iter_mut().zip(bytes) {
+                    *cell |= (byte as u64) << (8 * b);
+                }
             }
-        };
-        for (cell, &byte) in bits.iter_mut().zip(bytes.iter()) {
-            *cell |= (byte as u64) << (8 * b);
-        }
+        })
     }
-    // In a mapping of its own, unmapped with the decoded copy: reading
-    // history leaves nothing with the allocator.
-    PageBuf::from_fn(cells, &block.pool, |i| Square::from_raw(bits[i]))
 }
 
 /// How much of a grid's history is compressed, and what it takes.
@@ -510,13 +401,11 @@ mod tests {
         a.feed(&output(1_200));
         a.term.compress_history(None);
         assert!(mapped() - base <= kept + 1, "{}", mapped() - base);
-        // A read through the caches (the viewport's) decodes blocks into
-        // mappings of their own, unmapped by the next compression; a bulk
-        // read's go when it's done.
+        // A read decodes the blocks it reaches into mappings of their own,
+        // unmapped by the next compression.
         let read = a.read();
-        assert!(mapped() - base <= kept + 1);
-        a.read_rows();
         assert!(mapped() - base > kept + 1);
+        a.read_rows();
         a.term.compress_history(None);
         assert!(mapped() - base <= kept + 1);
         assert_eq!(a.read(), read);
@@ -1196,9 +1085,10 @@ mod tests {
         assert_eq!(a.packed(), packed);
     }
 
-    /// A search of a few lines (what the hints do) reads like a long one.
+    /// A search of a few lines (what the hints do) finds what the same
+    /// search of plain history does.
     #[test]
-    fn a_short_search_leaves_nothing_decoded_either() {
+    fn a_short_search_finds_what_the_plain_history_does() {
         use crate::crosswords::{Direction, Pos, Side};
         let (a, b) = twins(30, 5, 2_000, 700);
         let mut regex = crate::crosswords::search::RegexSearch::new("link \\d+").unwrap();
@@ -1217,34 +1107,33 @@ mod tests {
             found += m.is_some() as usize;
         }
         assert!(found > 0);
-        assert_eq!(a.term.history_memory().decoded_bytes, 0);
     }
 
     #[test]
-    fn bulk_reads_leave_the_history_undecoded() {
+    fn bulk_reads_decode_each_block_once_and_a_compression_pass_frees_them() {
         use crate::crosswords::{Pos, Side};
         use crate::selection::{Selection, SelectionType};
         let (mut a, mut b) = twins(30, 5, 2_000, 1_200);
         let m = a.term.history_memory();
         assert_eq!(m.decoded_bytes, 0);
         let blocks = m.compressed_rows.div_ceil(super::BLOCK_ROWS);
-        // A snapshot and the text, each decoding a block once however
-        // often it's read (a row's neighbours, wraps).
+        // A snapshot and the text decode a block once between them,
+        // however often it's read (a row's neighbours, wraps): the second
+        // read finds it in the block's cache.
         let before = decodes();
         assert_eq!(a.read(), b.read());
         assert!(
-            decodes() - before <= 2 * (blocks + 2),
+            decodes() - before <= blocks + 2,
             "{} decodes, {blocks} blocks",
             decodes() - before
         );
-        assert_eq!(a.term.history_memory(), m);
+        assert!(a.term.history_memory().decoded_bytes > 0);
         // A search over the history, both ways round.
         assert_eq!(
             matches(&a, "wrapped-wrapped"),
             matches(&b, "wrapped-wrapped")
         );
         assert_eq!(matches(&a, "link \\d+"), matches(&b, "link \\d+"));
-        assert_eq!(a.term.history_memory(), m);
         // A copy of all of it.
         let top = a.term.grid.topmost_line();
         let end = Pos::new(Line(4), Column(29));
@@ -1260,50 +1149,14 @@ mod tests {
             copied.push(t.term.selection_to_string());
         }
         assert_eq!(copied[0], copied[1]);
+        // The next compression pass encodes what the reads decoded again.
+        a.term.compress_history(None);
         assert_eq!(a.term.history_memory(), m);
+        assert_eq!(a.read(), b.read());
     }
 
     #[test]
-    fn a_writer_that_reads_the_terminal_keeps_what_it_read() {
-        use crate::crosswords::grid::view::RowCells;
-        use crate::crosswords::square::Square;
-        use std::io;
-        // The caller's `io::Write`, run while a snapshot streams: it may
-        // read the terminal and keep the row it read past the snapshot.
-        struct Peek<'a> {
-            t: &'a Crosswords<VoidListener>,
-            line: Line,
-            kept: Option<&'a RowCells<Square>>,
-        }
-        impl io::Write for Peek<'_> {
-            fn write(&mut self, b: &[u8]) -> io::Result<usize> {
-                if self.kept.is_none() {
-                    self.kept = Some(&self.t.grid[self.line]);
-                }
-                Ok(b.len())
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
-        let (a, b) = twins(30, 5, 2_000, 1_200);
-        let line = Line(-(a.term.grid.history_size() as i32) + 3);
-        let mut w = Peek {
-            t: &a.term,
-            line,
-            kept: None,
-        };
-        a.term.format_to(FormatOptions::snapshot(), &mut w).unwrap();
-        let kept = w.kept.expect("written to");
-        // Read through the block's cache, not the snapshot's scratch: still
-        // there, and the row it was.
-        assert!(a.term.history_memory().decoded_bytes > 0);
-        assert_eq!(kept, &b.term.grid[line]);
-        assert_eq!(kept, &a.term.grid[line]);
-    }
-
-    #[test]
-    fn copying_a_block_selection_of_the_history_leaves_it_undecoded() {
+    fn copying_a_block_selection_of_the_history_copies_the_same_text() {
         use crate::crosswords::{Pos, Side};
         use crate::selection::{Selection, SelectionType};
         let (mut a, mut b) = twins(30, 5, 2_000, 1_200);
@@ -1324,11 +1177,12 @@ mod tests {
         assert!(copied[0]
             .as_ref()
             .is_some_and(|c| c.lines().count() > 1_000));
+        a.term.compress_history(None);
         assert_eq!(a.term.history_memory(), m);
     }
 
     #[test]
-    fn a_bulk_read_takes_what_the_viewport_decoded_as_it_is() {
+    fn a_bulk_read_reads_through_what_the_viewport_decoded() {
         let (mut a, b) = twins(30, 5, 2_000, 1_200);
         a.term.scroll_display(Scroll::Delta(300));
         // What a frame reads: into the caches.
@@ -1340,7 +1194,7 @@ mod tests {
         assert!(shown.decoded_bytes > 0);
         a.term.scroll_display(Scroll::Bottom);
         assert_eq!(a.read(), b.read());
-        assert_eq!(a.term.history_memory(), shown);
+        assert!(a.term.history_memory().decoded_bytes >= shown.decoded_bytes);
     }
 
     #[test]

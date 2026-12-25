@@ -733,8 +733,8 @@ use crate::crosswords::square::Square;
 
 use crate::crosswords::style::{Style, StyleId, DEFAULT_STYLE_ID};
 
-// A guard on a row's size in the ring (every row pays for it, as in
-// Ghostty): one `u64`. Set it again, on purpose, when a field is added.
+// A guard on a row's size in the ring (every row pays for it): one `u64`.
+// Set it again, on purpose, when a field is added.
 const _: () = assert!(std::mem::size_of::<RowHeader>() == 8);
 
 impl Grid<Square> {
@@ -829,33 +829,30 @@ impl Grid<Square> {
         packed_ids: impl Fn(&compress::Block<Square>) -> &[u16],
     ) -> Vec<u64> {
         let mut live = vec![0u64; ID_BITSET_WORDS];
-        let mut mark = |sq: &Square| {
-            if let Some(id) = id_of(sq) {
-                live[id as usize / 64] |= 1u64 << (id % 64);
+        let mut set = |id: u16| live[id as usize / 64] |= 1u64 << (id % 64);
+        self.raw.for_each_plain_row(|header, cells| {
+            if skip_row(header) {
+                debug_assert!(
+                    cells.iter().all(|sq| id_of(sq).is_none()),
+                    "skip_row excluded a row that still carries live ids",
+                );
+                return;
             }
-        };
+            for id in cells.iter().filter_map(&id_of) {
+                set(id);
+            }
+        });
         // A compressed page's ids are its block's, kept beside it: marked
         // once per block, nothing decoded.
-        let mut packed = Vec::new();
-        self.raw.walk_cells(
-            |header, cells| {
-                if skip_row(header) {
-                    debug_assert!(
-                        cells.iter().all(|sq| id_of(sq).is_none()),
-                        "skip_row excluded a row that still carries live ids",
-                    );
-                    return;
-                }
-                for sq in cells {
-                    mark(sq);
-                }
-            },
-            |block| packed.extend_from_slice(packed_ids(block)),
-        );
-        mark(&self.cursor.template);
-        mark(&self.saved_cursor.template);
-        for id in packed {
-            live[id as usize / 64] |= 1u64 << (id % 64);
+        self.raw.for_each_packed(|block| {
+            for &id in packed_ids(block) {
+                set(id);
+            }
+        });
+        for template in [&self.cursor.template, &self.saved_cursor.template] {
+            if let Some(id) = id_of(template) {
+                set(id);
+            }
         }
         live
     }

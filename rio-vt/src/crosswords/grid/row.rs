@@ -34,9 +34,8 @@ bitflags::bitflags! {
     }
 }
 
-/// A row's metadata in one `u64` (Ghostty's `Row` is the same shape: a
-/// cells location and flag bits): what the grid keeps for a row beside its
-/// cells. Bits 0..16 `occ`, 16.. the flags below, 32..64 the cells'
+/// A row's metadata in one `u64` (a cells location and flag bits): what
+/// the grid keeps for a row beside its cells. Bits 0..16 `occ`, 16.. the flags below, 32..64 the cells'
 /// location in the storage's pages (`NO_LOC` for a row that has none, and
 /// for the rows of a [`Row`] of its own).
 ///

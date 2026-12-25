@@ -3315,11 +3315,7 @@ impl<U: EventListener> Crosswords<U> {
     }
 
     pub fn selection_to_string(&self) -> Option<String> {
-        // A copy of the whole history (a block selection a line at a
-        // time) leaves nothing decoded behind.
-        // SAFETY: the text is owned; no reference into the grid outlives
-        // the closure.
-        unsafe { grid::compress::transient_reads(|| self.selection_text()) }
+        self.selection_text()
     }
 
     fn selection_text(&self) -> Option<String> {
@@ -3356,10 +3352,7 @@ impl<U: EventListener> Crosswords<U> {
     }
 
     pub fn bounds_to_string(&self, start: Pos, end: Pos) -> String {
-        // A copy of the whole history leaves nothing decoded behind.
-        // SAFETY: the text is owned; no reference into the grid outlives
-        // the closure.
-        unsafe { grid::compress::transient_reads(|| self.bounds_text(start, end, false)) }
+        self.bounds_text(start, end, false)
     }
 
     /// [`bounds_to_string`](Self::bounds_to_string), ending in a newline

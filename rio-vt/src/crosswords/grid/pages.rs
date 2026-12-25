@@ -3,7 +3,7 @@
 // This source code is licensed under the MIT license found in the
 // LICENSE file in the root directory of this source tree.
 
-//! Pages: where the grid's cells live, like Ghostty's.
+//! Pages: where the grid's cells live.
 //!
 //! A row is a header in the storage's ring ([`RowHeader`](super::row::RowHeader),
 //! eight bytes) and a slot of a page: [`PAGE_ROWS`] rows' cells, one width,
@@ -17,7 +17,7 @@
 //! A page is [`PageState::Live`] (its cells in the mapping) or
 //! [`PageState::Packed`] (an `Arc<Block>`: the cells compressed, decoded
 //! into the block's cache on the first read). Writing a packed page makes it
-//! live again, all of it, as Ghostty's `Node.page()` does.
+//! live again, all of it.
 //!
 //! Only types without drop glue go in pages (the cell types do): a slot's
 //! values are never dropped, only unmapped.
@@ -71,8 +71,8 @@ impl Drop for Mapping {
 /// used again (the two calls must pair); so some are kept there, at most
 /// `max_bytes`: a wide terminal's slabs are big. Elsewhere a kept mapping
 /// would stay resident, so none are (only the hot one, until the history is
-/// next compressed): like Ghostty, which only keeps spare pages where an
-/// idle one costs no memory.
+/// next compressed): spare pages are only kept where an idle one costs no
+/// memory.
 struct MappingPool {
     /// The one let go of last, as it is: a block decoded to be read and
     /// dropped, again and again, takes the same mapping back with no
@@ -309,9 +309,9 @@ impl<T> PageBuf<T> {
     }
 
     /// A buffer of default cells. Memory fresh from the OS is zero bytes,
-    /// which is a default cell as it is (Ghostty's pages are the same: a
-    /// zeroed cell is an empty one), so it's not written: the pages of a
-    /// growing history cost their faults and nothing else.
+    /// which is a default cell as it is (a zeroed cell is an empty one), so
+    /// it's not written: the pages of a growing history cost their faults
+    /// and nothing else.
     pub(crate) fn defaults(cells: usize, pool: &Pool) -> PageBuf<T>
     where
         T: Default,
@@ -326,7 +326,8 @@ impl<T> PageBuf<T> {
         buf
     }
 
-    /// A buffer of `cells` cells, the `i`th `f(i)`.
+    /// A buffer of `cells` cells, the `i`th `f(i)` (tests).
+    #[cfg(test)]
     pub(crate) fn from_fn(
         cells: usize,
         pool: &Pool,
@@ -337,6 +338,33 @@ impl<T> PageBuf<T> {
             // In bounds, and written once.
             unsafe { ptr::write(buf.ptr.as_ptr().add(i), f(i)) };
         }
+        buf
+    }
+
+    /// A buffer of `cells` cells with every cell's 64 bits `init`, then
+    /// changed by `fill` (a decoded block: its planes OR'd in, with no
+    /// buffer of bits to copy from).
+    ///
+    /// # Safety
+    ///
+    /// Any 64 bits are a valid `T`.
+    pub(crate) unsafe fn from_bits(
+        cells: usize,
+        pool: &Pool,
+        init: u64,
+        fill: impl FnOnce(&mut [u64]),
+    ) -> PageBuf<T> {
+        const {
+            assert!(mem::size_of::<T>() == 8 && mem::align_of::<T>() == 8);
+        }
+        let buf = PageBuf::<T>::new(cells, pool);
+        let bits = buf.ptr.as_ptr().cast::<u64>();
+        for i in 0..cells {
+            // In bounds, and written once.
+            unsafe { ptr::write(bits.add(i), init) };
+        }
+        // SAFETY: `cells` initialized, aligned 64-bit words.
+        fill(unsafe { slice::from_raw_parts_mut(bits, cells) });
         buf
     }
 
@@ -425,8 +453,7 @@ pub(crate) struct Pages<T> {
     /// Cells in a row.
     width: usize,
     /// Cells a row's slot has room for (at least `width`): a column resize
-    /// that stays within it changes no cell but the ones it adds, like
-    /// Ghostty's page capacity.
+    /// that stays within it changes no cell but the ones it adds.
     stride: usize,
     /// The page being filled and its next slot: rows made together share
     /// pages. (Never compressed while it's being filled.)

@@ -14,8 +14,7 @@ pub struct Marks(Option<Box<Vec<(u16, MarkList)>>>);
 
 /// The marks of the rows that have some, by cells location (`loc`): a
 /// table per page, found by the page's index, then the slot in it: no
-/// hashing, and a page without marks has no table (Ghostty keeps its
-/// grapheme map per page too).
+/// hashing, and a page without marks has no table.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct MarksTable(Vec<Option<Box<[Marks]>>>);
 

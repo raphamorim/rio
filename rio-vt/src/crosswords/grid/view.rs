@@ -2,8 +2,7 @@
 //! with the row's header and marks (`RowRef`), or a write view (`RowMut`)
 //! that keeps the header (`occ`, the dirty bit, the hints) in step with
 //! what's written. A row's header and its cells are kept apart by the
-//! storage (like Ghostty's row headers and page memory), so no `&Row`
-//! exists for a row in the grid.
+//! storage, so no `&Row` exists for a row in the grid.
 
 use super::marks::{Marks, MarksTable, NO_MARKS};
 use super::row::{RowFlags, RowHeader, SemanticPrompt};
