@@ -2357,6 +2357,7 @@ impl<U: EventListener> Crosswords<U> {
         if !region.contains(&self.grid.cursor.pos.row) {
             return;
         }
+        self.grid.cursor.should_wrap = false;
         for line in region.start.0..region.end.0 {
             shift(self, Line(line));
         }
@@ -4285,6 +4286,8 @@ impl<U: EventListener> Handler for Crosswords<U> {
 
     #[inline]
     fn delete_chars(&mut self, count: usize) {
+        // Editing the row drops a pending wrap, as in xterm.
+        self.grid.cursor.should_wrap = false;
         let columns = self.grid.columns();
         let start = self.grid.cursor.pos.col.0;
         let line = self.grid.cursor.pos.row;
@@ -4312,6 +4315,8 @@ impl<U: EventListener> Handler for Crosswords<U> {
 
     #[inline]
     fn insert_blank(&mut self, count: usize) {
+        // Editing the row drops a pending wrap, as in xterm.
+        self.grid.cursor.should_wrap = false;
         let source = self.grid.cursor.pos.col.0;
         let line = self.grid.cursor.pos.row;
         self.insert_cells_in_row(line, source, count);
@@ -13344,6 +13349,33 @@ mod tests {
         cw.insert_blank(1); // lead lands at 3, spacer falls off
         assert_eq!(cw.grid[Line(0)][Column(3)].wide(), Wide::Narrow);
         assert_eq!(cw.grid[Line(0)][Column(3)].c(), '\0');
+    }
+
+    /// ICH, DCH, DECIC and DECDC edit the row under the cursor, which
+    /// drops a pending wrap; DECIC and DECDC outside the region do
+    /// nothing, wrap included.
+    #[test]
+    fn row_edits_drop_a_pending_wrap() {
+        for seq in [&b"\x1b[@"[..], b"\x1b[P", b"\x1b['}", b"\x1b['~"] {
+            let mut cw = new_term(6, 3);
+            let mut parser = crate::performer::handler::Processor::default();
+            parser.advance(&mut cw, b"abcdef");
+            assert!(cw.grid.cursor.should_wrap);
+            parser.advance(&mut cw, seq);
+            assert!(!cw.grid.cursor.should_wrap, "{seq:?}");
+            // The next character lands in the last column, not the next row.
+            parser.advance(&mut cw, b"X");
+            assert_eq!(cw.grid.cursor.pos.row, Line(0), "{seq:?}");
+        }
+
+        for seq in [&b"\x1b['}"[..], b"\x1b['~"] {
+            let mut cw = new_term(6, 4);
+            let mut parser = crate::performer::handler::Processor::default();
+            parser.advance(&mut cw, b"\x1b[3;4r\x1b[1;1Habcdef");
+            assert!(cw.grid.cursor.should_wrap);
+            parser.advance(&mut cw, seq);
+            assert!(cw.grid.cursor.should_wrap, "{seq:?}");
+        }
     }
 
     /// Four rows "abcdef", "ghijkl", "mnopqr", "stuvwx" on a 6x4 grid,
