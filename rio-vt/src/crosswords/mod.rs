@@ -10369,6 +10369,7 @@ mod tests {
             // are within it, then a shrink and a grow back.
             for columns in [50, 52, 55, 56, 40, 42, 44, 40, 45] {
                 cw.resize(CrosswordsSize::new(columns, 10));
+                assert!(cw.grid.raw.pages_are_dense(), "{columns} columns");
                 steps.push(snapshot(&cw));
             }
             let n = IN_PLACE_REFLOWS.with(|n| n.get());

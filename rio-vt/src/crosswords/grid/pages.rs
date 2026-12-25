@@ -357,6 +357,7 @@ impl<T: Default> Pages<T> {
     fn release_slot(&mut self, loc: u32, heir: Option<&mut Pages<T>>) {
         let (p, _) = Self::split(loc);
         let page = &mut self.pages[p];
+        debug_assert!(page.live > 0, "a slot freed twice");
         page.live -= 1;
         if page.live != 0 {
             return;
@@ -387,6 +388,39 @@ impl<T: Default> Pages<T> {
         }
     }
 
+    /// Move the row at `from` to the free slot `to` of the same page,
+    /// leaving defaults behind.
+    pub(crate) fn move_slot(&mut self, from: u32, to: u32) {
+        let (p, a) = Self::split(from);
+        let (q, b) = Self::split(to);
+        debug_assert_eq!(p, q);
+        let stride = self.stride;
+        if let PageState::Live(buf) = &mut self.pages[p].state {
+            let slice = buf.as_mut_slice();
+            let (src, dst) = (a * stride, b * stride);
+            // SAFETY: two slots of the page, apart from each other; cells
+            // have no drop glue (the page's invariant).
+            unsafe {
+                let base = slice.as_mut_ptr();
+                ptr::copy_nonoverlapping(base.add(src), base.add(dst), stride);
+            }
+            slice[src..src + stride].fill_with(T::default);
+        }
+    }
+
+    /// After the gaps are closed (see `Reflow`): the page being filled
+    /// goes on right after its rows.
+    pub(crate) fn settle(&mut self) {
+        if let Some((p, next)) = &mut self.cur {
+            *next = self.pages[*p as usize].live;
+        }
+    }
+
+    /// Pages that hold a row.
+    pub(crate) fn in_use(&self) -> usize {
+        self.pages.len() - self.free.len()
+    }
+
     /// Give `loc`'s slot up: its page goes with the last of them.
     pub(crate) fn free(&mut self, loc: u32) {
         let (p, slot) = Self::split(loc);
@@ -396,6 +430,7 @@ impl<T: Default> Pages<T> {
             // Nothing stale in it for the page's cells to carry on.
             buf.as_mut_slice()[slot * stride..(slot + 1) * stride].fill_with(T::default);
         }
+        debug_assert!(page.live > 0, "a slot freed twice");
         page.live -= 1;
         if page.live == 0 {
             self.drop_page(p);

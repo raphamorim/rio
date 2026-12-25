@@ -12,7 +12,9 @@ use std::sync::Arc;
 use super::buffer::Pool;
 use super::compress::{self, Block, HistoryMemory, BLOCK_ROWS};
 use super::marks::{Marks, MarksTable, NO_MARKS};
-use super::pages::{PageState, Pages, INHERIT_DEPTH, INHERIT_MIN_PAGES, NO_LOC};
+use super::pages::{
+    PageState, Pages, INHERIT_DEPTH, INHERIT_MIN_PAGES, NO_LOC, PAGE_ROWS,
+};
 use super::row::RowHeader;
 use super::view::{MarksMut, RowCells, RowMut, RowRef};
 use super::{GridSquare, Row};
@@ -910,6 +912,9 @@ pub(crate) struct Reflow<T> {
     in_place: bool,
     /// How many cells the rows being read have (the old width).
     src_width: usize,
+    /// A slot of `dst` was given up during the reflow: a page's rows are
+    /// the first slots of it again at the end (see [`Self::close_gaps`]).
+    gaps: bool,
 }
 
 /// A grow reflowed in place may add at most `old / this` columns: rows
@@ -1036,20 +1041,85 @@ impl<T> Reflow<T> {
         self.slotted(row).is_clear()
     }
 
+    fn free_slot(&mut self, loc: u32)
+    where
+        T: Default,
+    {
+        self.dst.free(loc);
+        self.gaps = true;
+    }
+
+    /// Make each page's rows its first slots again: a row above the
+    /// page's row count takes a slot freed below it.
+    fn close_gaps(&mut self)
+    where
+        T: Default,
+    {
+        if !mem::take(&mut self.gaps) {
+            return;
+        }
+        // Which slots hold a row, a bit each.
+        let mut used = vec![[0u64; PAGE_ROWS.div_ceil(64)]; self.dst.pages().len()];
+        for header in self.dst_headers.iter().filter(|h| h.loc() != NO_LOC) {
+            let loc = header.loc() as usize;
+            let slot = loc % PAGE_ROWS;
+            used[loc / PAGE_ROWS][slot / 64] |= 1 << (slot % 64);
+        }
+        // The free slots below a page's row count, for the rows above it.
+        let mut open: Vec<Vec<u16>> = vec![Vec::new(); used.len()];
+        let mut movers = 0;
+        for (p, bits) in used.iter().enumerate() {
+            let live = self.dst.pages()[p].live as usize;
+            if (live..PAGE_ROWS).all(|s| bits[s / 64] >> (s % 64) & 1 == 0) {
+                continue;
+            }
+            for s in (0..live).filter(|s| bits[s / 64] >> (s % 64) & 1 == 0) {
+                open[p].push(s as u16);
+                movers += 1;
+            }
+        }
+        for header in self.dst_headers.iter_mut() {
+            if movers == 0 {
+                break;
+            }
+            let loc = header.loc();
+            if loc == NO_LOC {
+                continue;
+            }
+            let p = Pages::<T>::page_of(loc);
+            if open[p].is_empty()
+                || (loc as usize % PAGE_ROWS) < self.dst.pages()[p].live as usize
+            {
+                continue;
+            }
+            let to = (p * PAGE_ROWS) as u32 + open[p].pop().expect("a gap") as u32;
+            self.dst.move_slot(loc, to);
+            if header.has_marks() {
+                if let Some(marks) = self.dst_marks.remove(loc) {
+                    self.dst_marks.insert(to, marks);
+                }
+            }
+            header.set_loc(to);
+            movers -= 1;
+        }
+        debug_assert_eq!(movers, 0);
+        self.dst.settle();
+    }
+
     /// Forget the newest row.
     pub(crate) fn pop(&mut self)
     where
         T: Default,
     {
         if let Some(row) = self.tail.take() {
-            self.dst.free(row.loc);
+            self.free_slot(row.loc);
             return;
         }
         if let Some(header) = self.dst_headers.pop() {
             if header.has_marks() {
                 self.dst_marks.remove(header.loc());
             }
-            self.dst.free(header.loc());
+            self.free_slot(header.loc());
         }
     }
 
@@ -1349,7 +1419,7 @@ impl<T: Clone + Default + PartialEq + GridSquare> Reflow<T> {
 
     /// A row that's done with (merged into another): its slot is freed.
     pub(crate) fn discard(&mut self, row: Slotted<T>) {
-        self.dst.free(row.loc);
+        self.free_slot(row.loc);
     }
 
     fn keep(&mut self, mut inner: Vec<T>) {
@@ -1443,6 +1513,7 @@ impl<T: Clone + Default + PartialEq + GridSquare> Storage<T> {
             columns,
             in_place: true,
             src_width: old,
+            gaps: false,
         }
     }
 
@@ -1469,7 +1540,7 @@ impl<T: Clone + Default + PartialEq + GridSquare> Storage<T> {
         // through a few pages behind the one being written (see
         // `INHERIT_DEPTH`); a shorter one takes the pool's.
         let mut dst = Pages::with_stride(columns, stride, pool);
-        let used = src_pages.pages().iter().filter(|p| p.live > 0).count();
+        let used = src_pages.in_use();
         if used > INHERIT_MIN_PAGES {
             dst.inherit_from(INHERIT_DEPTH);
         }
@@ -1486,6 +1557,7 @@ impl<T: Clone + Default + PartialEq + GridSquare> Storage<T> {
             columns,
             in_place: false,
             src_width: 0,
+            gaps: false,
         }
     }
 
@@ -1496,6 +1568,7 @@ impl<T: Clone + Default + PartialEq + GridSquare> Storage<T> {
         if let Some(row) = r.tail.take() {
             r.commit(row);
         }
+        r.close_gaps();
         r.dst.drop_inherited();
         r.dst.seal();
         // Raw order is the bottom line first: the newest row.
@@ -1513,6 +1586,15 @@ impl<T: Clone + Default + PartialEq + GridSquare> Storage<T> {
 }
 
 impl<T> Storage<T> {
+    /// Every row sits in its page's first slots (as a reflow leaves them).
+    #[cfg(test)]
+    pub(crate) fn pages_are_dense(&self) -> bool {
+        self.headers.iter().filter(|h| h.loc() != NO_LOC).all(|h| {
+            let loc = h.loc() as usize;
+            loc % PAGE_ROWS < self.pages.pages()[loc / PAGE_ROWS].live as usize
+        })
+    }
+
     /// The row to read: its header, cells and marks (a compressed row's
     /// cells are read from its block).
     #[inline]
