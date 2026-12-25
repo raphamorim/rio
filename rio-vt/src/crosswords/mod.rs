@@ -1461,7 +1461,7 @@ impl<U: EventListener> Crosswords<U> {
             .saturating_sub(self.grid.screen_lines())
     }
 
-    /// Compress cold scrollback: history rows above the viewport, packed a
+    /// Compress cold scrollback: history rows outside the viewport, packed a
     /// block of rows at a time (byte planes, LZ4; about 25-30x smaller on
     /// real output; a block that LZ4 can't shrink is stored raw). Reading
     /// a compressed row decodes its block; changing one makes it plain

@@ -635,12 +635,40 @@ mod tests {
         assert!(calls >= 5, "{calls}");
         let g = &a.term.grid;
         let offset = g.display_offset() as i32;
-        for line in -offset..0 {
-            let idx_row = &g[Line(line)];
-            assert!(!idx_row.is_empty(), "line {line} on screen");
+        // What's in the viewport is plain; the history below it (the lines
+        // between it and the screen) is compressed too.
+        for line in -offset..-offset + 5 {
+            assert!(
+                !g.raw.is_compressed(Line(line)),
+                "line {line} in the viewport"
+            );
         }
+        assert!(
+            g.raw.is_compressed(Line(-offset + 5 + 16)),
+            "below the viewport"
+        );
+        assert!(
+            g.raw.is_compressed(Line(-offset - 16)),
+            "above the viewport"
+        );
         let m = a.term.history_memory();
-        assert!(m.plain_rows >= 40, "{m:?}");
+        assert!(m.plain_rows >= 5, "{m:?}");
+    }
+
+    #[test]
+    fn a_limited_pass_compresses_the_newest_pages_first() {
+        let mut a = T::new(30, 5, 2_000);
+        a.feed(&output(1_200));
+        assert!(a.term.compress_history(Some(1)));
+        let top = -(a.term.history_size() as i32);
+        let g = &a.term.grid;
+        // The oldest rows are the ones about to leave the history: the
+        // newest page made the block.
+        assert!(!g.raw.is_compressed(Line(top)), "the oldest row");
+        let compressed = (top..-5).filter(|&l| g.raw.is_compressed(Line(l))).count();
+        assert_eq!(compressed, super::BLOCK_ROWS);
+        let oldest = (top..-5).find(|&l| g.raw.is_compressed(Line(l))).unwrap();
+        assert!(oldest > top / 2, "{oldest} of {top}");
     }
 
     #[test]

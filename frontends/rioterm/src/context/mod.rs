@@ -82,10 +82,6 @@ pub struct Context<T: EventListener> {
     _io_thread: Option<JoinHandle<(Machine<teletypewriter::Pty, T>, performer::State)>>,
 }
 
-/// Blocks (256 rows each) compressed between two looks at the clock: a
-/// block takes about 90 µs, and each call looks over the whole history.
-const BLOCKS_A_STEP: usize = 4;
-
 #[derive(Default)]
 pub struct IdleCompression {
     /// What the history was when the last pass over it found nothing left
@@ -98,7 +94,7 @@ pub struct IdleCompression {
 
 /// What a pass leaves behind changes with: rows in the history and rows
 /// dropped from it (output), the width (a column resize decompresses all of
-/// it to reflow), the viewport (only the history above it is compressed),
+/// it to reflow), the viewport (the history outside it is compressed),
 /// and blocks decoded by reads (scrolling back decodes what it shows, which
 /// the next pass drops).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -114,9 +110,10 @@ impl<T: EventListener> Context<T> {
     /// Compress this terminal's scrollback until `until`. Returns whether
     /// there's more to do now (`until` came first).
     ///
-    /// Only the history above the viewport is touched (what's on screen
-    /// and below it stays as it is), and only when no one else has the
-    /// terminal: the next look tries again.
+    /// Only the history outside the viewport is touched (what's on screen,
+    /// and what's in view when scrolled back, stays as it is), a block at a
+    /// time, newest first; and only when no one else has the terminal: the
+    /// next look tries again.
     pub fn compress_idle_scrollback(&mut self, until: std::time::Instant) -> bool {
         self.compress_while(|| std::time::Instant::now() < until)
     }
@@ -144,11 +141,12 @@ impl<T: EventListener> Context<T> {
         if !time_left() {
             return true;
         }
-        // Rows still arriving (a build, `tail -f`): a step or two a look,
-        // not a rush to compress what may be dropped from the history.
+        // Rows still arriving (a build, `tail -f`): a slice of work a look,
+        // not a rush; the newest blocks go first, the oldest being the rows
+        // about to be dropped from the history.
         let flowing = self.idle.seen.replace(rows).is_some_and(|r| r != rows);
         loop {
-            if !terminal.compress_history(Some(BLOCKS_A_STEP)) {
+            if !terminal.compress_history(Some(1)) {
                 self.idle.done = Some(key);
                 return false;
             }
@@ -1947,17 +1945,27 @@ pub mod test {
     }
 
     #[test]
-    fn only_the_history_above_the_viewport_is_compressed() {
+    fn the_viewport_stays_as_it_is_and_the_history_around_it_is_compressed() {
         use rio_backend::crosswords::grid::Scroll;
+        use rio_backend::crosswords::pos::{Column, Line};
         let mut ctx = idle_test_context();
         feed_lines(&ctx, 0, 3_000);
-        // Scrolled back by 2,000 lines: the rows from there down stay as
-        // they are, whatever their age.
+        // Scrolled back by 2,000 lines: what's in view isn't touched, and
+        // the history on both sides of it is compressed.
         ctx.terminal.lock().scroll_display(Scroll::Delta(2_000));
         assert!(!look(&mut ctx));
-        let in_view_and_below = 2_000 + 40;
-        assert!(plain(&ctx) >= in_view_and_below, "{}", plain(&ctx));
-        assert!(compressed(&ctx) > 0);
+        assert!(plain(&ctx) < 1024, "{}", plain(&ctx));
+        // Reading the viewport decodes nothing.
+        let terminal = ctx.terminal.lock();
+        let before = terminal.history_decodes();
+        let top = -(terminal.grid.display_offset() as i32);
+        for line in top..top + 40 {
+            let _ = terminal.grid[Line(line)][Column(0)].c();
+        }
+        assert_eq!(terminal.history_decodes(), before);
+        // Below it is compressed: reading there decodes.
+        let _ = terminal.grid[Line(top + 40 + 600)][Column(0)].c();
+        assert!(terminal.history_decodes() > before);
     }
 
     #[test]
@@ -1973,7 +1981,7 @@ pub mod test {
             assert!(!look_for(&mut ctx, 1), "round {round}");
             let left = plain(&ctx);
             assert!(
-                (10_000 - (BLOCKS_A_STEP + 1) * 256..10_000).contains(&left),
+                (10_000 - 2 * 256..10_000).contains(&left),
                 "round {round}: {left} plain"
             );
         }
