@@ -182,8 +182,11 @@ pub trait Handler {
     /// Substitute char under cursor.
     fn substitute(&mut self) {}
 
-    /// Newline.
-    fn newline(&mut self) {}
+    /// LF, VT or FF: a line feed, and a carriage return too in LNM (mode
+    /// 20). IND is [`Handler::linefeed`] alone.
+    fn newline(&mut self) {
+        self.linefeed();
+    }
 
     /// Set current position as a tabstop.
     fn set_horizontal_tabstop(&mut self) {}
@@ -1089,7 +1092,8 @@ impl<U: Handler> Perform for Performer<'_, U> {
             C0::HT => self.handler.put_tab(1),
             C0::BS => self.handler.backspace(),
             C0::CR => self.handler.carriage_return(),
-            C0::LF | C0::VT | C0::FF => self.handler.linefeed(),
+            // A line feed that returns the carriage too in LNM (mode 20).
+            C0::LF | C0::VT | C0::FF => self.handler.newline(),
             C0::BEL => self.handler.bell(),
             C0::SUB => self.handler.substitute(),
             C0::SI => self.handler.set_active_charset(CharsetIndex::G0),
@@ -2450,6 +2454,57 @@ mod tests {
                 self.sync_changes += 1;
             }
         }
+    }
+
+    /// Counts what the control characters ask of a handler.
+    #[derive(Default)]
+    struct LineFeedHandler {
+        linefeeds: usize,
+        newlines: usize,
+    }
+
+    impl Handler for LineFeedHandler {
+        fn linefeed(&mut self) {
+            self.linefeeds += 1;
+        }
+    }
+
+    /// The same, for one that tells a newline from IND.
+    #[derive(Default)]
+    struct NewlineHandler {
+        linefeeds: usize,
+        newlines: usize,
+    }
+
+    impl Handler for NewlineHandler {
+        fn linefeed(&mut self) {
+            self.linefeeds += 1;
+        }
+
+        fn newline(&mut self) {
+            self.newlines += 1;
+        }
+    }
+
+    // LF, VT and FF are `newline` (a line feed, and a carriage return in
+    // LNM); IND is `linefeed` alone. A handler that only knows `linefeed`
+    // gets all four as before, through the default `newline`.
+    #[test]
+    fn lf_vt_and_ff_are_a_newline_and_ind_a_linefeed() {
+        let mut processor = Processor::default();
+        let mut only_linefeed = LineFeedHandler::default();
+        processor.advance(&mut only_linefeed, b"\n\x0b\x0c\x1bD");
+        assert_eq!(only_linefeed.linefeeds, 4);
+        assert_eq!(only_linefeed.newlines, 0);
+
+        let mut both = NewlineHandler::default();
+        processor.advance(&mut both, b"\n\x0b\x0c\x1bD");
+        assert_eq!(both.newlines, 3);
+        assert_eq!(both.linefeeds, 1);
+        // NEL is IND and a carriage return: a linefeed, not a newline.
+        processor.advance(&mut both, b"\x1bE");
+        assert_eq!(both.newlines, 3);
+        assert_eq!(both.linefeeds, 2);
     }
 
     /// Captures Glyph Protocol replies, to observe `APC 2` dispatch.

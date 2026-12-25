@@ -260,6 +260,7 @@ where
             pending: Vec::new(),
             written: 0,
             terminal: Arc::clone(&terminal),
+            linefeed_mode: terminal.lock().linefeed_mode_flag(),
         };
 
         // Replies the parser produces go to the writer thread the moment
@@ -774,6 +775,10 @@ struct Writer<W, U: EventListener> {
     pending: Vec<u8>,
     written: usize,
     terminal: Arc<TerminalLock<Crosswords<U>>>,
+    /// The terminal's LNM (mode 20), read without its lock: while set, a
+    /// carriage return is written as CR LF (xterm's Return key does that;
+    /// Ghostty does it for all it writes).
+    linefeed_mode: Arc<AtomicBool>,
 }
 
 #[cfg(feature = "pty")]
@@ -834,9 +839,9 @@ where
             let mut stopping = false;
             while let Some(msg) = self.inbox.recv() {
                 match msg {
-                    Msg::Input(bytes) => self.pending.extend_from_slice(&bytes),
+                    Msg::Input(bytes) => self.queue(&bytes),
                     Msg::Reply(answer) => {
-                        self.pending.extend_from_slice(&answer);
+                        self.queue(&answer);
                         // Queued ahead of any reply the reader produces
                         // from here on, so the terminal may hand the
                         // replies behind the query back to the reader.
@@ -884,6 +889,21 @@ where
                     PollOpt::level(),
                 )?;
                 armed = backlog;
+            }
+        }
+    }
+
+    /// Queue `bytes` for the PTY. In LNM a carriage return not already
+    /// followed by a line feed goes out as CR LF.
+    fn queue(&mut self, bytes: &[u8]) {
+        if !self.linefeed_mode.load(Ordering::Relaxed) || !bytes.contains(&b'\r') {
+            self.pending.extend_from_slice(bytes);
+            return;
+        }
+        for (i, &byte) in bytes.iter().enumerate() {
+            self.pending.push(byte);
+            if byte == b'\r' && bytes.get(i + 1) != Some(&b'\n') {
+                self.pending.push(b'\n');
             }
         }
     }
