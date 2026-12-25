@@ -724,7 +724,8 @@ impl<T: Default> Pages<T> {
         if heir.inherit_depth > 0 {
             if let PageState::Live(buf) = &page.state {
                 if buf.len() == PAGE_ROWS * heir.stride {
-                    if let PageState::Live(buf) = mem::replace(&mut page.state, PageState::Free)
+                    if let PageState::Live(buf) =
+                        mem::replace(&mut page.state, PageState::Free)
                     {
                         heir.inherited.push_back(buf);
                     }

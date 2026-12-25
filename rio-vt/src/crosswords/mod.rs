@@ -10302,7 +10302,11 @@ mod tests {
             let row = &cw.grid[Line(line)];
             (0..40).map(|c| row[Column(c)].c()).collect::<String>()
         };
-        assert!(text(&cw, -300).starts_with("line 19696"), "{}", text(&cw, -300));
+        assert!(
+            text(&cw, -300).starts_with("line 19696"),
+            "{}",
+            text(&cw, -300)
+        );
         assert!(text(&cw, -1).starts_with("line 19995"), "{}", text(&cw, -1));
         // The line under the cursor came in blank.
         assert!(text(&cw, 4).chars().all(|c| c == '\0'));

@@ -534,29 +534,29 @@ impl Grid<Square> {
                 // Remove all cells which require reflowing.
                 let fill = row.inner.last().copied().filter(GridSquare::is_fill);
                 let out = stream.spare_vec(columns);
-                let (mut wrapped, mut wrapped_marks) =
-                    match row.shrink_into(columns, out) {
-                        Ok(wrapped) if reflow => wrapped,
-                        other => {
-                            match other {
-                                Ok((cells, _)) | Err(cells) => stream.give_back(cells),
-                            }
-                            if reflow && i == cursor_i && self.cursor.pos.col > columns {
-                                // If there are empty cells before the cursor, we assume it is explicit
-                                // whitespace and need to wrap it like normal content.
-                                (Vec::new(), Marks::default())
-                            } else {
-                                // Since it fits, just push the existing line without any reflow.
-                                stream.push(row);
-                                if let Some(r) = remap.as_mut() {
-                                    for (p, _) in trackers.drain(..) {
-                                        r.new_pos[p] = (stream.len() - 1) as i64;
-                                    }
-                                }
-                                break;
-                            }
+                let (mut wrapped, mut wrapped_marks) = match row.shrink_into(columns, out)
+                {
+                    Ok(wrapped) if reflow => wrapped,
+                    other => {
+                        match other {
+                            Ok((cells, _)) | Err(cells) => stream.give_back(cells),
                         }
-                    };
+                        if reflow && i == cursor_i && self.cursor.pos.col > columns {
+                            // If there are empty cells before the cursor, we assume it is explicit
+                            // whitespace and need to wrap it like normal content.
+                            (Vec::new(), Marks::default())
+                        } else {
+                            // Since it fits, just push the existing line without any reflow.
+                            stream.push(row);
+                            if let Some(r) = remap.as_mut() {
+                                for (p, _) in trackers.drain(..) {
+                                    r.new_pos[p] = (stream.len() - 1) as i64;
+                                }
+                            }
+                            break;
+                        }
+                    }
+                };
 
                 // Insert spacer if a wide char would be wrapped into the last column.
                 let mut displaced = 0i64;
