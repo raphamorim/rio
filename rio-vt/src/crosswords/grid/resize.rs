@@ -154,7 +154,7 @@ impl Grid<Square> {
 
         // The rows stream out of the old pages into new ones (see
         // `Reflow`), the newest few staying owned for the edits below.
-        let mut stream = self.raw.begin_reflow(columns, self.lines + 4);
+        let mut stream = self.raw.begin_grow_reflow(columns, self.lines + 4);
         let old_len = stream.src_len();
         // Exact row tracking for image placements: rows are walked
         // oldest-first, and a row's absolute index is `base_abs +

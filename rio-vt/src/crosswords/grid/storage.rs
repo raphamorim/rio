@@ -5,6 +5,7 @@
 use std::cmp::{max, PartialEq};
 use std::mem;
 use std::ops::{Deref, DerefMut, Index, IndexMut};
+use std::ptr;
 use std::slice;
 use std::sync::Arc;
 
@@ -907,6 +908,42 @@ pub(crate) struct Reflow<T> {
     /// How many of the newest rows [`Self::clear_newest`] looks at.
     window: usize,
     columns: usize,
+    /// The rows are reflowed where they are: `dst` is the old pages (grown
+    /// to `columns` within their stride), a row that stays keeps its slot,
+    /// and the cells that move from one row to the previous one are the
+    /// only ones copied (see [`Storage::begin_grow_reflow`]). `src_pages`
+    /// is unused.
+    in_place: bool,
+    /// How many cells the rows being read have (the old width).
+    src_width: usize,
+}
+
+/// A grow reflowed in place may add at most `old / this` columns: rows
+/// that join leave their slots empty (a page is given back only when all
+/// of its slots are), so a growth of an eighth leaves pages at least
+/// 8/9 full, the room a page's stride is made with.
+const IN_PLACE_GROWTH_DIVISOR: usize = 8;
+
+// Tests turn the in-place reflow off to compare it with the copying one.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FORCE_COPYING_REFLOW: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    /// How many reflows ran in place.
+    pub(crate) static IN_PLACE_REFLOWS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+#[inline]
+fn force_copying_reflow() -> bool {
+    #[cfg(test)]
+    {
+        FORCE_COPYING_REFLOW.with(|f| f.get())
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
 }
 
 /// Cell buffers a reflow keeps for reuse (more than the window of rows it
@@ -935,7 +972,11 @@ impl<T> Reflow<T> {
         let hdr = self.src_hdrs[i];
         RowRef {
             hdr,
-            cells: self.src_pages.cells(hdr.loc()),
+            cells: if self.in_place {
+                &self.dst.cells(hdr.loc())[..self.src_width]
+            } else {
+                self.src_pages.cells(hdr.loc())
+            },
             marks: if hdr.has_marks() {
                 self.src_marks.get(hdr.loc()).unwrap_or(&NO_MARKS)
             } else {
@@ -1138,6 +1179,26 @@ impl<T: Clone + Default + PartialEq + GridSquare> Reflow<T> {
     pub(crate) fn push_src(&mut self, i: usize) {
         let hdr = self.src_hdrs[i];
         let loc = hdr.loc();
+        if self.in_place {
+            // The row stays in its slot; the cells the wider row adds are
+            // defaults (a trailing fill is repeated when it's committed).
+            let slot = self.dst.slot_mut(loc, self.columns);
+            slot[self.src_width..].fill_with(T::default);
+            let cells = slot.as_mut_ptr();
+            let marks = if hdr.has_marks() {
+                self.src_marks.remove(loc).unwrap_or_default()
+            } else {
+                Marks::default()
+            };
+            self.open(Slotted {
+                loc,
+                cells,
+                hdr,
+                len: self.src_width,
+                marks,
+            });
+            return;
+        }
         let cells = self.src_pages.cells(loc);
         let len = cells.len().min(self.columns);
         // The cells after the used ones are the slot's defaults.
@@ -1167,6 +1228,9 @@ impl<T: Clone + Default + PartialEq + GridSquare> Reflow<T> {
     pub(crate) fn append_front_to_last(&mut self, i: usize, count: usize) -> Slotted<T> {
         let hdr = self.src_hdrs[i];
         let loc = hdr.loc();
+        if self.in_place {
+            return self.append_front_in_place(i, count);
+        }
         let cells = self.src_pages.cells(loc);
         let mut marks = if hdr.has_marks() {
             self.src_marks.remove(loc).unwrap_or_default()
@@ -1205,6 +1269,65 @@ impl<T: Clone + Default + PartialEq + GridSquare> Reflow<T> {
         };
         self.src_pages.release_unscrubbed_to(loc, &mut self.dst);
         row
+    }
+
+    /// [`Self::append_front_to_last`] for rows reflowed where they are: the
+    /// cells go from the old row's slot onto the newest row's, and the
+    /// ones left shift to the front of their own slot (which the row that
+    /// is left keeps), so only the cells that move are written.
+    fn append_front_in_place(&mut self, i: usize, count: usize) -> Slotted<T> {
+        let hdr = self.src_hdrs[i];
+        let loc = hdr.loc();
+        let mut marks = if hdr.has_marks() {
+            self.src_marks.remove(loc).unwrap_or_default()
+        } else {
+            Marks::default()
+        };
+        let front = marks.take_front(count);
+
+        let columns = self.columns;
+        let src = self.dst.slot_mut(loc, columns).as_mut_ptr();
+        let tail = self.tail.as_mut().expect("a row to join");
+        debug_assert_ne!(tail.loc, loc);
+        // SAFETY: two different slots of the pages (the newest row's and
+        // this old row's), `columns <= stride` live cells each, which
+        // nothing else refers to; the pages' buffers don't move while the
+        // reflow runs (see `Slotted`).
+        let (room, old) = unsafe {
+            (
+                slice::from_raw_parts_mut(tail.cells, columns),
+                slice::from_raw_parts_mut(src, columns),
+            )
+        };
+        let at = tail.len;
+        room[at..at + count].clone_from_slice(&old[..count]);
+        tail.len += count;
+        super::row::after_append(&mut tail.hdr, &room[..tail.len], &old[..count]);
+        tail.marks.append_shifted(front, at);
+
+        // What is left of the old row moves to the front of its slot, as
+        // many cells as it has that aren't defaults; past them it is.
+        let rest_len = self.src_width - count;
+        let used = if hdr.fill_tail() {
+            rest_len
+        } else {
+            hdr.occ().saturating_sub(count).min(rest_len)
+        };
+        // SAFETY: both ranges are in the slot (`count + used <= src_width
+        // <= columns`); `ptr::copy` is a memmove. The cells have no drop
+        // glue (the page's invariant), so the ones overwritten need none.
+        unsafe { ptr::copy(src.add(count), src, used) };
+        old[used..].fill_with(T::default);
+        let mut hdr = hdr;
+        hdr.set_occ(hdr.occ().saturating_sub(count));
+        hdr.set_dirty(true);
+        Slotted {
+            loc,
+            cells: src,
+            hdr,
+            len: rest_len,
+            marks,
+        }
     }
 
     /// Add a row at the newest end.
@@ -1278,6 +1401,58 @@ impl<T: Clone + Default + PartialEq + GridSquare> Storage<T> {
     pub(crate) fn begin_reflow(&mut self, columns: usize, window: usize) -> Reflow<T> {
         self.forget();
         self.truncate();
+        self.begin_copying_reflow(columns, window)
+    }
+
+    /// [`Self::begin_reflow`] for growing the columns: when the rows fit
+    /// their slots at `columns` (within the pages' stride) and the growth
+    /// is small (so the rows that join leave few slots empty), they are
+    /// reflowed where they are, as a `Vec` of rows would be. A row that
+    /// stays keeps its slot untouched, and a row that continues another
+    /// gives its first cells to it and shifts the rest to the front of its
+    /// own slot. Otherwise the rows are copied into new pages.
+    pub(crate) fn begin_grow_reflow(
+        &mut self,
+        columns: usize,
+        window: usize,
+    ) -> Reflow<T> {
+        self.forget();
+        self.truncate();
+        let old = self.pages.width();
+        let in_place = columns > old
+            && columns <= self.pages.stride()
+            && columns - old <= old / IN_PLACE_GROWTH_DIVISOR
+            && !self.pages.has_packed()
+            && !force_copying_reflow();
+        if !in_place {
+            return self.begin_copying_reflow(columns, window);
+        }
+        #[cfg(test)]
+        IN_PLACE_REFLOWS.with(|n| n.set(n.get() + 1));
+        let pool = self.pages.pool().clone();
+        let mut dst = mem::replace(&mut self.pages, Pages::new(0, pool.clone()));
+        dst.set_width(columns);
+        let src_hdrs = mem::take(&mut self.hdrs);
+        let src_marks = mem::take(&mut self.marks);
+        self.len = 0;
+        self.zero = 0;
+        Reflow {
+            src_hdrs,
+            src_marks,
+            src_pages: Pages::new(0, pool),
+            dst,
+            dst_marks: MarksTable::default(),
+            dst_hdrs: Vec::new(),
+            tail: None,
+            spare: Vec::new(),
+            window,
+            columns,
+            in_place: true,
+            src_width: old,
+        }
+    }
+
+    fn begin_copying_reflow(&mut self, columns: usize, window: usize) -> Reflow<T> {
         let stride = {
             let old = self.pages.stride();
             // The same size as the pages being read, if the rows fit: their
@@ -1315,6 +1490,8 @@ impl<T: Clone + Default + PartialEq + GridSquare> Storage<T> {
             spare: Vec::new(),
             window,
             columns,
+            in_place: false,
+            src_width: 0,
         }
     }
 

@@ -502,6 +502,13 @@ impl<T> Pages<T> {
         self.width = width;
     }
 
+    /// Whether any page is compressed.
+    pub(crate) fn has_packed(&self) -> bool {
+        self.pages
+            .iter()
+            .any(|p| matches!(p.state, PageState::Packed(_)))
+    }
+
     pub(crate) fn pool(&self) -> &Pool {
         &self.pool
     }

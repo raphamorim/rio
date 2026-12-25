@@ -10285,6 +10285,116 @@ mod tests {
         );
     }
 
+    /// A grow within the pages' room reflows the rows where they are; the
+    /// terminal it leaves is the one the copying reflow leaves, for rows of
+    /// every length, wide cells, marks, styles, fills and prompts.
+    #[test]
+    fn a_grow_reflowed_in_place_matches_the_copying_reflow() {
+        use crate::crosswords::grid::storage::{FORCE_COPYING_REFLOW, IN_PLACE_REFLOWS};
+        use crate::performer::handler::Processor;
+
+        fn run(copying: bool) -> (Vec<Vec<String>>, usize) {
+            FORCE_COPYING_REFLOW.with(|f| f.set(copying));
+            IN_PLACE_REFLOWS.with(|n| n.set(0));
+            let before = crate::crosswords::grid::pages::live_pages();
+            let mut cw = Crosswords::new(
+                CrosswordsSize::new(40, 10),
+                CursorShape::Block,
+                VoidListener {},
+                crate::event::WindowId::from(0),
+                0,
+                3000,
+            );
+            let mut parser = Processor::default();
+            let mut seed = 0x2545_F491_4F6C_DD1Du64;
+            let mut next = |n: usize| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                (seed % n as u64) as usize
+            };
+            let mut buf = String::new();
+            for i in 0..900 {
+                if next(9) == 0 {
+                    buf.push_str("\x1b]133;A\x1b\\");
+                }
+                if next(7) == 0 {
+                    buf.push_str(&format!("\x1b[48;5;{}m", next(200)));
+                }
+                if next(11) == 0 {
+                    buf.push_str("\x1b[1;31m");
+                }
+                let len = [0, 1, 5, 39, 40, 41, 70, 79, 80, 81, 120, 190][next(12)];
+                buf.push_str(&format!("{i} "));
+                for _ in 0..len {
+                    match next(14) {
+                        0 => buf.push('\u{4e16}'),
+                        1 => buf.push_str("e\u{301}"),
+                        2 => buf.push_str("\u{1F468}\u{200D}\u{1F469}"),
+                        _ => buf.push((b'a' + next(26) as u8) as char),
+                    }
+                }
+                if next(6) == 0 {
+                    buf.push_str("\x1b[K");
+                }
+                buf.push_str("\x1b[0m\r\n");
+            }
+            parser.advance(&mut cw, buf.as_bytes());
+            let snapshot = |cw: &Crosswords<VoidListener>| -> Vec<String> {
+                let top = -(cw.grid.history_size() as i32);
+                let mut out = vec![format!(
+                    "{:?} {} {} {}",
+                    cw.grid.cursor.pos,
+                    cw.grid.cursor.should_wrap,
+                    cw.grid.display_offset(),
+                    cw.grid.history_size()
+                )];
+                for l in top..cw.grid.screen_lines() as i32 {
+                    let row = cw.grid.row(Line(l));
+                    let mut line =
+                        format!("{:?} {:?}|", row.flags(), row.semantic_prompt());
+                    for c in 0..cw.grid.columns() {
+                        line.push_str(&format!("{:?}", row[Column(c)]));
+                        let marks = row.marks().get(c);
+                        if !marks.is_empty() {
+                            line.push_str(&format!("{marks:?}"));
+                        }
+                    }
+                    out.push(line);
+                }
+                out
+            };
+            let mut steps = Vec::new();
+            // The first grow has no room (new pages with some); the next ones
+            // are within it, then a shrink and a grow back.
+            for columns in [50, 52, 55, 56, 40, 42, 44, 40, 45] {
+                cw.resize(CrosswordsSize::new(columns, 10));
+                steps.push(snapshot(&cw));
+            }
+            let n = IN_PLACE_REFLOWS.with(|n| n.get());
+            FORCE_COPYING_REFLOW.with(|f| f.set(false));
+            drop(cw);
+            assert_eq!(
+                crate::crosswords::grid::pages::live_pages(),
+                before,
+                "the pages a reflow in place leaves are all given back"
+            );
+            (steps, n)
+        }
+
+        let (copied, none) = run(true);
+        let (in_place, some) = run(false);
+        assert_eq!(none, 0);
+        assert!(some >= 3, "the grows within the room ran in place: {some}");
+        assert_eq!(copied.len(), in_place.len());
+        for (step, (a, b)) in copied.iter().zip(&in_place).enumerate() {
+            assert_eq!(a.len(), b.len(), "step {step}: rows");
+            for (row, (x, y)) in a.iter().zip(b).enumerate() {
+                assert_eq!(x, y, "step {step}, row {row}");
+            }
+        }
+    }
+
     #[test]
     fn scrolling_a_full_history_gives_blank_lines_without_growing_the_pages() {
         use crate::performer::handler::Processor;
