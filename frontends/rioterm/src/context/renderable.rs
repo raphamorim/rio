@@ -292,7 +292,7 @@ impl RenderableContent {
         let mut marked = false;
         for (row, _) in self.shaped_cursor.into_iter().chain(cursor) {
             if let Some(visible) = self.visible_rows.get_mut(row as usize) {
-                visible.dirty = true;
+                visible.set_dirty(true);
                 marked = true;
             }
         }
@@ -389,7 +389,6 @@ mod pipeline_tests {
     //! fails here instead of as stale glyphs in someone's editor.
     use super::RenderableContent;
     use rio_backend::ansi::CursorShape;
-    use rio_backend::crosswords::grid::row::Row;
     use rio_backend::crosswords::pos::{Column, Line};
     use rio_backend::crosswords::square::Square;
     use rio_backend::crosswords::{Crosswords, CrosswordsSize};
@@ -410,7 +409,10 @@ mod pipeline_tests {
         )
     }
 
-    fn row_text(row: &Row<Square>, cols: usize) -> String {
+    fn row_text<R: std::ops::Index<Column, Output = Square> + ?Sized>(
+        row: &R,
+        cols: usize,
+    ) -> String {
         (0..cols)
             .map(|c| {
                 let ch = row[Column(c)].c();
@@ -438,7 +440,7 @@ mod pipeline_tests {
     }
 
     fn any_visible_row_dirty(term: &Crosswords<VoidListener>) -> bool {
-        visible_range(term).any(|y| term.grid[Line(y)].dirty)
+        visible_range(term).any(|y| term.grid.header(Line(y)).dirty())
     }
 
     /// The renderer's per-panel state: the real snapshot plus the
@@ -486,7 +488,7 @@ mod pipeline_tests {
                 .content
                 .visible_rows
                 .iter()
-                .filter(|row| row.dirty)
+                .filter(|row| row.dirty())
                 .count();
             // The rows the cursor cell reshapes, as screen::render
             // marks them before it takes the rows.
@@ -517,7 +519,7 @@ mod pipeline_tests {
                     self.painted.iter_mut().zip(visible_rows).enumerate()
                 {
                     *painted = row_text(row, cols);
-                    row.dirty = false;
+                    row.set_dirty(false);
                     self.rebuilt.push(y);
                 }
                 return;
@@ -531,11 +533,11 @@ mod pipeline_tests {
                     for (y, (painted, row)) in
                         self.painted.iter_mut().zip(visible_rows).enumerate()
                     {
-                        if !row.dirty {
+                        if !row.dirty() {
                             continue;
                         }
                         *painted = row_text(row, cols);
-                        row.dirty = false;
+                        row.set_dirty(false);
                         self.rebuilt.push(y);
                     }
                 }
@@ -560,7 +562,7 @@ mod pipeline_tests {
         frame.consume(&mut term, &mut None);
         assert_eq!(frame.painted, grid_text(&term), "the first frame is full");
         assert!(
-            frame.content.visible_rows.iter().all(|row| !row.dirty),
+            frame.content.visible_rows.iter().all(|row| !row.dirty()),
             "a full rebuild leaves no row marked"
         );
 

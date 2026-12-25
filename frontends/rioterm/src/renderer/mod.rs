@@ -1004,7 +1004,7 @@ impl Renderer {
 
                 let style = rio_grid::resolve_style(row_styles, col_idx);
                 let combining: &[char] = if square.has_grapheme() {
-                    row.marks.get(col_idx)
+                    row.marks().get(col_idx)
                 } else {
                     &[]
                 };

@@ -150,10 +150,9 @@ impl<T: event::EventListener> Crosswords<T> {
         side: Side,
         mut max_lines: Option<usize>,
     ) -> Option<Match> {
-        origin = self.expand_wide(origin, direction);
-
         max_lines = max_lines.filter(|max_lines| max_lines + 1 < self.grid.total_lines());
 
+        origin = self.expand_wide(origin, direction);
         match direction {
             Direction::Right => self.next_match_right(regex, origin, side, max_lines),
             Direction::Left => self.next_match_left(regex, origin, side, max_lines),
@@ -260,7 +259,6 @@ impl<T: event::EventListener> Crosswords<T> {
         // Find start and end of match.
         let match_start = self.regex_search(start, end, &mut regex.left_fdfa)?;
         let match_end = self.regex_search(match_start, start, &mut regex.left_rdfa)?;
-
         Some(match_start..=match_end)
     }
 
@@ -276,7 +274,6 @@ impl<T: event::EventListener> Crosswords<T> {
         // Find start and end of match.
         let match_end = self.regex_search(start, end, &mut regex.right_fdfa)?;
         let match_start = self.regex_search(match_end, start, &mut regex.right_rdfa)?;
-
         Some(match_start..=match_end)
     }
 
@@ -514,7 +511,7 @@ impl<T: event::EventListener> Crosswords<T> {
                 Wide::LeadingSpacer => (pos.row + 1, 0),
                 _ => (pos.row, pos.col.0),
             };
-            out.extend_from_slice(self.grid[row].marks.get(col));
+            out.extend_from_slice(self.grid.row(row).marks().get(col));
         }
         if direction == Direction::Left {
             out.reverse();

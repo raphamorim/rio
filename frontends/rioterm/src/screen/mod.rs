@@ -281,6 +281,7 @@ impl Screen<'_> {
             title: config.title.clone(),
             keyboard: config.keyboard.clone(),
             scrollback_history_limit: config.scrollback_history_limit,
+            scrollback_compression: config.scrollback_compression,
             grapheme_clustering: config.grapheme_clustering,
             colors: rio_backend::config::colors::term::List::from(&config.colors),
             cursor_shape: config.cursor.shape,
@@ -574,9 +575,16 @@ impl Screen<'_> {
         // them the new one.
         let colors = rio_backend::config::colors::term::List::from(&config.colors);
         self.context_manager.config.colors = colors;
+        self.context_manager.config.scrollback_compression =
+            config.scrollback_compression;
         for grid in self.context_manager.contexts_mut() {
             for item in grid.contexts_mut().values_mut() {
-                item.val.terminal.lock().set_default_colors(colors);
+                let mut terminal = item.val.terminal.lock();
+                terminal.set_default_colors(colors);
+                // On or off: the reader looks at the flag the next time it's
+                // quiet (turning it on is noticed after the next output or
+                // resize).
+                terminal.set_compress_when_quiet(config.scrollback_compression);
             }
         }
         if let Some(mut island) = old_island {
@@ -4536,7 +4544,7 @@ impl Screen<'_> {
                         #[allow(clippy::needless_range_loop)]
                         for y in 0..p.visible_rows.len() {
                             rebuild_row(p, y, grid, rasterizer);
-                            p.visible_rows[y].dirty = false;
+                            p.visible_rows[y].set_dirty(false);
                         }
                     }
                     RowsToRebuild::Dirty | RowsToRebuild::Scroll(_) => {
@@ -4554,11 +4562,11 @@ impl Screen<'_> {
                         // so next frame starts clean.
                         #[allow(clippy::needless_range_loop)]
                         for y in 0..p.visible_rows.len() {
-                            if !p.visible_rows[y].dirty && rotated {
+                            if !p.visible_rows[y].dirty() && rotated {
                                 continue;
                             }
                             rebuild_row(p, y, grid, rasterizer);
-                            p.visible_rows[y].dirty = false;
+                            p.visible_rows[y].set_dirty(false);
                         }
                     }
                 }
@@ -4579,7 +4587,7 @@ impl Screen<'_> {
                     {
                         if row < p.visible_rows.len() {
                             rebuild_row(p, row, grid, rasterizer);
-                            p.visible_rows[row].dirty = false;
+                            p.visible_rows[row].set_dirty(false);
                         }
                     }
                     self.last_preedit_row = current;
@@ -5082,7 +5090,10 @@ impl Screen<'_> {
                 }
                 let any = !dirty_lines.is_empty();
                 for line in dirty_lines {
-                    terminal.grid[rio_backend::crosswords::pos::Line(line)].dirty = true;
+                    terminal
+                        .grid
+                        .header_mut(rio_backend::crosswords::pos::Line(line))
+                        .set_dirty(true);
                 }
                 drop(terminal);
 

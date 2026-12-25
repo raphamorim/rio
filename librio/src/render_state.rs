@@ -424,7 +424,7 @@ impl RenderState {
         if shaped_cursor != self.shaped_cursor {
             for (line, _) in self.shaped_cursor.into_iter().chain(shaped_cursor) {
                 if let Some(row) = self.rows.get_mut(line) {
-                    row.dirty = true;
+                    row.set_dirty(true);
                 }
             }
             self.shaped_cursor = shaped_cursor;
@@ -505,12 +505,12 @@ impl RenderState {
     }
 
     pub fn row_dirty(&self, line: usize) -> bool {
-        self.rows.get(line).map(|row| row.dirty).unwrap_or(false)
+        self.rows.get(line).map(|row| row.dirty()).unwrap_or(false)
     }
 
     pub fn reset_dirty(&mut self) {
         for row in &mut self.rows {
-            row.dirty = false;
+            row.set_dirty(false);
         }
         self.scroll = None;
     }
@@ -539,7 +539,7 @@ impl RenderState {
         if !square.has_grapheme() {
             return None;
         }
-        let marks = row.marks.get(column);
+        let marks = row.marks().get(column);
         if marks.is_empty() {
             None
         } else {
@@ -817,7 +817,7 @@ impl RenderState {
 
                 let style = self.style_at(line, col, square);
                 let combining: &[char] = if square.has_grapheme() {
-                    row.marks.get(col)
+                    row.marks().get(col)
                 } else {
                     &[]
                 };
@@ -1015,7 +1015,7 @@ impl RenderState {
             let c = if square.is_bg_only() { ' ' } else { square.c() };
             text.push(if c == '\0' { ' ' } else { c });
             if square.has_grapheme() {
-                text.extend(row.marks.get(column));
+                text.extend(row.marks().get(column));
             }
         }
         text.trim_end().to_string()
@@ -1082,6 +1082,6 @@ fn add_scroll(
 fn mark_rows_dirty(rows: &mut [Row<Square>], start: usize, end: usize) {
     let end = end.min(rows.len());
     for row in &mut rows[start.min(end)..end] {
-        row.dirty = true;
+        row.set_dirty(true);
     }
 }
