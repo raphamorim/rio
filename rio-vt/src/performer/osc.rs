@@ -147,15 +147,21 @@ fn parse_rgb_color(color: &[u8]) -> Option<ColorRgb> {
     })
 }
 
-/// Parse colors in `#r(rrr)g(ggg)b(bbb)` format.
+/// Parse colors in `#r(rrr)g(ggg)b(bbb)` format. Each component is at
+/// most four hex digits, as in `parse_rgb_color`.
 fn parse_legacy_color(color: &[u8]) -> Option<ColorRgb> {
     let item_len = color.len() / 3;
 
     // Truncate/Fill to two byte precision.
-    let color_from_slice = |slice: &[u8]| {
+    let color_from_slice = |slice: &[u8]| -> Option<u8> {
+        // Longer components are rejected rather than scaled: the value
+        // would overflow or lose its leading digits when shifted.
+        if slice.is_empty() || slice.len() > 4 {
+            return None;
+        }
         let col =
             usize::from_str_radix(simd_utf8::from_utf8_fast(slice).ok()?, 16).ok()? << 4;
-        Some((col >> (4 * slice.len().saturating_sub(1))) as u8)
+        Some((col >> (4 * (slice.len() - 1))) as u8)
     };
 
     Some(ColorRgb {
@@ -1465,5 +1471,29 @@ mod tests {
         assert_eq!(parse_title(&[b"0", wide.as_bytes()]), Some(wide));
         let wide_over = "é".repeat(MAX_TITLE_BYTES / 2 + 1); // 256 bytes
         assert_eq!(parse_title(&[b"0", wide_over.as_bytes()]), None);
+    }
+
+    #[test]
+    fn legacy_color_rejects_components_longer_than_four_digits() {
+        let rgb = |r, g, b| Some(ColorRgb { r, g, b });
+
+        // Up to four hex digits per component are scaled down to a byte.
+        assert_eq!(xparse_color(b"#123456"), rgb(0x12, 0x34, 0x56));
+        assert_eq!(xparse_color(b"#123456789"), rgb(0x12, 0x45, 0x78));
+        assert_eq!(xparse_color(b"#123456789abc"), rgb(0x12, 0x56, 0x9a));
+
+        // Longer components used to drop their leading digits (16) or
+        // panic on a shift overflow (17 and up). They are ignored whole.
+        for digits in [5usize, 16, 17, 51] {
+            let color = format!("#{}", "1".repeat(digits * 3));
+            assert_eq!(
+                xparse_color(color.as_bytes()),
+                None,
+                "{digits} digits per component"
+            );
+        }
+        // The OSC 4 payload from the report: 51 zero digits.
+        assert_eq!(xparse_color(format!("#{:051}", 0).as_bytes()), None);
+        assert_eq!(xparse_color(b"#"), None);
     }
 }
