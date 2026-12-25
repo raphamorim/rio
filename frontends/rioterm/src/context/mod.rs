@@ -1939,6 +1939,26 @@ pub mod test {
     }
 
     #[test]
+    fn a_wake_finds_work_only_when_the_terminal_changed() {
+        let mut ctx = idle_test_context();
+        // Nothing yet looked at: pending.
+        feed_lines(&ctx, 0, 3_000);
+        assert!(ctx.compression_pending());
+        assert_eq!(look(&mut ctx), Look::Done);
+        // Done: a redraw or output with no new rows starts nothing.
+        assert!(!ctx.compression_pending());
+        // Rows arrive: pending again.
+        feed_lines(&ctx, 3_000, 100);
+        assert!(ctx.compression_pending());
+        assert_eq!(look(&mut ctx), Look::Done);
+        assert!(!ctx.compression_pending());
+        // Busy terminal: it may have changed, so pending.
+        let held = ctx.terminal.lock();
+        assert!(ctx.compression_pending());
+        drop(held);
+    }
+
+    #[test]
     fn what_changes_the_history_without_rows_is_compressed_again() {
         use rio_backend::crosswords::grid::Scroll;
         use rio_backend::crosswords::pos::{Column, Line};

@@ -32,7 +32,8 @@ use rio_window::window::WindowId;
 use rio_window::window::{CursorIcon, Fullscreen};
 use std::error::Error;
 use std::time::{Duration, Instant};
-/// How long to wait before looking at the terminals again once output or a redraw woke the timer (or while one is still flowing).
+/// How long the timer waits before its first look after output or a redraw
+/// woke it, and between looks while a terminal is busy or still flowing.
 const COMPRESS_SCROLLBACK_EVERY: Duration = Duration::from_secs(1);
 /// The work one look does, at most, across all terminals: about ten
 /// blocks of 256 rows.
