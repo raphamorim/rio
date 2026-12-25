@@ -51,7 +51,6 @@ impl std::error::Error for Utf8Error {}
 /// failure, replacing the `simdutf8` "basic + compat" two-call dance.
 #[cfg(not(target_arch = "wasm32"))]
 #[inline]
-#[optimize(speed)]
 pub fn validate(bytes: &[u8]) -> Result<&str, Utf8Error> {
     let result = simdutf::validate_utf8_with_errors(bytes);
     if result.error == simdutf::ErrorCode::Success {
@@ -70,7 +69,6 @@ pub fn validate(bytes: &[u8]) -> Result<&str, Utf8Error> {
 /// std's validator reports the same (`valid_up_to`, `error_len`) pair.
 #[cfg(target_arch = "wasm32")]
 #[inline]
-#[optimize(speed)]
 pub fn validate(bytes: &[u8]) -> Result<&str, Utf8Error> {
     std::str::from_utf8(bytes).map_err(|err| Utf8Error {
         valid_up_to: err.valid_up_to(),
@@ -128,7 +126,6 @@ fn compute_error_len(bytes: &[u8], valid_up_to: usize) -> Option<usize> {
 
 /// Compatibility shim — same as [`validate`].
 #[inline]
-#[optimize(speed)]
 pub fn from_utf8_fast(bytes: &[u8]) -> Result<&str, Utf8Error> {
     validate(bytes)
 }

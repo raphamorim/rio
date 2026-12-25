@@ -1250,7 +1250,6 @@ impl Parser {
     ///   runs (controls split out as individual `execute` in codepoint
     ///   space).
     #[inline]
-    #[optimize(speed)]
     fn ground_dispatch<P: Perform>(&mut self, performer: &mut P, bytes: &[u8]) {
         let mut i = 0;
         while i < bytes.len() {
@@ -1409,7 +1408,6 @@ impl Parser {
     /// non-control runs as [`Perform::print_codepoints`], controls as
     /// [`Perform::execute`].
     #[inline]
-    #[optimize(speed)]
     fn dispatch_codepoints<P: Perform>(performer: &mut P, codepoints: &[u32]) {
         let mut start = 0;
         for (i, &cp) in codepoints.iter().enumerate() {
@@ -1474,7 +1472,6 @@ fn utf8_decode_valid(bytes: &[u8]) -> u32 {
 /// early-exit iterator scan does not vectorize; this does the range
 /// test on a whole word at once.
 #[inline]
-#[optimize(speed)]
 fn find_non_printable(bytes: &[u8]) -> usize {
     const LO: u64 = 0x0101_0101_0101_0101;
     const HI: u64 = 0x8080_8080_8080_8080;
