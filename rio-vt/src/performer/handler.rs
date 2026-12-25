@@ -2456,6 +2456,57 @@ mod tests {
         }
     }
 
+    /// Counts what the control characters ask of a handler.
+    #[derive(Default)]
+    struct LineFeedHandler {
+        linefeeds: usize,
+        newlines: usize,
+    }
+
+    impl Handler for LineFeedHandler {
+        fn linefeed(&mut self) {
+            self.linefeeds += 1;
+        }
+    }
+
+    /// The same, for one that tells a newline from IND.
+    #[derive(Default)]
+    struct NewlineHandler {
+        linefeeds: usize,
+        newlines: usize,
+    }
+
+    impl Handler for NewlineHandler {
+        fn linefeed(&mut self) {
+            self.linefeeds += 1;
+        }
+
+        fn newline(&mut self) {
+            self.newlines += 1;
+        }
+    }
+
+    // LF, VT and FF are `newline` (a line feed, and a carriage return in
+    // LNM); IND is `linefeed` alone. A handler that only knows `linefeed`
+    // gets all four as before, through the default `newline`.
+    #[test]
+    fn lf_vt_and_ff_are_a_newline_and_ind_a_linefeed() {
+        let mut processor = Processor::default();
+        let mut only_linefeed = LineFeedHandler::default();
+        processor.advance(&mut only_linefeed, b"\n\x0b\x0c\x1bD");
+        assert_eq!(only_linefeed.linefeeds, 4);
+        assert_eq!(only_linefeed.newlines, 0);
+
+        let mut both = NewlineHandler::default();
+        processor.advance(&mut both, b"\n\x0b\x0c\x1bD");
+        assert_eq!(both.newlines, 3);
+        assert_eq!(both.linefeeds, 1);
+        // NEL is IND and a carriage return: a linefeed, not a newline.
+        processor.advance(&mut both, b"\x1bE");
+        assert_eq!(both.newlines, 3);
+        assert_eq!(both.linefeeds, 2);
+    }
+
     /// Captures Glyph Protocol replies, to observe `APC 2` dispatch.
     #[derive(Default)]
     struct GlyphReplyHandler {

@@ -7890,6 +7890,129 @@ mod tests {
     }
 
     #[test]
+    fn a_line_feed_at_the_bottom_of_the_region_scrolls_and_drops_the_pending_wrap() {
+        // Rows 2 and 3 (0-based 1 and 2) are the region; the cursor waits to
+        // wrap on its last row.
+        for (input, pos) in [
+            (&b"\x1b[2;3r\x1b[3;1HABCDE\n"[..], (2, 4)),
+            (b"\x1b[2;3r\x1b[3;1HABCDE\x1bD", (2, 4)),
+            // LNM returns the carriage, IND still doesn't.
+            (b"\x1b[20h\x1b[2;3r\x1b[3;1HABCDE\n", (2, 0)),
+            (b"\x1b[20h\x1b[2;3r\x1b[3;1HABCDE\x1bD", (2, 4)),
+            // NEL always does.
+            (b"\x1b[2;3r\x1b[3;1HABCDE\x1bE", (2, 0)),
+        ] {
+            let (mut cw, at) = cursor_after(input);
+            assert_eq!(at, pos, "{:?}", String::from_utf8_lossy(input));
+            assert!(!cw.grid.cursor.should_wrap);
+            // The region scrolled once: its first row went, ABCDE is above.
+            assert_eq!(cw.grid[Line(1)][Column(0)].c(), 'A');
+            cw.input('X');
+            assert_eq!(cw.grid[Line(pos.0)][Column(pos.1)].c(), 'X');
+            assert_eq!(cw.grid.cursor.pos.row, Line(pos.0));
+        }
+    }
+
+    #[test]
+    fn a_line_feed_outside_the_region_moves_down_and_drops_the_pending_wrap() {
+        // Below the region: down one row, no scrolling.
+        let (cw, pos) = cursor_after(b"\x1b[1;2r\x1b[3;1HABCDE\n");
+        assert_eq!(pos, (3, 4));
+        assert!(!cw.grid.cursor.should_wrap);
+        // On the bottom row of the screen, below the region: stays, and the
+        // pending wrap is dropped (the next character overwrites the last
+        // column).
+        let (mut cw, pos) = cursor_after(b"\x1b[1;2r\x1b[5;1HABCDE\n");
+        assert_eq!(pos, (4, 4));
+        assert!(!cw.grid.cursor.should_wrap);
+        cw.input('X');
+        assert_eq!(cw.grid[Line(4)][Column(4)].c(), 'X');
+        assert_eq!(cw.grid[Line(4)][Column(0)].c(), 'A');
+    }
+
+    #[test]
+    fn ri_above_the_region_moves_up_and_drops_the_pending_wrap() {
+        let (cw, pos) = cursor_after(b"\x1b[3;4r\x1b[2;1HABCDE\x1bM");
+        assert_eq!(pos, (0, 4));
+        assert!(!cw.grid.cursor.should_wrap);
+        // On the first screen row, above the region: nothing to move to.
+        let (mut cw, pos) = cursor_after(b"\x1b[3;4r\x1b[1;1HABCDE\x1bM");
+        assert_eq!(pos, (0, 4));
+        assert!(!cw.grid.cursor.should_wrap);
+        cw.input('X');
+        assert_eq!(cw.grid[Line(0)][Column(4)].c(), 'X');
+    }
+
+    #[test]
+    fn a_line_feed_with_wraparound_off_has_no_pending_wrap_to_drop() {
+        let (mut cw, pos) = cursor_after(b"\x1b[?7l\x1b[3;1HABCDEFG\n");
+        assert_eq!(pos, (3, 4));
+        assert!(!cw.grid.cursor.should_wrap);
+        cw.input('X');
+        assert_eq!(cw.grid[Line(3)][Column(4)].c(), 'X');
+        assert!(!cw.grid[Line(2)][Column(4)].wrapline());
+    }
+
+    #[test]
+    fn a_line_feed_on_the_alt_screen_drops_the_pending_wrap_too() {
+        let (mut cw, pos) = cursor_after(b"\x1b[?1049h\x1b[3;1HABCDE\n");
+        assert_eq!(pos, (3, 4));
+        assert!(!cw.grid.cursor.should_wrap);
+        cw.input('X');
+        assert_eq!(cw.grid[Line(3)][Column(4)].c(), 'X');
+    }
+
+    #[test]
+    fn il_and_dl_with_a_zero_or_huge_count() {
+        // An explicit 0 counts as 1, as in xterm.
+        let (cw, pos) = cursor_after(b"\x1b[2;4Hab\x1b[0L");
+        assert_eq!(pos, (1, 0));
+        assert_eq!(cw.grid[Line(2)][Column(3)].c(), 'a');
+        let (_, pos) = cursor_after(b"\x1b[2;4H\x1b[0M");
+        assert_eq!(pos, (1, 0));
+        // More lines than the region has blanks what's left and still
+        // returns to column one.
+        let (cw, pos) = cursor_after(b"\x1b[1;1HAB\x1b[3;3H\x1b[99L");
+        assert_eq!(pos, (2, 0));
+        assert_eq!(cw.grid[Line(0)][Column(0)].c(), 'A');
+        assert!(cw.grid[Line(2)][Column(2)].is_default());
+        let (cw, pos) = cursor_after(b"\x1b[1;1HAB\x1b[3;3H\x1b[99M");
+        assert_eq!(pos, (2, 0));
+        assert_eq!(cw.grid[Line(0)][Column(0)].c(), 'A');
+    }
+
+    #[test]
+    fn il_and_dl_inside_a_narrow_region_drop_the_pending_wrap() {
+        let (mut cw, pos) = cursor_after(b"\x1b[2;4r\x1b[3;1HABCDE\x1b[L");
+        assert_eq!(pos, (2, 0));
+        assert!(!cw.grid.cursor.should_wrap);
+        cw.input('X');
+        assert_eq!(cw.grid[Line(2)][Column(0)].c(), 'X');
+        // The row below got what was on the cursor's row.
+        assert_eq!(cw.grid[Line(3)][Column(0)].c(), 'A');
+    }
+
+    #[test]
+    fn the_writers_copy_of_lnm_follows_the_mode() {
+        let flag = |input: &[u8]| {
+            let (cw, _) = cursor_after(input);
+            let seen = cw
+                .linefeed_mode_flag()
+                .load(std::sync::atomic::Ordering::Relaxed);
+            // Always what the mode says.
+            assert_eq!(seen, cw.mode.contains(Mode::LINE_FEED_NEW_LINE));
+            seen
+        };
+        assert!(!flag(b""));
+        assert!(flag(b"\x1b[20h"));
+        assert!(!flag(b"\x1b[20h\x1b[20l"));
+        // RIS, and a reset of other modes, are what they are.
+        assert!(!flag(b"\x1b[20h\x1bc"));
+        assert!(flag(b"\x1b[20h\x1b[4h\x1b[4l"));
+        assert!(flag(b"\x1b[20h\x1b[?1049h\x1b[?1049l"));
+    }
+
+    #[test]
     fn text_wrapping_off_the_bottom_row_still_scrolls_once() {
         let (cw, pos) = cursor_after(b"\x1b[5;1HABCDEFGH");
         assert_eq!(pos, (4, 3));
