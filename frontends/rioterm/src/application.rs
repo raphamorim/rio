@@ -31,18 +31,26 @@ use rio_window::window::WindowId;
 use rio_window::window::{CursorIcon, Fullscreen};
 use std::error::Error;
 use std::time::{Duration, Instant};
-/// How often every terminal's scrollback is looked at (see
-/// `context::IDLE_COMPRESS_AFTER`).
+/// How often every terminal's scrollback is looked at.
 const COMPRESS_SCROLLBACK_EVERY: Duration = Duration::from_secs(1);
 /// The work one look does, at most, across all terminals: about ten
 /// blocks of 256 rows.
 const COMPRESS_SCROLLBACK_WORK: Duration = Duration::from_millis(1);
 /// The next look, while a terminal has more to compress.
 const COMPRESS_SCROLLBACK_AGAIN: Duration = Duration::from_millis(10);
-/// The timers' ids: no window's or route's (`Scheduler::unschedule_window`
+/// The timer's id: no window's or route's (`Scheduler::unschedule_window`
 /// drops every timer with a closed one's id).
 const COMPRESS_SCROLLBACK_TIMER: usize = usize::MAX;
-const COMPRESS_SCROLLBACK_SOON: usize = usize::MAX - 1;
+
+/// The next look at the terminals' scrollback, `after` from now.
+fn schedule_compress_scrollback(scheduler: &mut Scheduler, after: Duration) {
+    scheduler.schedule(
+        compress_scrollback_event(),
+        after,
+        false,
+        TimerId::new(Topic::CompressScrollback, COMPRESS_SCROLLBACK_TIMER),
+    );
+}
 
 fn compress_scrollback_event() -> EventPayload {
     // Not a window's: the handler looks at all of them.
@@ -129,14 +137,9 @@ impl Application<'_> {
             event_proxy.clone(),
         );
         let mut scheduler = Scheduler::new(proxy);
-        // Every terminal's scrollback is looked at once a second, and
-        // compressed once no one has used it for a while.
-        scheduler.schedule(
-            compress_scrollback_event(),
-            COMPRESS_SCROLLBACK_EVERY,
-            true,
-            TimerId::new(Topic::CompressScrollback, COMPRESS_SCROLLBACK_TIMER),
-        );
+        if config.scrollback_compression {
+            schedule_compress_scrollback(&mut scheduler, COMPRESS_SCROLLBACK_EVERY);
+        }
         event_loop.listen_device_events(DeviceEvents::Never);
 
         #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -750,6 +753,17 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
 
                 self.config = config;
                 self.title_tracks_size = title_tracks_size(&self.config);
+                // Turned on in the config: the looks start again.
+                let compress =
+                    TimerId::new(Topic::CompressScrollback, COMPRESS_SCROLLBACK_TIMER);
+                if self.config.scrollback_compression
+                    && !self.scheduler.scheduled(compress)
+                {
+                    schedule_compress_scrollback(
+                        &mut self.scheduler,
+                        COMPRESS_SCROLLBACK_EVERY,
+                    );
+                }
 
                 // Dropping the old manager unregisters its hotkeys, so
                 // ToggleQuake binding edits apply without restarting.
@@ -978,23 +992,21 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                 }
             }
             RioEventType::Rio(RioEvent::CompressScrollback) => {
-                // A millisecond of it per tick, at most, for all windows'
-                // idle terminals; again soon while some have more to do.
-                let now = Instant::now();
-                let until = now + COMPRESS_SCROLLBACK_WORK;
+                // A millisecond of it a look, at most, for all windows'
+                // terminals; the next look soon while some have more to do.
+                let until = Instant::now() + COMPRESS_SCROLLBACK_WORK;
                 let mut more = false;
                 for route in self.router.routes.values_mut() {
-                    more |= route.window.screen.compress_idle_scrollback(now, until);
+                    more |= route.window.screen.compress_idle_scrollback(until);
                 }
-                let soon =
-                    TimerId::new(Topic::CompressScrollback, COMPRESS_SCROLLBACK_SOON);
-                if more && !self.scheduler.scheduled(soon) {
-                    self.scheduler.schedule(
-                        compress_scrollback_event(),
-                        COMPRESS_SCROLLBACK_AGAIN,
-                        false,
-                        soon,
-                    );
+                // (Off in the config: no more looks, until it's on again.)
+                if self.config.scrollback_compression {
+                    let after = if more {
+                        COMPRESS_SCROLLBACK_AGAIN
+                    } else {
+                        COMPRESS_SCROLLBACK_EVERY
+                    };
+                    schedule_compress_scrollback(&mut self.scheduler, after);
                 }
             }
             RioEventType::Rio(RioEvent::SelectionScrollTick) => {
@@ -1466,20 +1478,6 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
             Some(window) => window,
             None => return,
         };
-
-        // Someone using the terminals on screen, scrolling back included
-        // (which writes nothing to them): their scrollback stays as it is
-        // for a while (see `IDLE_COMPRESS_AFTER`).
-        if matches!(
-            event,
-            WindowEvent::KeyboardInput { .. }
-                | WindowEvent::MouseInput { .. }
-                | WindowEvent::MouseWheel { .. }
-                | WindowEvent::Ime(_)
-                | WindowEvent::Touch(_)
-        ) {
-            route.window.screen.mark_in_use();
-        }
 
         match event {
             WindowEvent::CloseRequested => {

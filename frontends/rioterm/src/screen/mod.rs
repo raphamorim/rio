@@ -2511,30 +2511,16 @@ impl Screen<'_> {
         }
     }
 
-    /// Compress the scrollback of this window's terminals that no one has
-    /// used for a while (`context::IDLE_COMPRESS_AFTER`), until `until`.
+    /// Compress the scrollback of this window's terminals until `until`.
     /// Returns whether one has more to do now.
-    /// Someone is using the terminals on screen (keys, the mouse, the wheel
-    /// on the window): the panes of the tab shown, since the wheel scrolls
-    /// the one under the pointer, focused or not.
-    pub fn mark_in_use(&self) {
-        for item in self.context_manager.current_grid().contexts().values() {
-            item.context().messenger.mark_used();
-        }
-    }
-
-    pub fn compress_idle_scrollback(
-        &mut self,
-        now: std::time::Instant,
-        until: std::time::Instant,
-    ) -> bool {
+    pub fn compress_idle_scrollback(&mut self, until: std::time::Instant) -> bool {
         if !self.context_manager.config.scrollback_compression {
             return false;
         }
         let mut more = false;
         for context_grid in self.context_manager.contexts_mut() {
             for item in context_grid.contexts_mut().values_mut() {
-                more |= item.context_mut().compress_idle_scrollback(now, until);
+                more |= item.context_mut().compress_idle_scrollback(until);
             }
         }
         more
