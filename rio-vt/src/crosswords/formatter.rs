@@ -266,7 +266,7 @@ struct Out<'w> {
     /// The protection last selected on the screen being written: with
     /// ISO (SPA) its pen is set with SPA and EPA, as DECSCA would make
     /// it DEC.
-    mode: ProtectedMode,
+    protected_mode: ProtectedMode,
     /// OSC 8 is written ([`FormatOptions::hyperlinks`]); without it every
     /// link is none.
     hyperlinks: bool,
@@ -300,7 +300,7 @@ impl<'w> Out<'w> {
             style_id: None,
             link_id: None,
             protected: false,
-            mode: ProtectedMode::Off,
+            protected_mode: ProtectedMode::Off,
             hyperlinks: true,
             clustering: true,
             semantic: false,
@@ -558,7 +558,7 @@ impl<'w> Out<'w> {
     fn protect(&mut self, on: bool) {
         if on != self.protected {
             self.s
-                .push_str(match (self.mode == ProtectedMode::Iso, on) {
+                .push_str(match (self.protected_mode == ProtectedMode::Iso, on) {
                     (true, true) => "\x1bV",
                     (true, false) => "\x1bW",
                     (false, true) => "\x1b[1\"q",
@@ -572,8 +572,8 @@ impl<'w> Out<'w> {
     /// it's selected in the client (SPA, then EPA to leave its pen off),
     /// and the pen is set with SPA and EPA from here on.
     fn enter(&mut self, grid: &Grid<Square>) {
-        self.mode = grid.protected_mode;
-        if self.mode == ProtectedMode::Iso {
+        self.protected_mode = grid.protected_mode;
+        if self.protected_mode == ProtectedMode::Iso {
             self.s.push_str("\x1bV\x1bW");
             self.protected = false;
         }
