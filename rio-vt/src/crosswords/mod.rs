@@ -590,6 +590,10 @@ where
     /// has paused; see [`Self::set_compress_when_quiet`]. Shared with the
     /// reader, which looks at it without the terminal's lock.
     compress_when_quiet: Arc<AtomicBool>,
+    /// LNM (mode 20) as the PTY's writer thread reads it, without the
+    /// terminal's lock: the owner's keys are sent with a line feed after
+    /// each carriage return while it's set; see [`Self::linefeed_mode_flag`].
+    linefeed_mode: Arc<AtomicBool>,
     /// The configured palette, so a color query is answered here with
     /// the program's override or the configured color, without a trip
     /// to the owner of the terminal. Unset for an embedder that keeps
@@ -730,6 +734,7 @@ impl<U: EventListener> Crosswords<U> {
             scroll_region,
             reply_sink: None,
             compress_when_quiet: Arc::new(AtomicBool::new(false)),
+            linefeed_mode: Arc::new(AtomicBool::new(false)),
             default_colors: None,
             ui_queries_pending: 0,
             event_proxy,
@@ -1523,6 +1528,23 @@ impl<U: EventListener> Crosswords<U> {
     /// terminal, so a frame or a flood is never waited for.
     pub fn set_compress_when_quiet(&mut self, on: bool) {
         self.compress_when_quiet.store(on, Ordering::Relaxed);
+    }
+
+    /// LNM as the PTY's writer thread reads it, kept up to date wherever the
+    /// mode changes. In LNM, xterm's Return key sends CR LF; like Ghostty,
+    /// the writer does that for every carriage return it writes (see
+    /// `performer::Writer`).
+    #[cfg(feature = "pty")]
+    pub(crate) fn linefeed_mode_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.linefeed_mode)
+    }
+
+    #[inline]
+    fn sync_linefeed_mode(&self) {
+        self.linefeed_mode.store(
+            self.mode.contains(Mode::LINE_FEED_NEW_LINE),
+            Ordering::Relaxed,
+        );
     }
 
     /// The flag behind [`set_compress_when_quiet`](Self::set_compress_when_quiet),
@@ -3671,7 +3693,10 @@ impl<U: EventListener> Handler for Crosswords<U> {
         trace!("Setting public mode: {:?}", mode);
         match mode {
             NamedMode::Insert => self.mode.insert(Mode::INSERT),
-            NamedMode::LineFeedNewLine => self.mode.insert(Mode::LINE_FEED_NEW_LINE),
+            NamedMode::LineFeedNewLine => {
+                self.mode.insert(Mode::LINE_FEED_NEW_LINE);
+                self.sync_linefeed_mode();
+            }
         }
     }
 
@@ -3691,7 +3716,10 @@ impl<U: EventListener> Handler for Crosswords<U> {
                 self.mode.remove(Mode::INSERT);
                 self.mark_fully_damaged();
             }
-            NamedMode::LineFeedNewLine => self.mode.remove(Mode::LINE_FEED_NEW_LINE),
+            NamedMode::LineFeedNewLine => {
+                self.mode.remove(Mode::LINE_FEED_NEW_LINE);
+                self.sync_linefeed_mode();
+            }
         }
     }
 
@@ -4326,6 +4354,7 @@ impl<U: EventListener> Handler for Crosswords<U> {
         self.mode.insert(Mode::default());
         self.mode
             .set(Mode::GRAPHEME_CLUSTER, self.grapheme_clustering_default);
+        self.sync_linefeed_mode();
 
         self.event_proxy
             .send_event(RioEvent::CursorBlinkingChange, self.window_id);

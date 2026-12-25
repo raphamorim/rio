@@ -2156,3 +2156,46 @@ fn a_terminal_that_did_not_ask_is_left_plain() {
     channel.send(Msg::Shutdown).unwrap();
     worker.join().unwrap();
 }
+
+/// Types `input` at a terminal that was fed `output` first, and returns
+/// what reached the PTY.
+fn typed_after(output: &[u8], input: &'static [u8]) -> Vec<u8> {
+    let (sender, written) = mpsc::channel();
+    let mut pty = test_pty(Vec::new(), None);
+    pty.writer.written = Some(sender);
+    let machine = machine_with(pty);
+    let terminal = Arc::clone(&machine.terminal);
+    handler::Processor::default().advance(&mut *terminal.lock(), output);
+    let channel = machine.channel();
+    let handle = machine.spawn();
+    channel
+        .send(Msg::Input(std::borrow::Cow::Borrowed(input)))
+        .unwrap();
+    let mut got = written.recv_timeout(Duration::from_secs(5)).unwrap();
+    while got.len() < input.len() {
+        got.extend(written.recv_timeout(Duration::from_secs(5)).unwrap());
+    }
+    channel.send(Msg::Shutdown).unwrap();
+    handle.join().unwrap();
+    got
+}
+
+// In LNM (mode 20) a carriage return goes out as CR LF, as xterm's Return
+// key does and Ghostty does for everything it writes; a CR already
+// followed by an LF is left as it is.
+#[test]
+fn lnm_sends_a_line_feed_after_each_carriage_return() {
+    assert_eq!(typed_after(b"\x1b[20h", b"ls\r"), b"ls\r\n".to_vec());
+    assert_eq!(
+        typed_after(b"\x1b[20h", b"a\rb\r\nc\r"),
+        b"a\r\nb\r\nc\r\n".to_vec()
+    );
+}
+
+#[test]
+fn without_lnm_a_carriage_return_is_sent_as_it_is() {
+    assert_eq!(typed_after(b"", b"ls\r"), b"ls\r".to_vec());
+    assert_eq!(typed_after(b"\x1b[20h\x1b[20l", b"ls\r"), b"ls\r".to_vec());
+    // RIS clears it.
+    assert_eq!(typed_after(b"\x1b[20h\x1bc", b"ls\r"), b"ls\r".to_vec());
+}
