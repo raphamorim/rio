@@ -5462,6 +5462,38 @@ mod snapshot_tests {
     }
 
     #[test]
+    fn padding_before_a_widened_cluster_is_never_protected() {
+        // DECSCA changes between a narrow base and the continuation that
+        // widens it, which wraps it and pads the row it leaves. The
+        // padding is no one's content: unprotected in either order, so
+        // a copy's (written under whatever pen the replay has) is too.
+        let paint = "\x1b[1;5H\x1b[41m\x1b[?K";
+        for input in [
+            "\x1b[?2027habcd\x1b[1\"q\u{263a}\x1b[0\"q\u{fe0f}",
+            "\x1b[?2027habcd\u{263a}\x1b[1\"q\u{fe0f}\x1b[0\"q",
+        ] {
+            resumes(5, 3, input, paint);
+            let mut a = T::new(5, 3);
+            a.feed(input.as_bytes());
+            let b = rebuilt(&a);
+            for t in [&a, &b] {
+                let pad = t.term.grid[Line(0)][Column(4)];
+                assert!(pad.is_leading_spacer() && !pad.is_protected(), "{input:?}");
+            }
+            let (mut a, mut b) = (a, b);
+            a.feed(paint.as_bytes());
+            b.feed(paint.as_bytes());
+            for t in [&a, &b] {
+                let pad = t.term.grid[Line(0)][Column(4)];
+                assert_eq!(
+                    t.term.grid.style_of(&pad).bg,
+                    crate::config::colors::AnsiColor::Indexed(1)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn protected_cells_and_pens_resume_as_they_were() {
         // Protected cells among others, the pen protecting, and a saved
         // cursor protecting while the pen doesn't.
