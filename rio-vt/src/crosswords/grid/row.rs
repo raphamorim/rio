@@ -22,6 +22,22 @@ pub enum SemanticPrompt {
     PromptContinuation,
 }
 
+impl SemanticPrompt {
+    /// The mark of a row that holds cells of both: a prompt start wins
+    /// over a continuation, which wins over none. A wrong start only adds
+    /// a stop when jumping between prompts, but a wrong continuation
+    /// would skip a prompt.
+    #[inline]
+    pub fn combine(self, other: SemanticPrompt) -> SemanticPrompt {
+        use SemanticPrompt::*;
+        match (self, other) {
+            (Prompt, _) | (_, Prompt) => Prompt,
+            (PromptContinuation, _) | (_, PromptContinuation) => PromptContinuation,
+            _ => None,
+        }
+    }
+}
+
 bitflags::bitflags! {
     /// Rarely set per-row marks, packed into one byte.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

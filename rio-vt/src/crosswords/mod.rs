@@ -1950,6 +1950,7 @@ impl<U: EventListener> Crosswords<U> {
             .map(|(c, list)| (c, MarkList::from_slice(list)))
             .collect();
         let src_header = src_row.header();
+        let src_prompt = src_header.semantic_prompt();
         let has_extras = src_header.has_extras();
         let has_styles = src_header.has_styles();
         let placeholder = src_header.flags() & RowFlags::KITTY_VIRTUAL_PLACEHOLDER;
@@ -1966,6 +1967,8 @@ impl<U: EventListener> Crosswords<U> {
             header.or_has_extras(has_extras);
             header.or_has_styles(has_styles);
             header.insert_flags(placeholder);
+            // The row now holds cells of both rows.
+            header.set_semantic_prompt(header.semantic_prompt().combine(src_prompt));
             header.set_occ(header.occ().max(right));
             header.set_dirty(true);
         }
@@ -4443,6 +4446,13 @@ impl<U: EventListener> Handler for Crosswords<U> {
 
     #[inline]
     fn decaln(&mut self) {
+        // Reset the margins, origin mode and the cursor first, as xterm
+        // does.
+        self.scroll_region = Line(0)..Line(self.grid.screen_lines() as i32);
+        self.horizontal_margins = 0..self.grid.columns();
+        self.mode.remove(Mode::ORIGIN);
+        self.cursor_set(Some(Line(0)), Some(Column(0)));
+
         for line in (0..self.grid.screen_lines()).map(Line::from) {
             for column in 0..self.grid.columns() {
                 let cell = &mut self.grid[line][Column(column)];
@@ -5910,9 +5920,8 @@ impl<U: EventListener> Handler for Crosswords<U> {
             return;
         }
 
-        // Tabs stop at the right margin, unless the cursor is already
-        // right of it.
-        let limit = self.right_limit();
+        // Tabs stop at the right margin; a cursor right of it stays put.
+        let limit = self.horizontal_margins.end;
         while self.grid.cursor.pos.col < limit && count != 0 {
             count -= 1;
 
