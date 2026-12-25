@@ -106,52 +106,76 @@ struct HistoryKey {
     decodes: u64,
 }
 
+/// What a look at a terminal's scrollback leaves to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Look {
+    /// Nothing, until its history changes (see [`HistoryKey`]).
+    Done,
+    /// Something, later: someone else had the terminal, or rows keep
+    /// arriving and a slice of work was done.
+    Later,
+    /// More, now: the time was up first.
+    Soon,
+}
+
 impl<T: EventListener> Context<T> {
-    /// Compress this terminal's scrollback until `until`. Returns whether
-    /// there's more to do now (`until` came first).
+    /// What this terminal's history is, as a pass leaves it.
+    fn history_key(terminal: &Crosswords<T>) -> HistoryKey {
+        use rio_backend::crosswords::grid::Dimensions;
+        HistoryKey {
+            rows: terminal.grid.history_size(),
+            evicted: terminal.grid.lines_evicted(),
+            columns: terminal.grid.columns(),
+            display_offset: terminal.grid.display_offset(),
+            decodes: terminal.history_decodes(),
+        }
+    }
+
+    /// Whether a look at this terminal has something to do (or may: the
+    /// terminal is busy).
+    pub fn compression_pending(&self) -> bool {
+        self.terminal
+            .try_lock()
+            .is_none_or(|terminal| self.idle.done != Some(Self::history_key(&terminal)))
+    }
+
+    /// Compress this terminal's scrollback until `until`.
     ///
     /// Only the history outside the viewport is touched (what's on screen,
     /// and what's in view when scrolled back, stays as it is), a block at a
     /// time, newest first; and only when no one else has the terminal: the
     /// next look tries again.
-    pub fn compress_idle_scrollback(&mut self, until: std::time::Instant) -> bool {
+    pub fn compress_idle_scrollback(&mut self, until: std::time::Instant) -> Look {
         self.compress_while(|| std::time::Instant::now() < until)
     }
 
     /// [`Self::compress_idle_scrollback`] with `time_left` for the clock,
     /// asked between steps.
-    fn compress_while(&mut self, mut time_left: impl FnMut() -> bool) -> bool {
-        use rio_backend::crosswords::grid::Dimensions;
+    fn compress_while(&mut self, mut time_left: impl FnMut() -> bool) -> Look {
         // Not while someone has it (the reader parsing a flood, a frame).
         let Some(mut terminal) = self.terminal.try_lock() else {
-            return false;
+            return Look::Later;
         };
-        let rows = (terminal.grid.history_size(), terminal.grid.lines_evicted());
-        let key = HistoryKey {
-            rows: rows.0,
-            evicted: rows.1,
-            columns: terminal.grid.columns(),
-            display_offset: terminal.grid.display_offset(),
-            decodes: terminal.history_decodes(),
-        };
+        let key = Self::history_key(&terminal);
         if self.idle.done == Some(key) {
-            return false;
+            return Look::Done;
         }
         // The other terminals' looks took this one's time.
         if !time_left() {
-            return true;
+            return Look::Soon;
         }
         // Rows still arriving (a build, `tail -f`): a slice of work a look,
         // not a rush; the newest blocks go first, the oldest being the rows
         // about to be dropped from the history.
+        let rows = (key.rows, key.evicted);
         let flowing = self.idle.seen.replace(rows).is_some_and(|r| r != rows);
         loop {
             if !terminal.compress_history(Some(1)) {
                 self.idle.done = Some(key);
-                return false;
+                return Look::Done;
             }
             if !time_left() {
-                return !flowing;
+                return if flowing { Look::Later } else { Look::Soon };
             }
         }
     }
@@ -1365,6 +1389,11 @@ impl<T: EventListener + Clone + std::marker::Send + 'static> ContextManager<T> {
     }
 
     #[inline]
+    pub fn contexts(&self) -> &SmallVec<[ContextGrid<T>; DEFAULT_CONTEXT_CAPACITY]> {
+        &self.contexts
+    }
+
+    #[inline]
     pub fn current_grid_len(&self) -> usize {
         self.contexts[self.current_index].len()
     }
@@ -1878,12 +1907,12 @@ pub mod test {
     }
 
     /// A look with all the time it wants.
-    fn look(ctx: &mut Context<VoidListener>) -> bool {
+    fn look(ctx: &mut Context<VoidListener>) -> Look {
         ctx.compress_while(|| true)
     }
 
     /// A look the clock allows `steps` steps (one: time is up after it).
-    fn look_for(ctx: &mut Context<VoidListener>, steps: usize) -> bool {
+    fn look_for(ctx: &mut Context<VoidListener>, steps: usize) -> Look {
         let mut asked = 0;
         ctx.compress_while(|| {
             asked += 1;
@@ -1895,16 +1924,16 @@ pub mod test {
     fn a_terminals_history_is_compressed_and_left_alone_until_it_changes() {
         let mut ctx = idle_test_context();
         feed_lines(&ctx, 0, 3_000);
-        assert!(!look(&mut ctx));
+        assert_eq!(look(&mut ctx), Look::Done);
         let done = compressed(&ctx);
         assert!(done >= 2_000, "{done}");
         assert!(plain(&ctx) < 512);
         // Nothing new: not looked over again (no time needed either).
         assert!(ctx.idle.done.is_some());
-        assert!(!ctx.compress_while(|| false));
+        assert_eq!(ctx.compress_while(|| false), Look::Done);
         // Rows arriving: compressed too.
         feed_lines(&ctx, 3_000, 2_000);
-        assert!(!look(&mut ctx));
+        assert_eq!(look(&mut ctx), Look::Done);
         assert!(compressed(&ctx) > done);
         assert!(plain(&ctx) < 512);
     }
@@ -1916,12 +1945,12 @@ pub mod test {
         use rio_backend::crosswords::CrosswordsSize;
         let mut ctx = idle_test_context();
         feed_lines(&ctx, 0, 3_000);
-        assert!(!look(&mut ctx));
+        assert_eq!(look(&mut ctx), Look::Done);
         assert!(plain(&ctx) < 512);
         // A column resize decompresses it all to reflow (no rows arrive).
         ctx.terminal.lock().resize(CrosswordsSize::new(90, 40));
         assert!(plain(&ctx) > 2_000);
-        assert!(!look(&mut ctx));
+        assert_eq!(look(&mut ctx), Look::Done);
         // (What's left plain: the screen and pages the history shares.)
         assert!(plain(&ctx) < 1024, "{}", plain(&ctx));
         // Scrolled up, read, and back between two looks: what the frames
@@ -1940,7 +1969,7 @@ pub mod test {
             assert!(terminal.history_memory().decoded_bytes > 0);
         }
         ctx.terminal.lock().scroll_display(Scroll::Bottom);
-        assert!(!look(&mut ctx));
+        assert_eq!(look(&mut ctx), Look::Done);
         assert_eq!(ctx.terminal.lock().history_memory().decoded_bytes, 0);
     }
 
@@ -1953,7 +1982,7 @@ pub mod test {
         // Scrolled back by 2,000 lines: what's in view isn't touched, and
         // the history on both sides of it is compressed.
         ctx.terminal.lock().scroll_display(Scroll::Delta(2_000));
-        assert!(!look(&mut ctx));
+        assert_eq!(look(&mut ctx), Look::Done);
         assert!(plain(&ctx) < 1024, "{}", plain(&ctx));
         // Reading the viewport decodes nothing.
         let terminal = ctx.terminal.lock();
@@ -1972,13 +2001,13 @@ pub mod test {
     fn flowing_output_gets_a_few_steps_a_look() {
         let mut ctx = idle_test_context();
         feed_lines(&ctx, 0, 3_000);
-        assert!(!look(&mut ctx));
+        assert_eq!(look(&mut ctx), Look::Done);
         for round in 0..3 {
             // A whole history's worth between two looks.
             feed_lines(&ctx, 3_000 + round * 10_000, 10_000);
             // The look's time is up after one step: the rest waits for the
             // next regular look (no one is asked to come back soon).
-            assert!(!look_for(&mut ctx, 1), "round {round}");
+            assert_eq!(look_for(&mut ctx, 1), Look::Later, "round {round}");
             let left = plain(&ctx);
             assert!(
                 (10_000 - 2 * 256..10_000).contains(&left),
@@ -1986,8 +2015,8 @@ pub mod test {
             );
         }
         // Rows stop: the same short look says there's more to do now.
-        assert!(look_for(&mut ctx, 1));
-        assert!(!look(&mut ctx));
+        assert_eq!(look_for(&mut ctx, 1), Look::Soon);
+        assert_eq!(look(&mut ctx), Look::Done);
         // (What's left plain: the screen and pages the history shares.)
         assert!(plain(&ctx) < 1024, "{}", plain(&ctx));
     }

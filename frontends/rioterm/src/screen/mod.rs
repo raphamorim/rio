@@ -16,7 +16,7 @@ use crate::bindings::{
 };
 use crate::context;
 use crate::context::renderable::RenderableContent;
-use crate::context::{next_rich_text_id, process_open_url, ContextManager};
+use crate::context::{next_rich_text_id, process_open_url, ContextManager, Look};
 use crate::crosswords::{
     grid::{Dimensions, Scroll},
     pos::{Column, Pos, Side},
@@ -2512,18 +2512,29 @@ impl Screen<'_> {
     }
 
     /// Compress the scrollback of this window's terminals until `until`.
-    /// Returns whether one has more to do now.
-    pub fn compress_idle_scrollback(&mut self, until: std::time::Instant) -> bool {
+    /// Returns what's left to do.
+    pub fn compress_idle_scrollback(&mut self, until: std::time::Instant) -> Look {
+        let mut left = Look::Done;
         if !self.context_manager.config.scrollback_compression {
-            return false;
+            return left;
         }
-        let mut more = false;
         for context_grid in self.context_manager.contexts_mut() {
             for item in context_grid.contexts_mut().values_mut() {
-                more |= item.context_mut().compress_idle_scrollback(until);
+                left = left.max(item.context_mut().compress_idle_scrollback(until));
             }
         }
-        more
+        left
+    }
+
+    /// Whether a look at any of this window's terminals has something to do.
+    pub fn compression_pending(&self) -> bool {
+        self.context_manager.config.scrollback_compression
+            && self
+                .context_manager
+                .contexts()
+                .iter()
+                .flat_map(|context_grid| context_grid.contexts().values())
+                .any(|item| item.context().compression_pending())
     }
 
     /// Perform one tick of selection auto-scroll.
