@@ -2112,9 +2112,16 @@ fn a_quiet_terminal_has_its_history_compressed_by_the_reader() {
     let channel = machine.channel();
     let worker = machine.spawn();
 
-    // Nothing wakes the reader but this: the wait for quiet starts, and
-    // ends with the history compressed.
-    channel.send(Msg::Wake).unwrap();
+    // A resize wakes the reader: the wait for quiet starts, and ends with
+    // the history compressed.
+    channel
+        .send(Msg::Resize(crate::event::WindowSize {
+            rows: 10,
+            cols: 40,
+            width: 1,
+            height: 1,
+        }))
+        .unwrap();
     wait_for("the history is compressed", || {
         terminal.lock().history_memory().compressed_rows > 1_000
     });
@@ -2135,42 +2142,16 @@ fn a_terminal_that_did_not_ask_is_left_plain() {
     let channel = machine.channel();
     let worker = machine.spawn();
 
-    channel.send(Msg::Wake).unwrap();
+    channel
+        .send(Msg::Resize(crate::event::WindowSize {
+            rows: 10,
+            cols: 40,
+            width: 1,
+            height: 1,
+        }))
+        .unwrap();
     std::thread::sleep(QUIET_BEFORE_COMPRESSING * 4);
     assert_eq!(terminal.lock().history_memory().compressed_rows, 0);
-
-    channel.send(Msg::Shutdown).unwrap();
-    worker.join().unwrap();
-}
-
-#[test]
-fn scrolling_back_wakes_the_reader_to_drop_what_it_decoded() {
-    use crate::crosswords::grid::Scroll;
-    let machine = machine(Vec::new(), None);
-    let terminal = Arc::clone(&machine.terminal);
-    feed_history(&mut terminal.lock(), 1_500);
-    terminal.lock().set_compress_when_quiet(true);
-    let channel = machine.channel();
-    let worker = machine.spawn();
-    channel.send(Msg::Wake).unwrap();
-    wait_for("compressed", || {
-        terminal.lock().history_memory().plain_rows < 512
-    });
-
-    // Scroll to the top: reads decode what's shown, and the move itself
-    // wakes the reader.
-    {
-        let mut t = terminal.lock();
-        t.scroll_display(Scroll::Top);
-        let top = -(t.history_size() as i32);
-        let _ = t.grid[Line(top)][Column(0)].c();
-        assert!(t.history_memory().decoded_bytes > 0);
-    }
-    // Back at the bottom, the decoded copies go once it's quiet.
-    terminal.lock().scroll_display(Scroll::Bottom);
-    wait_for("the decoded copies are dropped", || {
-        terminal.lock().history_memory().decoded_bytes == 0
-    });
 
     channel.send(Msg::Shutdown).unwrap();
     worker.join().unwrap();

@@ -210,9 +210,6 @@ pub struct State {
     /// [`Machine::compress_quietly`]); armed by every wakeup, so it is
     /// reached once output (and everything else) has paused.
     quiet_deadline: Option<Instant>,
-    /// What the history was like when a compression pass last found
-    /// nothing left to do.
-    compressed: Option<crate::crosswords::HistoryKey>,
 }
 
 #[cfg(feature = "pty")]
@@ -270,19 +267,11 @@ where
         // Installed last: a terminal whose machine could not be made
         // keeps sending its replies to the owner as events.
         let reply_writes = writes.clone();
-        let wake_writes = writes.clone();
         let compress_when_quiet = {
             let mut terminal = terminal.lock();
             terminal.set_reply_sink(Some(crate::crosswords::ReplySink(Box::new(
                 move |reply: String| {
                     let _ = reply_writes.send(Msg::Input(Cow::Owned(reply.into_bytes())));
-                },
-            ))));
-            // Moving the viewport is no output: the reader is told, so
-            // what that leaves to compress is looked at once it's quiet.
-            terminal.set_viewport_wake(Some(crate::crosswords::ViewportWake(Box::new(
-                move || {
-                    let _ = wake_writes.send(Msg::Wake);
                 },
             ))));
             terminal.compress_when_quiet_flag()
@@ -455,7 +444,7 @@ where
             match msg {
                 // Bytes for the PTY are the writer's; this channel only
                 // ever carries what the writer passed on, so none come.
-                Msg::Input(_) | Msg::Reply(_) | Msg::Wake => (),
+                Msg::Input(_) | Msg::Reply(_) => (),
                 Msg::Resize(window_size) => {
                     let _ = self.pty.set_winsize(window_size.into());
                 }
@@ -644,12 +633,11 @@ where
     }
 
     /// The wait for quiet is over: compress the terminal's history, a step
-    /// of at most a millisecond, outside the viewport, oldest first. Only
+    /// of at most a millisecond, above the viewport. Only
     /// while no one else has the terminal (the next try is a few
     /// milliseconds on), and the pause between steps lets a frame or a
-    /// burst of output take it. Done when there's nothing left, until
-    /// something changes what there is (see `Crosswords::history_key`);
-    /// anything that wakes the reader starts the wait over.
+    /// burst of output take it. Done when there's nothing left, until the
+    /// next wakeup; anything that wakes the reader starts the wait over.
     fn compress_quietly(&mut self, state: &mut State) {
         state.quiet_deadline = None;
         if !self.compress_when_quiet.load(Ordering::Relaxed) {
@@ -659,14 +647,9 @@ where
             state.quiet_deadline = Some(Instant::now() + COMPRESS_PAUSE);
             return;
         };
-        let key = terminal.history_key();
-        if state.compressed == Some(key) {
-            return;
-        }
         let until = Instant::now() + COMPRESS_STEP;
         loop {
             if !terminal.compress_history(Some(1)) {
-                state.compressed = Some(key);
                 return;
             }
             if Instant::now() >= until {
@@ -867,9 +850,6 @@ where
                     }
                     Msg::Resize(size) => {
                         let _ = self.control.send(Msg::Resize(size));
-                    }
-                    Msg::Wake => {
-                        let _ = self.control.send(Msg::Wake);
                     }
                     Msg::Shutdown => {
                         stopping = true;

@@ -101,11 +101,6 @@ pub enum Msg {
     Shutdown,
 
     Resize(WindowSize),
-
-    /// Something other than the PTY's output changed what the terminal has
-    /// to compress (the viewport moved): the reader starts its wait for
-    /// quiet again. Nothing is written.
-    Wake,
 }
 
 #[derive(Debug, Eq, PartialEq)]
