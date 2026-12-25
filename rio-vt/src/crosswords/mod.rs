@@ -670,6 +670,9 @@ where
     /// both the `cap=grapheme` advertisement and the
     /// `reason=unsupported` reply follow it.
     glyph_grapheme_query: bool,
+    /// Most bytes of an unclaimed APC body to send to the owner. Zero, the
+    /// default, drops unclaimed APCs without buffering them.
+    apc_max_bytes: usize,
     /// Glyph Protocol payload formats accepted; see
     /// [`Self::set_glyph_formats`].
     glyph_formats: &'static [crate::ansi::glyph_protocol::GlyphFormat],
@@ -767,6 +770,7 @@ impl<U: EventListener> Crosswords<U> {
             focused: false,
             program_status_seen: false,
             glyph_grapheme_query: false,
+            apc_max_bytes: 0,
             glyph_formats: crate::ansi::glyph_protocol::GlyphFormat::ALL,
             command_started_at: None,
             modify_other_keys: 0,
@@ -797,6 +801,14 @@ impl<U: EventListener> Crosswords<U> {
     /// place.
     pub fn set_glyph_grapheme_query(&mut self, enabled: bool) {
         self.glyph_grapheme_query = enabled;
+    }
+
+    /// Opt in to unclaimed APC bodies as [`RioEvent::UnclaimedApc`]. `max`
+    /// caps each body; zero, the default, drops them. The listener MUST answer
+    /// or decline every event through the owner-query path, so replies behind
+    /// it keep their place.
+    pub fn set_apc_max_bytes(&mut self, max: usize) {
+        self.apc_max_bytes = max;
     }
 
     /// The Glyph Protocol payload formats this terminal accepts, for a
@@ -6803,6 +6815,23 @@ impl<U: EventListener> Handler for Crosswords<U> {
         );
     }
 
+    fn apc_max_bytes(&self) -> usize {
+        self.apc_max_bytes
+    }
+
+    fn apc(&mut self, data: &[u8], truncated: bool) {
+        // The owner answers or declines this like the other owner queries.
+        self.ui_query_sent();
+        self.event_proxy.send_event(
+            RioEvent::UnclaimedApc {
+                route_id: self.route_id,
+                data: data.to_vec(),
+                truncated,
+            },
+            self.window_id,
+        );
+    }
+
     #[inline]
     fn kitty_chunking_state_mut(
         &mut self,
@@ -7249,6 +7278,23 @@ mod tests {
             .collect()
     }
 
+    fn unclaimed_apcs(
+        events: &std::cell::RefCell<Vec<RioEvent>>,
+    ) -> Vec<(usize, Vec<u8>, bool)> {
+        events
+            .borrow()
+            .iter()
+            .filter_map(|e| match e {
+                RioEvent::UnclaimedApc {
+                    route_id,
+                    data,
+                    truncated,
+                } => Some((*route_id, data.clone(), *truncated)),
+                _ => None,
+            })
+            .collect()
+    }
+
     #[derive(Clone, Default)]
     struct ReplyRecorder(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
 
@@ -7543,6 +7589,51 @@ mod tests {
         assert!(events.borrow().is_empty(), "{:?}", events.borrow());
         #[cfg(feature = "graphics")]
         assert!(cw.glyph_registry.is_none());
+    }
+
+    #[test]
+    fn unclaimed_apc_is_dropped_until_the_host_opts_in() {
+        let (mut cw, events) = make_crosswords_with_events(3);
+        let mut parser = crate::performer::handler::Processor::default();
+        parser.advance(&mut cw, b"\x1b_99;payload\x1b\\");
+        assert!(unclaimed_apcs(&events).is_empty());
+        assert_eq!(cw.ui_queries_pending, 0);
+    }
+
+    #[test]
+    fn unclaimed_apc_reaches_the_host_and_reports_truncation() {
+        let (mut cw, events) = make_crosswords_with_events(3);
+        cw.set_apc_max_bytes(8);
+        let mut parser = crate::performer::handler::Processor::default();
+
+        parser.advance(&mut cw, b"\x1b_1234");
+        parser.advance(&mut cw, b"5678\x1b\\");
+        assert_eq!(cw.ui_queries_pending, 1);
+        cw.ui_query_answered();
+
+        parser.advance(&mut cw, b"\x1b_123456789\x07");
+        assert_eq!(cw.ui_queries_pending, 1);
+        cw.ui_query_answered();
+
+        assert_eq!(
+            unclaimed_apcs(&events),
+            vec![
+                (3, b"12345678".to_vec(), false),
+                (3, b"12345678".to_vec(), true),
+            ]
+        );
+        assert_eq!(cw.ui_queries_pending, 0);
+    }
+
+    #[test]
+    fn claimed_apc_does_not_reach_the_host() {
+        let (mut cw, events) = make_crosswords_with_events(3);
+        cw.set_apc_max_bytes(1024);
+        let mut parser = crate::performer::handler::Processor::default();
+        parser.advance(&mut cw, b"\x1b_25a1;s\x1b\\");
+        parser.advance(&mut cw, b"\x1b_Ga=t;AAAA\x1b\\");
+        assert!(unclaimed_apcs(&events).is_empty());
+        assert_eq!(cw.ui_queries_pending, 0);
     }
 
     #[test]
@@ -15837,6 +15928,7 @@ mod tests {
                     RioEvent::ClipboardLoad(..) => Some("clipboard"),
                     RioEvent::GlyphProtocolQuery { .. } => Some("glyph"),
                     RioEvent::GlyphProtocolGraphemeQuery { .. } => Some("grapheme"),
+                    RioEvent::UnclaimedApc { .. } => Some("apc"),
                     RioEvent::PtyWrite(..) => Some("reply"),
                     _ => None,
                 })
@@ -15916,6 +16008,17 @@ mod tests {
             queued.is_empty(),
             "the grapheme query fences the DA behind it"
         );
+        cw.ui_query_answered();
+        cw.ui_query_answered();
+
+        // And an unclaimed APC, whose protocol reply is the owner's.
+        cw.set_apc_max_bytes(1024);
+        queued.clear();
+        let before = kinds(&events).len();
+        parser.advance(&mut cw, b"\x1b_99;payload\x1b\\\x1b[c");
+        assert_eq!(kinds(&events)[before..], ["apc", "reply"]);
+        queued.extend(sunk.lock().unwrap().drain(..));
+        assert!(queued.is_empty(), "the APC fences the DA behind it");
         cw.ui_query_answered();
         cw.ui_query_answered();
 
