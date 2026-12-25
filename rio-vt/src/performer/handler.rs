@@ -135,6 +135,22 @@ pub trait Handler {
     /// Insert blank characters in current line starting from cursor.
     fn insert_blank(&mut self, _: usize) {}
 
+    /// DECIC: insert blank columns at the cursor column in every row of
+    /// the scrolling region.
+    fn insert_columns(&mut self, _: usize) {}
+
+    /// DECDC: delete columns at the cursor column in every row of the
+    /// scrolling region.
+    fn delete_columns(&mut self, _: usize) {}
+
+    /// DECBI: move the cursor left, or shift the scrolling region right
+    /// when the cursor is at the left margin.
+    fn back_index(&mut self) {}
+
+    /// DECFI: move the cursor right, or shift the scrolling region left
+    /// when the cursor is at the right margin.
+    fn forward_index(&mut self) {}
+
     /// Move cursor up `rows`.
     fn move_up(&mut self, _: usize) {}
 
@@ -168,8 +184,10 @@ pub trait Handler {
     /// Carriage return.
     fn carriage_return(&mut self) {}
 
-    /// Linefeed.
-    fn linefeed(&mut self) {}
+    /// IND, and the move every line feed starts with: the cursor one row
+    /// down, scrolling at the bottom of the scroll region, and a pending
+    /// wrap dropped.
+    fn index(&mut self) {}
 
     /// Ring the bell.
     ///
@@ -182,8 +200,9 @@ pub trait Handler {
     /// Substitute char under cursor.
     fn substitute(&mut self) {}
 
-    /// Newline.
-    fn newline(&mut self) {}
+    /// LF, VT or FF: [`Handler::index`], and a carriage return too in LNM
+    /// (mode 20). IND is `index` alone.
+    fn linefeed(&mut self) {}
 
     /// Set current position as a tabstop.
     fn set_horizontal_tabstop(&mut self) {}
@@ -272,6 +291,15 @@ pub trait Handler {
 
     /// DECSTBM - Set the terminal scrolling region.
     fn set_scrolling_region(&mut self, _top: usize, _bottom: Option<usize>) {}
+
+    /// Whether left and right margin mode (DECLRMM) is set, which makes
+    /// `CSI s` set the margins (DECSLRM) instead of saving the cursor.
+    fn left_right_margin_mode(&self) -> bool {
+        false
+    }
+
+    /// DECSLRM - Set the left and right margins (1-based, inclusive).
+    fn set_left_and_right_margins(&mut self, _left: usize, _right: Option<usize>) {}
 
     /// DECKPAM - Set keypad to applications mode (ESCape instead of digits).
     fn set_keypad_application_mode(&mut self) {}
@@ -1089,6 +1117,7 @@ impl<U: Handler> Perform for Performer<'_, U> {
             C0::HT => self.handler.put_tab(1),
             C0::BS => self.handler.backspace(),
             C0::CR => self.handler.carriage_return(),
+            // A line feed that returns the carriage too in LNM (mode 20).
             C0::LF | C0::VT | C0::FF => self.handler.linefeed(),
             C0::BEL => self.handler.bell(),
             C0::SUB => self.handler.substitute(),
@@ -1635,6 +1664,17 @@ impl<U: Handler> Perform for Performer<'_, U> {
             ('S', [b'?']) => {
                 handler.graphics_attribute(next_param_or(0), next_param_or(0))
             }
+            // DECSLRM while DECLRMM is set; otherwise SCOSC, whatever the
+            // parameters.
+            ('s', []) if handler.left_right_margin_mode() => {
+                let left = next_param_or(1) as usize;
+                let right = params_iter
+                    .next()
+                    .map(|param| param[0] as usize)
+                    .filter(|&param| param != 0);
+
+                handler.set_left_and_right_margins(left, right);
+            }
             ('s', []) => handler.save_cursor_position(),
             ('T', []) => handler.scroll_down(next_param_or(1) as usize),
             ('t', []) => match next_param_or(1) as usize {
@@ -1679,6 +1719,8 @@ impl<U: Handler> Perform for Performer<'_, U> {
             ('u', []) => handler.restore_cursor_position(),
             ('X', []) => handler.erase_chars(Column(next_param_or(1) as usize)),
             ('Z', []) => handler.move_backward_tabs(next_param_or(1)),
+            ('}', [b'\'']) => handler.insert_columns(next_param_or(1) as usize),
+            ('~', [b'\'']) => handler.delete_columns(next_param_or(1) as usize),
             _ => csi_unhandled!(),
         };
     }
@@ -1713,9 +1755,9 @@ impl<U: Handler> Perform for Performer<'_, U> {
             (b'B', intermediates) => {
                 configure_charset!(StandardCharset::Ascii, intermediates)
             }
-            (b'D', []) => self.handler.linefeed(),
+            (b'D', []) => self.handler.index(),
             (b'E', []) => {
-                self.handler.linefeed();
+                self.handler.index();
                 self.handler.carriage_return();
             }
             (b'H', []) => self.handler.set_horizontal_tabstop(),
@@ -1728,9 +1770,11 @@ impl<U: Handler> Perform for Performer<'_, U> {
                     intermediates
                 )
             }
+            (b'6', []) => self.handler.back_index(),
             (b'7', []) => self.handler.save_cursor_position(),
             (b'8', [b'#']) => self.handler.decaln(),
             (b'8', []) => self.handler.restore_cursor_position(),
+            (b'9', []) => self.handler.forward_index(),
             (b'=', []) => self.handler.set_keypad_application_mode(),
             (b'>', []) => self.handler.unset_keypad_application_mode(),
             // String terminator, do nothing (parser handles as string terminator).
@@ -2450,6 +2494,105 @@ mod tests {
                 self.sync_changes += 1;
             }
         }
+    }
+
+    /// Records the horizontal scrolling calls.
+    #[derive(Default)]
+    struct ColumnHandler {
+        calls: Vec<(&'static str, usize)>,
+    }
+
+    impl Handler for ColumnHandler {
+        fn insert_columns(&mut self, count: usize) {
+            self.calls.push(("decic", count));
+        }
+
+        fn delete_columns(&mut self, count: usize) {
+            self.calls.push(("decdc", count));
+        }
+
+        fn back_index(&mut self) {
+            self.calls.push(("decbi", 0));
+        }
+
+        fn forward_index(&mut self) {
+            self.calls.push(("decfi", 0));
+        }
+    }
+
+    #[test]
+    fn horizontal_scrolling_dispatch() {
+        let mut handler = ColumnHandler::default();
+        let mut processor = Processor::default();
+
+        processor.advance(&mut handler, b"\x1b['}\x1b[0'}\x1b[3'}");
+        processor.advance(&mut handler, b"\x1b['~\x1b[0'~\x1b[4'~");
+        processor.advance(&mut handler, b"\x1b6\x1b9");
+        assert_eq!(
+            handler.calls,
+            [
+                ("decic", 1),
+                ("decic", 1),
+                ("decic", 3),
+                ("decdc", 1),
+                ("decdc", 1),
+                ("decdc", 4),
+                ("decbi", 0),
+                ("decfi", 0),
+            ]
+        );
+
+        // Without the `'` intermediate these are other sequences.
+        handler.calls.clear();
+        processor.advance(&mut handler, b"\x1b[3}\x1b[3~\x1b[3 }\x1b[3 ~\x1b#6\x1b#9");
+        assert!(handler.calls.is_empty());
+    }
+
+    /// A line feed call the control characters make.
+    #[derive(Debug, PartialEq)]
+    enum Call {
+        Index,
+        Linefeed,
+        CarriageReturn,
+    }
+
+    /// Records which of the line feed calls the control characters make.
+    #[derive(Default)]
+    struct LineFeedHandler {
+        calls: Vec<Call>,
+    }
+
+    impl Handler for LineFeedHandler {
+        fn index(&mut self) {
+            self.calls.push(Call::Index);
+        }
+
+        fn linefeed(&mut self) {
+            self.calls.push(Call::Linefeed);
+        }
+
+        fn carriage_return(&mut self) {
+            self.calls.push(Call::CarriageReturn);
+        }
+    }
+
+    // LF, VT and FF are `linefeed` (an `index`, and a carriage return in
+    // LNM); IND is `index` alone, and NEL an `index` and a carriage return.
+    #[test]
+    fn lf_vt_and_ff_are_a_linefeed_and_ind_an_index() {
+        let mut handler = LineFeedHandler::default();
+        Processor::default().advance(&mut handler, b"\n\x0b\x0c\x1bD\x1bE");
+        assert_eq!(
+            handler.calls,
+            [
+                Call::Linefeed,
+                Call::Linefeed,
+                Call::Linefeed,
+                Call::Index,
+                Call::Index,
+                Call::CarriageReturn
+            ]
+        );
     }
 
     /// Captures Glyph Protocol replies, to observe `APC 2` dispatch.

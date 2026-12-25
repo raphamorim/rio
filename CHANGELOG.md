@@ -42,6 +42,11 @@
 
 ### rio-vt
 
+- Added left and right margins (DECLRMM and DECSLRM) for wrapping, cursor movement, editing and scrolling. Snapshots preserve both margins. ([#2199](https://github.com/raphamorim/rio/pull/2199))
+- Added horizontal scrolling and column editing with DECIC, DECDC, DECBI and DECFI. ([#2197](https://github.com/raphamorim/rio/pull/2197))
+- Line feeds clear pending wraps. In newline mode (LNM), LF, VT and FF also return the cursor to the start of the line, and the PTY writer expands lone CR to CRLF.
+- **Breaking change for embedders.** Rename `Handler::linefeed` to `index` for plain downward movement and `Handler::newline` to `linefeed` for LF, VT and FF.
+- Inserting or deleting lines clears pending wraps and moves the cursor to the first column or left margin. CHA and HPA now stay on the same row in origin mode.
 - `FormatOptions::snapshot()` and `Crosswords::snapshot_formatted()` export VT data for both screens, scrollback, soft wraps, hyperlinks, shell marks and terminal state. Images and the title stack are excluded. ([#2127](https://github.com/raphamorim/rio/pull/2127))
 - Use `with_palette(true)` to include OSC color changes or `FormatOptions::plain().with_scrollback(true)` for plain text with history. VT output now preserves combining marks.
 - `Crosswords::format_to` and `snapshot_to` stream to `io::Write`. Use a nonblocking sink because the terminal stays locked during writes. ([#2127](https://github.com/raphamorim/rio/pull/2127))
