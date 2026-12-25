@@ -3,7 +3,7 @@
 // which is licensed under Apache 2.0 license.
 
 use crate::crosswords::grid::marks::Marks;
-use crate::crosswords::grid::view::{column_index, MarksMut, RowMut, RowRef};
+use crate::crosswords::grid::view::{MarksMut, RowMut, RowRef};
 use crate::crosswords::grid::GridSquare;
 use crate::crosswords::Column;
 use core::cmp::min;
@@ -432,66 +432,185 @@ where
     header.or_has_styles(added.iter().any(GridSquare::carries_style));
 }
 
-macro_rules! header_bit {
-    ($($(#[$doc:meta])* $get:ident, $set:ident, $or:ident, $bit:ident;)*) => {
-        impl RowHeader {
-            $(
-                $(#[$doc])*
-                #[inline]
-                pub fn $get(self) -> bool {
-                    self.get(RowHeader::$bit)
-                }
-
-                #[inline]
-                pub fn $set(&mut self, on: bool) {
-                    self.set(RowHeader::$bit, on);
-                }
-
-                /// `|=`: sets it if `on`, never clears it.
-                #[inline]
-                pub fn $or(&mut self, on: bool) {
-                    if on {
-                        self.set(RowHeader::$bit, true);
-                    }
-                }
-            )*
-        }
-
-        impl<T> Row<T> {
-            $(
-                #[inline]
-                pub fn $get(&self) -> bool {
-                    self.header.$get()
-                }
-
-                #[inline]
-                pub fn $set(&mut self, on: bool) {
-                    self.header.$set(on);
-                }
-
-                /// `|=`: sets it if `on`, never clears it.
-                #[inline]
-                pub fn $or(&mut self, on: bool) {
-                    self.header.$or(on);
-                }
-            )*
-        }
-    };
-}
-
-header_bit! {
+impl RowHeader {
     /// Written since the renderer's snapshot last cleared it.
-    dirty, set_dirty, or_dirty, DIRTY;
+    #[inline]
+    pub fn dirty(self) -> bool {
+        self.get(RowHeader::DIRTY)
+    }
+
+    #[inline]
+    pub fn set_dirty(&mut self, on: bool) {
+        self.set(RowHeader::DIRTY, on);
+    }
+
+    /// `|=`: sets it if `on`, never clears it.
+    #[inline]
+    pub fn or_dirty(&mut self, on: bool) {
+        if on {
+            self.set(RowHeader::DIRTY, true);
+        }
+    }
+
     /// Some cell may carry an extras id (a hint without false negatives).
-    has_extras, set_has_extras, or_has_extras, HAS_EXTRAS;
+    #[inline]
+    pub fn has_extras(self) -> bool {
+        self.get(RowHeader::HAS_EXTRAS)
+    }
+
+    #[inline]
+    pub fn set_has_extras(&mut self, on: bool) {
+        self.set(RowHeader::HAS_EXTRAS, on);
+    }
+
+    /// `|=`: sets it if `on`, never clears it.
+    #[inline]
+    pub fn or_has_extras(&mut self, on: bool) {
+        if on {
+            self.set(RowHeader::HAS_EXTRAS, true);
+        }
+    }
+
     /// Some cell may carry a non-default style id (a hint without false
     /// negatives).
-    has_styles, set_has_styles, or_has_styles, HAS_STYLES;
+    #[inline]
+    pub fn has_styles(self) -> bool {
+        self.get(RowHeader::HAS_STYLES)
+    }
+
+    #[inline]
+    pub fn set_has_styles(&mut self, on: bool) {
+        self.set(RowHeader::HAS_STYLES, on);
+    }
+
+    /// `|=`: sets it if `on`, never clears it.
+    #[inline]
+    pub fn or_has_styles(&mut self, on: bool) {
+        if on {
+            self.set(RowHeader::HAS_STYLES, true);
+        }
+    }
+
     /// The last cell may be a non-default fill.
-    fill_tail, set_fill_tail, or_fill_tail, FILL_TAIL;
+    #[inline]
+    pub fn fill_tail(self) -> bool {
+        self.get(RowHeader::FILL_TAIL)
+    }
+
+    #[inline]
+    pub fn set_fill_tail(&mut self, on: bool) {
+        self.set(RowHeader::FILL_TAIL, on);
+    }
+
+    /// `|=`: sets it if `on`, never clears it.
+    #[inline]
+    pub fn or_fill_tail(&mut self, on: bool) {
+        if on {
+            self.set(RowHeader::FILL_TAIL, true);
+        }
+    }
+
     /// The storage keeps marks for some cell of the row (a hint without
     /// false negatives: the lookup is skipped without it).
-    has_marks, set_has_marks, or_has_marks, HAS_MARKS;
+    #[inline]
+    pub fn has_marks(self) -> bool {
+        self.get(RowHeader::HAS_MARKS)
+    }
+
+    #[inline]
+    pub fn set_has_marks(&mut self, on: bool) {
+        self.set(RowHeader::HAS_MARKS, on);
+    }
+
+    /// `|=`: sets it if `on`, never clears it.
+    #[inline]
+    pub fn or_has_marks(&mut self, on: bool) {
+        if on {
+            self.set(RowHeader::HAS_MARKS, true);
+        }
+    }
+}
+
+impl<T> Row<T> {
+    #[inline]
+    pub fn dirty(&self) -> bool {
+        self.header.dirty()
+    }
+
+    #[inline]
+    pub fn set_dirty(&mut self, on: bool) {
+        self.header.set_dirty(on);
+    }
+
+    /// `|=`: sets it if `on`, never clears it.
+    #[inline]
+    pub fn or_dirty(&mut self, on: bool) {
+        self.header.or_dirty(on);
+    }
+
+    #[inline]
+    pub fn has_extras(&self) -> bool {
+        self.header.has_extras()
+    }
+
+    #[inline]
+    pub fn set_has_extras(&mut self, on: bool) {
+        self.header.set_has_extras(on);
+    }
+
+    /// `|=`: sets it if `on`, never clears it.
+    #[inline]
+    pub fn or_has_extras(&mut self, on: bool) {
+        self.header.or_has_extras(on);
+    }
+
+    #[inline]
+    pub fn has_styles(&self) -> bool {
+        self.header.has_styles()
+    }
+
+    #[inline]
+    pub fn set_has_styles(&mut self, on: bool) {
+        self.header.set_has_styles(on);
+    }
+
+    /// `|=`: sets it if `on`, never clears it.
+    #[inline]
+    pub fn or_has_styles(&mut self, on: bool) {
+        self.header.or_has_styles(on);
+    }
+
+    #[inline]
+    pub fn fill_tail(&self) -> bool {
+        self.header.fill_tail()
+    }
+
+    #[inline]
+    pub fn set_fill_tail(&mut self, on: bool) {
+        self.header.set_fill_tail(on);
+    }
+
+    /// `|=`: sets it if `on`, never clears it.
+    #[inline]
+    pub fn or_fill_tail(&mut self, on: bool) {
+        self.header.or_fill_tail(on);
+    }
+
+    #[inline]
+    pub fn has_marks(&self) -> bool {
+        self.header.has_marks()
+    }
+
+    #[inline]
+    pub fn set_has_marks(&mut self, on: bool) {
+        self.header.set_has_marks(on);
+    }
+
+    /// `|=`: sets it if `on`, never clears it.
+    #[inline]
+    pub fn or_has_marks(&mut self, on: bool) {
+        self.header.or_has_marks(on);
+    }
 }
 
 #[allow(clippy::len_without_is_empty)]
@@ -763,6 +882,104 @@ impl<'a, T> IntoIterator for &'a mut Row<T> {
     }
 }
 
-column_index!(Row<T>, [T], self, self.inner, self.inner, |s, end| s
-    .as_mut()
-    .touch(end));
+impl<T> Index<Column> for Row<T> {
+    type Output = T;
+
+    #[inline]
+    fn index(&self, index: Column) -> &T {
+        &self.inner[index.0]
+    }
+}
+
+impl<T> IndexMut<Column> for Row<T> {
+    #[inline]
+    fn index_mut(&mut self, index: Column) -> &mut T {
+        self.as_mut().touch(Some(*index + 1));
+        &mut self.inner[index.0]
+    }
+}
+
+impl<T> Index<Range<Column>> for Row<T> {
+    type Output = [T];
+
+    #[inline]
+    fn index(&self, index: Range<Column>) -> &[T] {
+        &self.inner[(index.start.0)..(index.end.0)]
+    }
+}
+
+impl<T> IndexMut<Range<Column>> for Row<T> {
+    #[inline]
+    fn index_mut(&mut self, index: Range<Column>) -> &mut [T] {
+        self.as_mut().touch(Some(*index.end));
+        &mut self.inner[(index.start.0)..(index.end.0)]
+    }
+}
+
+impl<T> Index<RangeTo<Column>> for Row<T> {
+    type Output = [T];
+
+    #[inline]
+    fn index(&self, index: RangeTo<Column>) -> &[T] {
+        &self.inner[..(index.end.0)]
+    }
+}
+
+impl<T> IndexMut<RangeTo<Column>> for Row<T> {
+    #[inline]
+    fn index_mut(&mut self, index: RangeTo<Column>) -> &mut [T] {
+        self.as_mut().touch(Some(*index.end));
+        &mut self.inner[..(index.end.0)]
+    }
+}
+
+impl<T> Index<RangeFrom<Column>> for Row<T> {
+    type Output = [T];
+
+    #[inline]
+    fn index(&self, index: RangeFrom<Column>) -> &[T] {
+        &self.inner[(index.start.0)..]
+    }
+}
+
+impl<T> IndexMut<RangeFrom<Column>> for Row<T> {
+    #[inline]
+    fn index_mut(&mut self, index: RangeFrom<Column>) -> &mut [T] {
+        self.as_mut().touch(None);
+        &mut self.inner[(index.start.0)..]
+    }
+}
+
+impl<T> Index<RangeFull> for Row<T> {
+    type Output = [T];
+
+    #[inline]
+    fn index(&self, _: RangeFull) -> &[T] {
+        &self.inner[..]
+    }
+}
+
+impl<T> IndexMut<RangeFull> for Row<T> {
+    #[inline]
+    fn index_mut(&mut self, _: RangeFull) -> &mut [T] {
+        self.as_mut().touch(None);
+        &mut self.inner[..]
+    }
+}
+
+impl<T> Index<RangeToInclusive<Column>> for Row<T> {
+    type Output = [T];
+
+    #[inline]
+    fn index(&self, index: RangeToInclusive<Column>) -> &[T] {
+        &self.inner[..=(index.end.0)]
+    }
+}
+
+impl<T> IndexMut<RangeToInclusive<Column>> for Row<T> {
+    #[inline]
+    fn index_mut(&mut self, index: RangeToInclusive<Column>) -> &mut [T] {
+        self.as_mut().touch(Some(*index.end + 1));
+        &mut self.inner[..=(index.end.0)]
+    }
+}

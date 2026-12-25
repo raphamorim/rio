@@ -84,124 +84,102 @@ impl<'a, T> IntoIterator for &'a RowCells<T> {
     }
 }
 
-/// `Index` and `IndexMut` by columns over a type's cells, the writes
-/// doing `$touch` first (given the column range's end, exclusive, or
-/// `None` for all the cells).
-macro_rules! column_index {
-    ($ty:ty, [$($g:tt)*], $self_:ident, $cells:expr, $cells_mut:expr, $touch:expr) => {
-        impl<$($g)*> Index<Column> for $ty {
-            type Output = T;
-
-            #[inline]
-            fn index(&$self_, index: Column) -> &T {
-                &$cells[index.0]
-            }
-        }
-
-        impl<$($g)*> IndexMut<Column> for $ty {
-            #[inline]
-            fn index_mut(&mut $self_, index: Column) -> &mut T {
-                let touch: fn(&mut Self, Option<usize>) = $touch;
-                touch($self_, Some(*index + 1));
-                &mut $cells_mut[index.0]
-            }
-        }
-
-        impl<$($g)*> Index<Range<Column>> for $ty {
-            type Output = [T];
-
-            #[inline]
-            fn index(&$self_, index: Range<Column>) -> &[T] {
-                &$cells[(index.start.0)..(index.end.0)]
-            }
-        }
-
-        impl<$($g)*> IndexMut<Range<Column>> for $ty {
-            #[inline]
-            fn index_mut(&mut $self_, index: Range<Column>) -> &mut [T] {
-                let touch: fn(&mut Self, Option<usize>) = $touch;
-                touch($self_, Some(*index.end));
-                &mut $cells_mut[(index.start.0)..(index.end.0)]
-            }
-        }
-
-        impl<$($g)*> Index<RangeTo<Column>> for $ty {
-            type Output = [T];
-
-            #[inline]
-            fn index(&$self_, index: RangeTo<Column>) -> &[T] {
-                &$cells[..(index.end.0)]
-            }
-        }
-
-        impl<$($g)*> IndexMut<RangeTo<Column>> for $ty {
-            #[inline]
-            fn index_mut(&mut $self_, index: RangeTo<Column>) -> &mut [T] {
-                let touch: fn(&mut Self, Option<usize>) = $touch;
-                touch($self_, Some(*index.end));
-                &mut $cells_mut[..(index.end.0)]
-            }
-        }
-
-        impl<$($g)*> Index<RangeFrom<Column>> for $ty {
-            type Output = [T];
-
-            #[inline]
-            fn index(&$self_, index: RangeFrom<Column>) -> &[T] {
-                &$cells[(index.start.0)..]
-            }
-        }
-
-        impl<$($g)*> IndexMut<RangeFrom<Column>> for $ty {
-            #[inline]
-            fn index_mut(&mut $self_, index: RangeFrom<Column>) -> &mut [T] {
-                let touch: fn(&mut Self, Option<usize>) = $touch;
-                touch($self_, None);
-                &mut $cells_mut[(index.start.0)..]
-            }
-        }
-
-        impl<$($g)*> Index<RangeFull> for $ty {
-            type Output = [T];
-
-            #[inline]
-            fn index(&$self_, _: RangeFull) -> &[T] {
-                &$cells[..]
-            }
-        }
-
-        impl<$($g)*> IndexMut<RangeFull> for $ty {
-            #[inline]
-            fn index_mut(&mut $self_, _: RangeFull) -> &mut [T] {
-                let touch: fn(&mut Self, Option<usize>) = $touch;
-                touch($self_, None);
-                &mut $cells_mut[..]
-            }
-        }
-
-        impl<$($g)*> Index<RangeToInclusive<Column>> for $ty {
-            type Output = [T];
-
-            #[inline]
-            fn index(&$self_, index: RangeToInclusive<Column>) -> &[T] {
-                &$cells[..=(index.end.0)]
-            }
-        }
-
-        impl<$($g)*> IndexMut<RangeToInclusive<Column>> for $ty {
-            #[inline]
-            fn index_mut(&mut $self_, index: RangeToInclusive<Column>) -> &mut [T] {
-                let touch: fn(&mut Self, Option<usize>) = $touch;
-                touch($self_, Some(*index.end + 1));
-                &mut $cells_mut[..=(index.end.0)]
-            }
-        }
-    };
-}
-pub(crate) use column_index;
-
 // The cells alone: writes leave no trace in a header.
-column_index!(RowCells<T>, [T], self, self.0, self.0, |_, _| {});
+impl<T> Index<Column> for RowCells<T> {
+    type Output = T;
+
+    #[inline]
+    fn index(&self, index: Column) -> &T {
+        &self.0[index.0]
+    }
+}
+
+impl<T> IndexMut<Column> for RowCells<T> {
+    #[inline]
+    fn index_mut(&mut self, index: Column) -> &mut T {
+        &mut self.0[index.0]
+    }
+}
+
+impl<T> Index<Range<Column>> for RowCells<T> {
+    type Output = [T];
+
+    #[inline]
+    fn index(&self, index: Range<Column>) -> &[T] {
+        &self.0[(index.start.0)..(index.end.0)]
+    }
+}
+
+impl<T> IndexMut<Range<Column>> for RowCells<T> {
+    #[inline]
+    fn index_mut(&mut self, index: Range<Column>) -> &mut [T] {
+        &mut self.0[(index.start.0)..(index.end.0)]
+    }
+}
+
+impl<T> Index<RangeTo<Column>> for RowCells<T> {
+    type Output = [T];
+
+    #[inline]
+    fn index(&self, index: RangeTo<Column>) -> &[T] {
+        &self.0[..(index.end.0)]
+    }
+}
+
+impl<T> IndexMut<RangeTo<Column>> for RowCells<T> {
+    #[inline]
+    fn index_mut(&mut self, index: RangeTo<Column>) -> &mut [T] {
+        &mut self.0[..(index.end.0)]
+    }
+}
+
+impl<T> Index<RangeFrom<Column>> for RowCells<T> {
+    type Output = [T];
+
+    #[inline]
+    fn index(&self, index: RangeFrom<Column>) -> &[T] {
+        &self.0[(index.start.0)..]
+    }
+}
+
+impl<T> IndexMut<RangeFrom<Column>> for RowCells<T> {
+    #[inline]
+    fn index_mut(&mut self, index: RangeFrom<Column>) -> &mut [T] {
+        &mut self.0[(index.start.0)..]
+    }
+}
+
+impl<T> Index<RangeFull> for RowCells<T> {
+    type Output = [T];
+
+    #[inline]
+    fn index(&self, _: RangeFull) -> &[T] {
+        &self.0[..]
+    }
+}
+
+impl<T> IndexMut<RangeFull> for RowCells<T> {
+    #[inline]
+    fn index_mut(&mut self, _: RangeFull) -> &mut [T] {
+        &mut self.0[..]
+    }
+}
+
+impl<T> Index<RangeToInclusive<Column>> for RowCells<T> {
+    type Output = [T];
+
+    #[inline]
+    fn index(&self, index: RangeToInclusive<Column>) -> &[T] {
+        &self.0[..=(index.end.0)]
+    }
+}
+
+impl<T> IndexMut<RangeToInclusive<Column>> for RowCells<T> {
+    #[inline]
+    fn index_mut(&mut self, index: RangeToInclusive<Column>) -> &mut [T] {
+        &mut self.0[..=(index.end.0)]
+    }
+}
 
 /// A row for reading: its header (a copy), its cells and its marks.
 pub struct RowRef<'a, T> {
@@ -320,54 +298,59 @@ impl<'a, T> IntoIterator for RowRef<'a, T> {
     }
 }
 
-macro_rules! read_only_index {
-    ($ty:ty, [$($g:tt)*]) => {
-        impl<$($g)*> Index<Column> for $ty {
-            type Output = T;
-            #[inline]
-            fn index(&self, index: Column) -> &T {
-                &self.cells[index.0]
-            }
-        }
-        impl<$($g)*> Index<Range<Column>> for $ty {
-            type Output = [T];
-            #[inline]
-            fn index(&self, index: Range<Column>) -> &[T] {
-                &self.cells[(index.start.0)..(index.end.0)]
-            }
-        }
-        impl<$($g)*> Index<RangeTo<Column>> for $ty {
-            type Output = [T];
-            #[inline]
-            fn index(&self, index: RangeTo<Column>) -> &[T] {
-                &self.cells[..(index.end.0)]
-            }
-        }
-        impl<$($g)*> Index<RangeFrom<Column>> for $ty {
-            type Output = [T];
-            #[inline]
-            fn index(&self, index: RangeFrom<Column>) -> &[T] {
-                &self.cells[(index.start.0)..]
-            }
-        }
-        impl<$($g)*> Index<RangeFull> for $ty {
-            type Output = [T];
-            #[inline]
-            fn index(&self, _: RangeFull) -> &[T] {
-                &self.cells[..]
-            }
-        }
-        impl<$($g)*> Index<RangeToInclusive<Column>> for $ty {
-            type Output = [T];
-            #[inline]
-            fn index(&self, index: RangeToInclusive<Column>) -> &[T] {
-                &self.cells[..=(index.end.0)]
-            }
-        }
-    };
+impl<T> Index<Column> for RowRef<'_, T> {
+    type Output = T;
+
+    #[inline]
+    fn index(&self, index: Column) -> &T {
+        &self.cells[index.0]
+    }
 }
 
-read_only_index!(RowRef<'_, T>, [T]);
+impl<T> Index<Range<Column>> for RowRef<'_, T> {
+    type Output = [T];
+
+    #[inline]
+    fn index(&self, index: Range<Column>) -> &[T] {
+        &self.cells[(index.start.0)..(index.end.0)]
+    }
+}
+
+impl<T> Index<RangeTo<Column>> for RowRef<'_, T> {
+    type Output = [T];
+
+    #[inline]
+    fn index(&self, index: RangeTo<Column>) -> &[T] {
+        &self.cells[..(index.end.0)]
+    }
+}
+
+impl<T> Index<RangeFrom<Column>> for RowRef<'_, T> {
+    type Output = [T];
+
+    #[inline]
+    fn index(&self, index: RangeFrom<Column>) -> &[T] {
+        &self.cells[(index.start.0)..]
+    }
+}
+
+impl<T> Index<RangeFull> for RowRef<'_, T> {
+    type Output = [T];
+
+    #[inline]
+    fn index(&self, _: RangeFull) -> &[T] {
+        self.cells
+    }
+}
+
+impl<T> Index<RangeToInclusive<Column>> for RowRef<'_, T> {
+    type Output = [T];
+
+    #[inline]
+    fn index(&self, index: RangeToInclusive<Column>) -> &[T] {
+        &self.cells[..=(index.end.0)]
+    }
+}
 
 /// Where a [`RowMut`]'s marks are: with a [`Row`](super::row::Row) of its
 /// own, or in the storage's table, by the row's cells location (read only
@@ -666,11 +649,104 @@ impl<'a, T> IntoIterator for RowMut<'a, T> {
     }
 }
 
-column_index!(
-    RowMut<'_, T>,
-    [T],
-    self,
-    self.cells,
-    self.cells,
-    |s, end| s.touch(end)
-);
+impl<T> Index<Column> for RowMut<'_, T> {
+    type Output = T;
+
+    #[inline]
+    fn index(&self, index: Column) -> &T {
+        &self.cells[index.0]
+    }
+}
+
+impl<T> IndexMut<Column> for RowMut<'_, T> {
+    #[inline]
+    fn index_mut(&mut self, index: Column) -> &mut T {
+        self.touch(Some(*index + 1));
+        &mut self.cells[index.0]
+    }
+}
+
+impl<T> Index<Range<Column>> for RowMut<'_, T> {
+    type Output = [T];
+
+    #[inline]
+    fn index(&self, index: Range<Column>) -> &[T] {
+        &self.cells[(index.start.0)..(index.end.0)]
+    }
+}
+
+impl<T> IndexMut<Range<Column>> for RowMut<'_, T> {
+    #[inline]
+    fn index_mut(&mut self, index: Range<Column>) -> &mut [T] {
+        self.touch(Some(*index.end));
+        &mut self.cells[(index.start.0)..(index.end.0)]
+    }
+}
+
+impl<T> Index<RangeTo<Column>> for RowMut<'_, T> {
+    type Output = [T];
+
+    #[inline]
+    fn index(&self, index: RangeTo<Column>) -> &[T] {
+        &self.cells[..(index.end.0)]
+    }
+}
+
+impl<T> IndexMut<RangeTo<Column>> for RowMut<'_, T> {
+    #[inline]
+    fn index_mut(&mut self, index: RangeTo<Column>) -> &mut [T] {
+        self.touch(Some(*index.end));
+        &mut self.cells[..(index.end.0)]
+    }
+}
+
+impl<T> Index<RangeFrom<Column>> for RowMut<'_, T> {
+    type Output = [T];
+
+    #[inline]
+    fn index(&self, index: RangeFrom<Column>) -> &[T] {
+        &self.cells[(index.start.0)..]
+    }
+}
+
+impl<T> IndexMut<RangeFrom<Column>> for RowMut<'_, T> {
+    #[inline]
+    fn index_mut(&mut self, index: RangeFrom<Column>) -> &mut [T] {
+        self.touch(None);
+        &mut self.cells[(index.start.0)..]
+    }
+}
+
+impl<T> Index<RangeFull> for RowMut<'_, T> {
+    type Output = [T];
+
+    #[inline]
+    fn index(&self, _: RangeFull) -> &[T] {
+        &self.cells[..]
+    }
+}
+
+impl<T> IndexMut<RangeFull> for RowMut<'_, T> {
+    #[inline]
+    fn index_mut(&mut self, _: RangeFull) -> &mut [T] {
+        self.touch(None);
+        &mut self.cells[..]
+    }
+}
+
+impl<T> Index<RangeToInclusive<Column>> for RowMut<'_, T> {
+    type Output = [T];
+
+    #[inline]
+    fn index(&self, index: RangeToInclusive<Column>) -> &[T] {
+        &self.cells[..=(index.end.0)]
+    }
+}
+
+impl<T> IndexMut<RangeToInclusive<Column>> for RowMut<'_, T> {
+    #[inline]
+    fn index_mut(&mut self, index: RangeToInclusive<Column>) -> &mut [T] {
+        self.touch(Some(*index.end + 1));
+        &mut self.cells[..=(index.end.0)]
+    }
+}
