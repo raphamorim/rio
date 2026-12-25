@@ -1574,6 +1574,7 @@ impl<U: Handler> Perform for Performer<'_, U> {
                     0 => ClearMode::Below,
                     1 => ClearMode::Above,
                     2 => ClearMode::All,
+                    3 => ClearMode::Saved,
                     _ => {
                         csi_unhandled!();
                         return;
@@ -2692,7 +2693,7 @@ mod tests {
         processor.advance(
             &mut handler,
             b"\x1b[\"q\x1b[0\"q\x1b[1\"q\x1b[2\"q\x1b[3\"q\
-              \x1b[?J\x1b[?1J\x1b[?2J\x1b[?3J\
+              \x1b[?J\x1b[?1J\x1b[?2J\x1b[?3J\x1b[?4J\
               \x1b[?K\x1b[?1K\x1b[?2K\x1b[?3K\
               \x1b[2J\x1b[2K",
         );
@@ -2706,6 +2707,7 @@ mod tests {
                 EraseCall::Decsed(ClearMode::Below),
                 EraseCall::Decsed(ClearMode::Above),
                 EraseCall::Decsed(ClearMode::All),
+                EraseCall::Decsed(ClearMode::Saved),
                 EraseCall::Decsel(LineClearMode::Right),
                 EraseCall::Decsel(LineClearMode::Left),
                 EraseCall::Decsel(LineClearMode::All),

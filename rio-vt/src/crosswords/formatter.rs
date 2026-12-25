@@ -4337,13 +4337,20 @@ mod snapshot_tests {
                         && line + 1 < grid.screen_lines() as i32
                         && square.wrapline();
                     // A wide character's second half is erased or kept
-                    // with its first, whatever its own protection.
-                    let protected =
-                        if square.is_spacer() && col > 0 && row[col - 1].is_wide() {
-                            row[col - 1].is_protected()
-                        } else {
-                            square.is_protected()
-                        };
+                    // with its first, whatever its own protection. A
+                    // first half a shift made narrow gets its pair back in
+                    // a copy, which has the first half's protection.
+                    let protected = if square.is_spacer()
+                        && col > 0
+                        && (row[col - 1].is_wide()
+                            || crate::codepoint_width::codepoint_width(
+                                row[col - 1].c() as u32
+                            ) == Some(2))
+                    {
+                        row[col - 1].is_protected()
+                    } else {
+                        square.is_protected()
+                    };
                     out.push((
                         format!("{line},{col}"),
                         text,

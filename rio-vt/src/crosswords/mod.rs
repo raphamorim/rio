@@ -2428,29 +2428,34 @@ impl<U: EventListener> Crosswords<U> {
         right: usize,
         blank: crate::crosswords::square::Square,
     ) {
-        let protected = |row: &[crate::crosswords::square::Square], col: usize| {
-            if row[col].is_spacer() && col > 0 && row[col - 1].is_wide() {
-                row[col - 1].is_protected()
-            } else {
-                row[col].is_protected()
-            }
-        };
         let mut col = left;
         while col < right {
-            if protected(&self.grid[line][..], col) {
-                col += 1;
-                continue;
+            // The next run of unprotected cells, found with one look at
+            // the row.
+            let (start, end) = {
+                let cells = self.grid.row(line).cells();
+                // A spacer is protected with its character.
+                let protected = |col: usize| {
+                    if cells[col].is_spacer() && col > 0 && cells[col - 1].is_wide() {
+                        cells[col - 1].is_protected()
+                    } else {
+                        cells[col].is_protected()
+                    }
+                };
+                let start = (col..right).find(|&c| !protected(c)).unwrap_or(right);
+                let end = (start..right).find(|&c| protected(c)).unwrap_or(right);
+                (start, end)
+            };
+            if start == right {
+                return;
             }
-            let start = col;
-            while col < right && !protected(&self.grid[line][..], col) {
-                col += 1;
-            }
+            col = end;
             self.split_wide_seam(line, start, blank);
-            self.split_wide_seam(line, col, blank);
+            self.split_wide_seam(line, end, blank);
             let mut row = self.grid.row_mut(line);
             row.or_has_styles(blank.carries_style());
-            row.fill_cells(start, col, blank);
-            self.clip_atlas_placements(line.0, line.0 + 1, start, col);
+            row.fill_cells(start, end, blank);
+            self.clip_atlas_placements(line.0, line.0 + 1, start, end);
         }
     }
 
@@ -6178,6 +6183,11 @@ impl<U: EventListener> Handler for Crosswords<U> {
 
     #[inline]
     fn selective_clear_screen(&mut self, mode: ClearMode) {
+        // The saved lines hold no protection: ED 3 and DECSED 3 are one.
+        if mode == ClearMode::Saved {
+            self.clear_screen(mode);
+            return;
+        }
         self.grid.sync_template_style();
         let bg = self.grid.template_style().bg;
         let blank = self.grid.blank_with_bg(bg);
@@ -6193,7 +6203,7 @@ impl<U: EventListener> Handler for Crosswords<U> {
                 (cursor.row.0 + 1..screen_lines, Some(cursor.col.0), None)
             }
             ClearMode::All => (0..screen_lines, None, None),
-            ClearMode::Saved => return,
+            ClearMode::Saved => unreachable!(),
         };
         if let Some(left) = first {
             self.selective_erase_cells(cursor.row, left, columns, blank);
