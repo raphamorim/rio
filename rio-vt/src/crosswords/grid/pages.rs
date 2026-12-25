@@ -537,6 +537,7 @@ impl<T> Pages<T> {
     }
 
     /// The whole slot of the row at `loc` (`stride` cells), made live.
+    #[inline(always)]
     pub(crate) fn slot_mut(&mut self, loc: u32, len: usize) -> &mut [T] {
         let (p, slot) = Self::split(loc);
         if !matches!(self.pages[p].state, PageState::Live(_)) {

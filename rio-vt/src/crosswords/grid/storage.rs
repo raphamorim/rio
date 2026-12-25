@@ -1559,7 +1559,10 @@ impl<T: Clone + Default> Storage<T> {
         // held is written) than replaced (a row's width of fresh page is
         // cleared): the row that left stands for the lines coming.
         if old.loc() != NO_LOC && old.occ() * 2 <= self.pages.width() {
-            self.row_mut_discard(line).reset(template);
+            if self.pages.is_packed(old.loc()) {
+                self.discard_packed(index);
+            }
+            self.row_mut_at(index).reset(template);
             return;
         }
         self.forget();

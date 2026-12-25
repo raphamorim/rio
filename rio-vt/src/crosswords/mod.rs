@@ -5546,8 +5546,22 @@ impl<U: EventListener> Handler for Crosswords<U> {
 
         self.damage.damage_line(point.row.0 as usize);
 
-        self.split_wide_seam(point.row, left.0, blank);
-        self.split_wide_seam(point.row, right.0, blank);
+        // A seam needs a wide cell (or a leading spacer) at the first or last
+        // column or beside a boundary: one read of those cells rules out the
+        // common row (all narrow) before the seams are looked at one by one.
+        let seam = {
+            let cells = &self.grid[point.row];
+            let last = cells.len() - 1;
+            let not_narrow = |c: usize| !matches!(cells[Column(c)].wide(), Wide::Narrow);
+            not_narrow(0)
+                || not_narrow(last)
+                || not_narrow(left.0.saturating_sub(1).min(last))
+                || not_narrow(right.0.saturating_sub(1).min(last))
+        };
+        if seam {
+            self.split_wide_seam(point.row, left.0, blank);
+            self.split_wide_seam(point.row, right.0, blank);
+        }
         let mut row = self.grid.row_mut(point.row);
         row.or_has_styles(blank.carries_style());
         row.fill_cells(left.0, right.0, blank);
