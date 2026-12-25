@@ -1509,18 +1509,12 @@ impl<U: EventListener> Crosswords<U> {
         }
     }
 
-    /// Have the PTY's reader compress the history, outside the viewport, a
+    /// Have the PTY's reader compress the history, above the viewport, a
     /// block at a time, once nothing has woken it for a second (output, a
     /// resize). Off by default. It works while no one else has the
     /// terminal, so a frame or a flood is never waited for.
     pub fn set_compress_when_quiet(&mut self, on: bool) {
         self.compress_when_quiet.store(on, Ordering::Relaxed);
-    }
-
-    /// Whether [`set_compress_when_quiet`](Self::set_compress_when_quiet)
-    /// is on.
-    pub fn compresses_when_quiet(&self) -> bool {
-        self.compress_when_quiet.load(Ordering::Relaxed)
     }
 
     /// The flag behind [`set_compress_when_quiet`](Self::set_compress_when_quiet),

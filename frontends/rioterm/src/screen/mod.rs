@@ -583,7 +583,7 @@ impl Screen<'_> {
                 terminal.set_default_colors(colors);
                 // On or off: the reader looks at the flag the next time it's
                 // quiet (turning it on is noticed after the next output or
-                // scroll).
+                // resize).
                 terminal.set_compress_when_quiet(config.scrollback_compression);
             }
         }

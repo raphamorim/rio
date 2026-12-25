@@ -95,6 +95,7 @@ const COMPRESS_STEP: Duration = Duration::from_millis(1);
 /// after finding it in use, so frames and output get the lock.
 #[cfg(feature = "pty")]
 const COMPRESS_PAUSE: Duration = Duration::from_millis(10);
+
 /// Max bytes per read(2). Draining the whole tty queue in one giant
 /// read and then parking in poll serializes against the writer;
 /// reading in bounded chunks, with a parse between chunks, keeps the

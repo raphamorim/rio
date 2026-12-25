@@ -2125,7 +2125,7 @@ fn a_quiet_terminal_has_its_history_compressed_by_the_reader() {
     wait_for("the history is compressed", || {
         terminal.lock().history_memory().compressed_rows > 1_000
     });
-    // Compressed oldest first, then all of it: what's on the screen stays.
+    // All of it but the screen and the rows a page shares with it.
     wait_for("nothing is left plain but the edges", || {
         terminal.lock().history_memory().plain_rows < 512
     });
