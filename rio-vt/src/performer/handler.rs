@@ -2456,23 +2456,31 @@ mod tests {
         }
     }
 
+    /// A line feed call the control characters make.
+    #[derive(Debug, PartialEq)]
+    enum Call {
+        Index,
+        Linefeed,
+        CarriageReturn,
+    }
+
     /// Records which of the line feed calls the control characters make.
     #[derive(Default)]
     struct LineFeedHandler {
-        calls: Vec<&'static str>,
+        calls: Vec<Call>,
     }
 
     impl Handler for LineFeedHandler {
         fn index(&mut self) {
-            self.calls.push("index");
+            self.calls.push(Call::Index);
         }
 
         fn linefeed(&mut self) {
-            self.calls.push("linefeed");
+            self.calls.push(Call::Linefeed);
         }
 
         fn carriage_return(&mut self) {
-            self.calls.push("carriage_return");
+            self.calls.push(Call::CarriageReturn);
         }
     }
 
@@ -2485,12 +2493,12 @@ mod tests {
         assert_eq!(
             handler.calls,
             [
-                "linefeed",
-                "linefeed",
-                "linefeed",
-                "index",
-                "index",
-                "carriage_return"
+                Call::Linefeed,
+                Call::Linefeed,
+                Call::Linefeed,
+                Call::Index,
+                Call::Index,
+                Call::CarriageReturn
             ]
         );
     }
