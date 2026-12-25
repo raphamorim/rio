@@ -581,7 +581,7 @@ impl Grid<Square> {
                             Some(Wide::Spacer)
                         ) {
                             wrapped.remove(0);
-                            wrapped_marks.delete(0, 1);
+                            wrapped_marks.delete(0, 1, usize::MAX);
                         }
                     } else {
                         let mut spacer = Square::default();

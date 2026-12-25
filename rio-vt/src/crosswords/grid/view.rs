@@ -499,21 +499,36 @@ impl<'a, T> RowMut<'a, T> {
         });
     }
 
-    /// Delete `count` cells at `start`, filling the right edge with `blank`.
+    /// Delete `count` cells at `start`, shifting the cells before `end`
+    /// left and filling the gap this leaves before `end` with `blank`.
+    /// The cells from `end` on (a right margin) stay as they are.
     #[inline]
-    pub fn delete_cells(&mut self, start: usize, count: usize, blank: T)
+    pub fn delete_cells(&mut self, start: usize, end: usize, count: usize, blank: T)
     where
         T: Copy + Default + PartialEq + GridSquare,
     {
         let len = self.cells.len();
-        debug_assert!(start <= len);
+        debug_assert!(start <= end && end <= len);
+        if end < len {
+            let count = count.min(end - start);
+            self.cells.copy_within(start + count..end, start);
+            self.cells[end - count..end].fill(blank);
+            if let Some(marks) = self.marks_existing() {
+                marks.delete(start, count, end);
+            }
+            self.header.set_dirty(true);
+            // The cells from `end` on are untouched, so they are still
+            // the row's tail when they were before.
+            self.header.set_occ(max(self.header.occ(), end));
+            return;
+        }
         let count = count.min(len - start);
         let occ = self.header.occ();
         let tail_was_blank = occ == len || self.cells[occ] == blank;
         self.cells.copy_within(start + count..len, start);
         self.cells[len - count..].fill(blank);
         if let Some(marks) = self.marks_existing() {
-            marks.delete(start, count);
+            marks.delete(start, count, len);
         }
         self.header.set_dirty(true);
         if count > 0 {
@@ -533,14 +548,27 @@ impl<'a, T> RowMut<'a, T> {
         });
     }
 
-    /// Insert `count` copies of `blank` at `start`, dropping cells past the end.
+    /// Insert `count` copies of `blank` at `start`, dropping the cells
+    /// shifted to `end` or past it. The cells from `end` on (a right
+    /// margin) stay as they are.
     #[inline]
-    pub fn insert_cells(&mut self, start: usize, count: usize, blank: T)
+    pub fn insert_cells(&mut self, start: usize, end: usize, count: usize, blank: T)
     where
         T: Copy + PartialEq,
     {
         let len = self.cells.len();
-        debug_assert!(start <= len);
+        debug_assert!(start <= end && end <= len);
+        if end < len {
+            let count = count.min(end - start);
+            self.cells.copy_within(start..end - count, start + count);
+            self.cells[start..start + count].fill(blank);
+            if let Some(marks) = self.marks_existing() {
+                marks.insert(start, count, end);
+            }
+            self.header.set_dirty(true);
+            self.header.set_occ(max(self.header.occ(), end));
+            return;
+        }
         let count = count.min(len - start);
         let occ = self.header.occ();
         let tail_was_blank = occ < len && self.cells[occ] == blank;

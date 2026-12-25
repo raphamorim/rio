@@ -22,6 +22,22 @@ pub enum SemanticPrompt {
     PromptContinuation,
 }
 
+impl SemanticPrompt {
+    /// The mark of a row that holds cells of both: a prompt start wins
+    /// over a continuation, which wins over none. A wrong start only adds
+    /// a stop when jumping between prompts, but a wrong continuation
+    /// would skip a prompt.
+    #[inline]
+    pub fn combine(self, other: SemanticPrompt) -> SemanticPrompt {
+        use SemanticPrompt::*;
+        match (self, other) {
+            (Prompt, _) | (_, Prompt) => Prompt,
+            (PromptContinuation, _) | (_, PromptContinuation) => PromptContinuation,
+            _ => None,
+        }
+    }
+}
+
 bitflags::bitflags! {
     /// Rarely set per-row marks, packed into one byte.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -824,22 +840,26 @@ impl<T> Row<T> {
         self.as_mut().fill_cells(start, end, blank);
     }
 
-    /// Delete `count` cells at `start`, filling the right edge with `blank`.
+    /// Delete `count` cells at `start`, shifting the cells before `end`
+    /// left and filling the gap this leaves before `end` with `blank`.
+    /// The cells from `end` on (a right margin) stay as they are.
     #[inline]
-    pub fn delete_cells(&mut self, start: usize, count: usize, blank: T)
+    pub fn delete_cells(&mut self, start: usize, end: usize, count: usize, blank: T)
     where
         T: Copy + Default + PartialEq + GridSquare,
     {
-        self.as_mut().delete_cells(start, count, blank);
+        self.as_mut().delete_cells(start, end, count, blank);
     }
 
-    /// Insert `count` copies of `blank` at `start`, dropping cells past the end.
+    /// Insert `count` copies of `blank` at `start`, dropping the cells
+    /// shifted to `end` or past it. The cells from `end` on (a right
+    /// margin) stay as they are.
     #[inline]
-    pub fn insert_cells(&mut self, start: usize, count: usize, blank: T)
+    pub fn insert_cells(&mut self, start: usize, end: usize, count: usize, blank: T)
     where
         T: Copy + PartialEq,
     {
-        self.as_mut().insert_cells(start, count, blank);
+        self.as_mut().insert_cells(start, end, count, blank);
     }
 
     #[inline]
