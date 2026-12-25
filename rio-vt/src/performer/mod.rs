@@ -46,7 +46,7 @@ use std::sync::Arc;
 #[cfg(feature = "pty")]
 use std::thread::{Builder, JoinHandle};
 #[cfg(feature = "pty")]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Like `thread::spawn`, but with a `name` argument.
 #[cfg(feature = "pty")]
@@ -81,6 +81,21 @@ pub fn raise_io_thread_priority() {
 
 #[cfg(feature = "pty")]
 const READ_BUFFER_SIZE: usize = 0x10_0000;
+
+/// How long nothing may have woken the reader before it compresses the
+/// terminal's history (when the terminal asks for it).
+#[cfg(all(feature = "pty", not(test)))]
+const QUIET_BEFORE_COMPRESSING: Duration = Duration::from_secs(1);
+#[cfg(all(feature = "pty", test))]
+const QUIET_BEFORE_COMPRESSING: Duration = Duration::from_millis(50);
+/// How long the reader waits between two steps of compression, which make
+/// one block each and let go of the terminal in between.
+#[cfg(feature = "pty")]
+const COMPRESS_STEP_INTERVAL: Duration = Duration::from_millis(1);
+/// How long it waits to try again when someone else has the terminal.
+#[cfg(feature = "pty")]
+const COMPRESS_RETRY: Duration = Duration::from_millis(10);
+
 /// Max bytes per read(2). Draining the whole tty queue in one giant
 /// read and then parking in poll serializes against the writer;
 /// reading in bounded chunks, with a parse between chunks, keeps the
@@ -180,6 +195,9 @@ pub struct Machine<T: teletypewriter::EventedPty, U: EventListener> {
     event_proxy: U,
     window_id: WindowId,
     route_id: usize,
+    /// Whether to compress the terminal's history when it's quiet (the
+    /// terminal's setting, read without its lock).
+    compress_when_quiet: Arc<AtomicBool>,
 }
 
 #[cfg(feature = "pty")]
@@ -189,6 +207,10 @@ pub struct State {
     /// Deadline of the terminal's active synchronized update, refreshed
     /// whenever the terminal lock is held.
     sync_deadline: Option<Instant>,
+    /// When the reader next looks at compressing the history (see
+    /// [`Machine::compress_quietly`]); armed by every wakeup, so it is
+    /// reached once output (and everything else) has paused.
+    quiet_deadline: Option<Instant>,
 }
 
 #[cfg(feature = "pty")]
@@ -238,6 +260,7 @@ where
             pending: Vec::new(),
             written: 0,
             terminal: Arc::clone(&terminal),
+            linefeed_mode: terminal.lock().linefeed_mode_flag(),
         };
 
         // Replies the parser produces go to the writer thread the moment
@@ -246,13 +269,15 @@ where
         // Installed last: a terminal whose machine could not be made
         // keeps sending its replies to the owner as events.
         let reply_writes = writes.clone();
-        terminal
-            .lock()
-            .set_reply_sink(Some(crate::crosswords::ReplySink(Box::new(
+        let compress_when_quiet = {
+            let mut terminal = terminal.lock();
+            terminal.set_reply_sink(Some(crate::crosswords::ReplySink(Box::new(
                 move |reply: String| {
                     let _ = reply_writes.send(Msg::Input(Cow::Owned(reply.into_bytes())));
                 },
             ))));
+            terminal.compress_when_quiet_flag()
+        };
 
         Ok(Machine {
             receiver: PeekableReceiver::new(receiver),
@@ -266,6 +291,7 @@ where
             event_proxy,
             window_id,
             route_id,
+            compress_when_quiet,
         })
     }
 
@@ -520,8 +546,10 @@ where
 
         loop {
             // Wakeup the event loop when a synchronized update timeout was reached.
-            let timeout = state
-                .sync_deadline
+            let timeout = [state.sync_deadline, state.quiet_deadline]
+                .into_iter()
+                .flatten()
+                .min()
                 .map(|deadline| deadline.saturating_duration_since(Instant::now()));
 
             events.clear();
@@ -546,8 +574,17 @@ where
             }
 
             if events.is_empty() && self.receiver.peek().is_none() {
+                // Nothing woke the reader for the whole wait.
+                if state.quiet_deadline.is_some_and(|d| d <= Instant::now()) {
+                    self.compress_quietly(state);
+                }
                 continue;
             }
+            // Whatever it was, the wait for quiet starts again.
+            state.quiet_deadline = self
+                .compress_when_quiet
+                .load(Ordering::Relaxed)
+                .then(|| Instant::now() + QUIET_BEFORE_COMPRESSING);
 
             // Handle control messages, if there are any.
             if !self.drain_recv_channel() {
@@ -594,6 +631,26 @@ where
                     _ => (),
                 }
             }
+        }
+    }
+
+    /// The wait for quiet is over: a step of compression, one block of the
+    /// history outside the viewport, then the terminal is let go for a
+    /// millisecond, so a frame or a burst of output takes it between steps.
+    /// Only while no one else has it (the next try is a few milliseconds on).
+    /// Steps go on until `compress_history` has nothing left; anything that
+    /// wakes the reader starts the wait over.
+    fn compress_quietly(&mut self, state: &mut State) {
+        state.quiet_deadline = None;
+        if !self.compress_when_quiet.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(mut terminal) = self.terminal.try_lock_reader() else {
+            state.quiet_deadline = Some(Instant::now() + COMPRESS_RETRY);
+            return;
+        };
+        if terminal.compress_history(Some(1)) {
+            state.quiet_deadline = Some(Instant::now() + COMPRESS_STEP_INTERVAL);
         }
     }
 
@@ -718,6 +775,10 @@ struct Writer<W, U: EventListener> {
     pending: Vec<u8>,
     written: usize,
     terminal: Arc<TerminalLock<Crosswords<U>>>,
+    /// The terminal's LNM (mode 20), read without its lock: while set, a
+    /// carriage return is written as CR LF (xterm's Return key does that;
+    /// Ghostty does it for all it writes).
+    linefeed_mode: Arc<AtomicBool>,
 }
 
 #[cfg(feature = "pty")]
@@ -778,9 +839,9 @@ where
             let mut stopping = false;
             while let Some(msg) = self.inbox.recv() {
                 match msg {
-                    Msg::Input(bytes) => self.pending.extend_from_slice(&bytes),
+                    Msg::Input(bytes) => self.queue(&bytes),
                     Msg::Reply(answer) => {
-                        self.pending.extend_from_slice(&answer);
+                        self.queue(&answer);
                         // Queued ahead of any reply the reader produces
                         // from here on, so the terminal may hand the
                         // replies behind the query back to the reader.
@@ -828,6 +889,21 @@ where
                     PollOpt::level(),
                 )?;
                 armed = backlog;
+            }
+        }
+    }
+
+    /// Queue `bytes` for the PTY. In LNM a carriage return not already
+    /// followed by a line feed goes out as CR LF.
+    fn queue(&mut self, bytes: &[u8]) {
+        if !self.linefeed_mode.load(Ordering::Relaxed) || !bytes.contains(&b'\r') {
+            self.pending.extend_from_slice(bytes);
+            return;
+        }
+        for (i, &byte) in bytes.iter().enumerate() {
+            self.pending.push(byte);
+            if byte == b'\r' && bytes.get(i + 1) != Some(&b'\n') {
+                self.pending.push(b'\n');
             }
         }
     }

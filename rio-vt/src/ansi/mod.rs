@@ -48,7 +48,7 @@ impl From<CursorShape> for char {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum ClearMode {
     /// Clear below cursor.
     Below,
@@ -68,7 +68,7 @@ pub enum TabulationClearMode {
     All,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum LineClearMode {
     /// Clear right of cursor.
     Right,

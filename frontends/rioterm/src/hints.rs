@@ -325,7 +325,7 @@ impl HintState {
             text.push(cell.c());
             cols.push(Column(col));
             if cell.has_grapheme() {
-                for &mark in grid[line].marks.get(col) {
+                for &mark in grid.row(line).marks().get(col) {
                     text.push(mark);
                     cols.push(Column(col));
                 }

@@ -135,6 +135,22 @@ pub trait Handler {
     /// Insert blank characters in current line starting from cursor.
     fn insert_blank(&mut self, _: usize) {}
 
+    /// DECIC: insert blank columns at the cursor column in every row of
+    /// the scrolling region.
+    fn insert_columns(&mut self, _: usize) {}
+
+    /// DECDC: delete columns at the cursor column in every row of the
+    /// scrolling region.
+    fn delete_columns(&mut self, _: usize) {}
+
+    /// DECBI: move the cursor left, or shift the scrolling region right
+    /// when the cursor is at the left margin.
+    fn back_index(&mut self) {}
+
+    /// DECFI: move the cursor right, or shift the scrolling region left
+    /// when the cursor is at the right margin.
+    fn forward_index(&mut self) {}
+
     /// Move cursor up `rows`.
     fn move_up(&mut self, _: usize) {}
 
@@ -168,8 +184,10 @@ pub trait Handler {
     /// Carriage return.
     fn carriage_return(&mut self) {}
 
-    /// Linefeed.
-    fn linefeed(&mut self) {}
+    /// IND, and the move every line feed starts with: the cursor one row
+    /// down, scrolling at the bottom of the scroll region, and a pending
+    /// wrap dropped.
+    fn index(&mut self) {}
 
     /// Ring the bell.
     ///
@@ -182,8 +200,9 @@ pub trait Handler {
     /// Substitute char under cursor.
     fn substitute(&mut self) {}
 
-    /// Newline.
-    fn newline(&mut self) {}
+    /// LF, VT or FF: [`Handler::index`], and a carriage return too in LNM
+    /// (mode 20). IND is `index` alone.
+    fn linefeed(&mut self) {}
 
     /// Set current position as a tabstop.
     fn set_horizontal_tabstop(&mut self) {}
@@ -282,6 +301,15 @@ pub trait Handler {
 
     /// DECSTBM - Set the terminal scrolling region.
     fn set_scrolling_region(&mut self, _top: usize, _bottom: Option<usize>) {}
+
+    /// Whether left and right margin mode (DECLRMM) is set, which makes
+    /// `CSI s` set the margins (DECSLRM) instead of saving the cursor.
+    fn left_right_margin_mode(&self) -> bool {
+        false
+    }
+
+    /// DECSLRM - Set the left and right margins (1-based, inclusive).
+    fn set_left_and_right_margins(&mut self, _left: usize, _right: Option<usize>) {}
 
     /// DECKPAM - Set keypad to applications mode (ESCape instead of digits).
     fn set_keypad_application_mode(&mut self) {}
@@ -506,6 +534,32 @@ pub trait Handler {
         None
     }
 
+    /// The most bytes of an unclaimed APC body to keep for [`Handler::apc`].
+    /// Zero, the default, drops unclaimed APCs without buffering them.
+    ///
+    /// Read once per APC, when the body turns out to be unclaimed. A
+    /// larger body is cut at this length and reaches `apc` with
+    /// `truncated` set. The value is also capped at the terminal's own
+    /// limit for one APC (64 MiB).
+    fn apc_max_bytes(&self) -> usize {
+        0
+    }
+
+    /// An APC body no built-in protocol claimed, without the `ESC _`
+    /// introducer or the terminator. Only called when
+    /// [`Handler::apc_max_bytes`] is above zero.
+    ///
+    /// Programs that speak another APC protocol (tmux passthrough, iTerm2
+    /// inline images, ...) can pick it up here. Kitty graphics (a body
+    /// starting with `G`) and Glyph Protocol (`25a1;`) keep precedence, so
+    /// their bodies never reach this; any other body does, including one
+    /// that starts with `2` but not with `25a1;`. The body arrives whole,
+    /// however it was chunked on the wire, and an empty body is not
+    /// delivered. `truncated` says the body was longer than
+    /// `apc_max_bytes` and `data` is its first `apc_max_bytes` bytes. A
+    /// protocol that expects a reply writes it to the pty itself.
+    fn apc(&mut self, _data: &[u8], _truncated: bool) {}
+
     // Set SCP control.
     fn set_scp(&mut self, _char_path: ScpCharPath, _update_mode: ScpUpdateMode) {}
 }
@@ -559,6 +613,47 @@ struct ApcState {
     /// The sequence outgrew [`MAX_APC_BYTES`]: the rest is discarded
     /// and `apc_end` dispatches nothing.
     overflowed: bool,
+    /// What the body turned out to be, once its first bytes are in.
+    kind: ApcKind,
+    /// `Handler::apc_max_bytes`, read once when the body turned out to be
+    /// unclaimed. The buffer keeps two bytes more, for a terminator the
+    /// parser may leave on.
+    unclaimed_max: usize,
+    /// Bytes of an unclaimed body were dropped past `unclaimed_max + 2`.
+    cut: bool,
+}
+
+/// Which protocol an APC body belongs to, read off its first bytes.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum ApcKind {
+    /// Too few bytes yet to tell.
+    #[default]
+    Undecided,
+    /// Kitty graphics or Glyph Protocol: kept whole, up to `MAX_APC_BYTES`.
+    Claimed,
+    /// Neither: kept up to `Handler::apc_max_bytes`.
+    Unclaimed,
+    /// Unclaimed and the handler keeps none: the bytes are not stored.
+    Ignored,
+}
+
+impl ApcKind {
+    /// The protocol a body starting with `head` belongs to: `G` is kitty
+    /// graphics, `25a1;` is Glyph Protocol, anything else is unclaimed.
+    /// `None` while `head` could still become `25a1;`, unless the body
+    /// `ended`.
+    fn of(head: &[u8], ended: bool) -> Option<ApcKind> {
+        // The identifier `glyph_protocol::is_glyph_protocol` accepts.
+        const GLYPH_ID: &[u8] = b"25a1;";
+        let head = &head[..head.len().min(GLYPH_ID.len())];
+        if head.first() == Some(&b'G') || head == GLYPH_ID {
+            Some(ApcKind::Claimed)
+        } else if !ended && head.len() < GLYPH_ID.len() && GLYPH_ID.starts_with(head) {
+            None
+        } else {
+            Some(ApcKind::Unclaimed)
+        }
+    }
 }
 
 /// Longest APC sequence the terminal accumulates. The kitty protocol
@@ -704,10 +799,48 @@ impl<'a, H: Handler + 'a> Performer<'a, H> {
         Performer { state, handler }
     }
 
+    /// Settle which protocol the APC is from the bytes so far (`ended`:
+    /// there are no more). An unclaimed body asks the handler how much to
+    /// keep, once.
+    fn classify_apc(&mut self, ended: bool) {
+        let apc = &mut self.state.apc_state;
+        let Some(kind) = ApcKind::of(&apc.buffer, ended) else {
+            return;
+        };
+        apc.kind = kind;
+        if kind != ApcKind::Unclaimed {
+            return;
+        }
+        apc.unclaimed_max = self.handler.apc_max_bytes().min(MAX_APC_BYTES);
+        if apc.unclaimed_max == 0 {
+            apc.kind = ApcKind::Ignored;
+            apc.buffer = Vec::new();
+        } else if apc.buffer.len() > apc.unclaimed_max + 2 {
+            apc.buffer.truncate(apc.unclaimed_max + 2);
+            apc.cut = true;
+        }
+    }
+
+    /// Hand an unclaimed body to the handler, cut to the limit it set.
+    /// `data` borrows the state's buffer, so the handler comes in apart
+    /// from `self`.
+    fn dispatch_unclaimed_apc(handler: &mut H, apc: &ApcState, data: &[u8]) {
+        let max = apc.unclaimed_max;
+        if max == 0 {
+            return;
+        }
+        if data.len() > max {
+            handler.apc(&data[..max], true);
+        } else {
+            handler.apc(data, apc.cut);
+        }
+    }
+
     /// Process the accumulated APC buffer.
     ///
     /// This is called from apc_end() after we've accumulated all bytes of the APC sequence.
-    /// Currently handles Kitty graphics protocol APC sequences.
+    /// Kitty graphics and Glyph Protocol are handled here; the rest goes to
+    /// `Handler::apc`.
     fn process_apc_buffer(&mut self) {
         let buffer = &self.state.apc_state.buffer;
 
@@ -750,10 +883,11 @@ impl<'a, H: Handler + 'a> Performer<'a, H> {
                 let body = data.to_vec();
                 self.dispatch_glyph_protocol(&body);
             } else {
-                warn!(
-                    "[process_apc_buffer] Unknown APC 2 sequence: {}",
+                debug!(
+                    "[process_apc_buffer] Unclaimed APC 2 sequence: {}",
                     String::from_utf8_lossy(&data[..data.len().min(20)])
                 );
+                Self::dispatch_unclaimed_apc(self.handler, &self.state.apc_state, data);
             }
             return;
         }
@@ -857,11 +991,12 @@ impl<'a, H: Handler + 'a> Performer<'a, H> {
                 warn!("[process_apc_buffer] Failed to parse kitty graphics protocol");
             }
         } else {
-            // Unknown APC sequence
-            warn!(
-                "[process_apc_buffer] Unknown APC sequence: {}",
-                String::from_utf8_lossy(&buffer[..buffer.len().min(20)])
+            // Unclaimed APC sequence
+            debug!(
+                "[process_apc_buffer] Unclaimed APC sequence: {}",
+                String::from_utf8_lossy(&data[..data.len().min(20)])
             );
+            Self::dispatch_unclaimed_apc(self.handler, &self.state.apc_state, data);
         }
     }
 
@@ -992,6 +1127,7 @@ impl<U: Handler> Perform for Performer<'_, U> {
             C0::HT => self.handler.put_tab(1),
             C0::BS => self.handler.backspace(),
             C0::CR => self.handler.carriage_return(),
+            // A line feed that returns the carriage too in LNM (mode 20).
             C0::LF | C0::VT | C0::FF => self.handler.linefeed(),
             C0::BEL => self.handler.bell(),
             C0::SUB => self.handler.substitute(),
@@ -1580,6 +1716,17 @@ impl<U: Handler> Perform for Performer<'_, U> {
             ('S', [b'?']) => {
                 handler.graphics_attribute(next_param_or(0), next_param_or(0))
             }
+            // DECSLRM while DECLRMM is set; otherwise SCOSC, whatever the
+            // parameters.
+            ('s', []) if handler.left_right_margin_mode() => {
+                let left = next_param_or(1) as usize;
+                let right = params_iter
+                    .next()
+                    .map(|param| param[0] as usize)
+                    .filter(|&param| param != 0);
+
+                handler.set_left_and_right_margins(left, right);
+            }
             ('s', []) => handler.save_cursor_position(),
             ('T', []) => handler.scroll_down(next_param_or(1) as usize),
             ('t', []) => match next_param_or(1) as usize {
@@ -1624,6 +1771,8 @@ impl<U: Handler> Perform for Performer<'_, U> {
             ('u', []) => handler.restore_cursor_position(),
             ('X', []) => handler.erase_chars(Column(next_param_or(1) as usize)),
             ('Z', []) => handler.move_backward_tabs(next_param_or(1)),
+            ('}', [b'\'']) => handler.insert_columns(next_param_or(1) as usize),
+            ('~', [b'\'']) => handler.delete_columns(next_param_or(1) as usize),
             _ => csi_unhandled!(),
         };
     }
@@ -1658,9 +1807,9 @@ impl<U: Handler> Perform for Performer<'_, U> {
             (b'B', intermediates) => {
                 configure_charset!(StandardCharset::Ascii, intermediates)
             }
-            (b'D', []) => self.handler.linefeed(),
+            (b'D', []) => self.handler.index(),
             (b'E', []) => {
-                self.handler.linefeed();
+                self.handler.index();
                 self.handler.carriage_return();
             }
             (b'H', []) => self.handler.set_horizontal_tabstop(),
@@ -1673,9 +1822,11 @@ impl<U: Handler> Perform for Performer<'_, U> {
                     intermediates
                 )
             }
+            (b'6', []) => self.handler.back_index(),
             (b'7', []) => self.handler.save_cursor_position(),
             (b'8', [b'#']) => self.handler.decaln(),
             (b'8', []) => self.handler.restore_cursor_position(),
+            (b'9', []) => self.handler.forward_index(),
             (b'=', []) => self.handler.set_keypad_application_mode(),
             (b'>', []) => self.handler.unset_keypad_application_mode(),
             // String terminator, do nothing (parser handles as string terminator).
@@ -1695,6 +1846,9 @@ impl<U: Handler> Perform for Performer<'_, U> {
         let apc = &mut self.state.apc_state;
         super::clear_or_release(&mut apc.buffer, APC_RETAIN_BYTES);
         apc.overflowed = false;
+        apc.kind = ApcKind::Undecided;
+        apc.unclaimed_max = 0;
+        apc.cut = false;
         // Pre-allocate reasonable size for Kitty graphics chunks (typically 4KB)
         apc.buffer.reserve(4096);
     }
@@ -1709,7 +1863,14 @@ impl<U: Handler> Perform for Performer<'_, U> {
 
     fn apc_put_slice(&mut self, bytes: &[u8]) {
         let apc = &mut self.state.apc_state;
-        if apc.overflowed {
+        if apc.overflowed || apc.kind == ApcKind::Ignored {
+            return;
+        }
+        if apc.kind == ApcKind::Unclaimed {
+            let room = (apc.unclaimed_max + 2).saturating_sub(apc.buffer.len());
+            let keep = room.min(bytes.len());
+            apc.buffer.extend_from_slice(&bytes[..keep]);
+            apc.cut |= keep < bytes.len();
             return;
         }
         if apc.buffer.len() + bytes.len() > MAX_APC_BYTES {
@@ -1724,6 +1885,9 @@ impl<U: Handler> Perform for Performer<'_, U> {
             return;
         }
         apc.buffer.extend_from_slice(bytes);
+        if apc.kind == ApcKind::Undecided {
+            self.classify_apc(false);
+        }
     }
 
     /// Called when the APC sequence ends. Processes the accumulated APC data.
@@ -1740,6 +1904,11 @@ impl<U: Handler> Perform for Performer<'_, U> {
             "[apc_end] APC complete, accumulated {} bytes",
             self.state.apc_state.buffer.len()
         );
+
+        // A body that ended inside `25a1;` is unclaimed.
+        if self.state.apc_state.kind == ApcKind::Undecided {
+            self.classify_apc(true);
+        }
 
         // Process the accumulated buffer
         self.process_apc_buffer();
@@ -2379,31 +2548,140 @@ mod tests {
         }
     }
 
+    /// Records the horizontal scrolling calls.
+    #[derive(Default)]
+    struct ColumnHandler {
+        calls: Vec<(&'static str, usize)>,
+    }
+
+    impl Handler for ColumnHandler {
+        fn insert_columns(&mut self, count: usize) {
+            self.calls.push(("decic", count));
+        }
+
+        fn delete_columns(&mut self, count: usize) {
+            self.calls.push(("decdc", count));
+        }
+
+        fn back_index(&mut self) {
+            self.calls.push(("decbi", 0));
+        }
+
+        fn forward_index(&mut self) {
+            self.calls.push(("decfi", 0));
+        }
+    }
+
+    #[test]
+    fn horizontal_scrolling_dispatch() {
+        let mut handler = ColumnHandler::default();
+        let mut processor = Processor::default();
+
+        processor.advance(&mut handler, b"\x1b['}\x1b[0'}\x1b[3'}");
+        processor.advance(&mut handler, b"\x1b['~\x1b[0'~\x1b[4'~");
+        processor.advance(&mut handler, b"\x1b6\x1b9");
+        assert_eq!(
+            handler.calls,
+            [
+                ("decic", 1),
+                ("decic", 1),
+                ("decic", 3),
+                ("decdc", 1),
+                ("decdc", 1),
+                ("decdc", 4),
+                ("decbi", 0),
+                ("decfi", 0),
+            ]
+        );
+
+        // Without the `'` intermediate these are other sequences.
+        handler.calls.clear();
+        processor.advance(&mut handler, b"\x1b[3}\x1b[3~\x1b[3 }\x1b[3 ~\x1b#6\x1b#9");
+        assert!(handler.calls.is_empty());
+    }
+
+    /// A line feed call the control characters make.
+    #[derive(Debug, PartialEq)]
+    enum Call {
+        Index,
+        Linefeed,
+        CarriageReturn,
+    }
+
+    /// Records which of the line feed calls the control characters make.
+    #[derive(Default)]
+    struct LineFeedHandler {
+        calls: Vec<Call>,
+    }
+
+    impl Handler for LineFeedHandler {
+        fn index(&mut self) {
+            self.calls.push(Call::Index);
+        }
+
+        fn linefeed(&mut self) {
+            self.calls.push(Call::Linefeed);
+        }
+
+        fn carriage_return(&mut self) {
+            self.calls.push(Call::CarriageReturn);
+        }
+    }
+
+    // LF, VT and FF are `linefeed` (an `index`, and a carriage return in
+    // LNM); IND is `index` alone, and NEL an `index` and a carriage return.
+    #[test]
+    fn lf_vt_and_ff_are_a_linefeed_and_ind_an_index() {
+        let mut handler = LineFeedHandler::default();
+        Processor::default().advance(&mut handler, b"\n\x0b\x0c\x1bD\x1bE");
+        assert_eq!(
+            handler.calls,
+            [
+                Call::Linefeed,
+                Call::Linefeed,
+                Call::Linefeed,
+                Call::Index,
+                Call::Index,
+                Call::CarriageReturn
+            ]
+        );
+    }
+
+    /// One call the selective erase sequences make.
+    #[derive(Debug, PartialEq)]
+    enum EraseCall {
+        Protect(bool),
+        Decsel(LineClearMode),
+        Decsed(ClearMode),
+        El(LineClearMode),
+        Ed(ClearMode),
+    }
+
     /// Records the selective erase sequences (DECSCA, DECSED, DECSEL).
     #[derive(Default)]
     struct SelectiveEraseHandler {
-        calls: Vec<String>,
+        calls: Vec<EraseCall>,
     }
 
     impl Handler for SelectiveEraseHandler {
         fn set_character_protection(&mut self, protected: bool) {
-            self.calls.push(format!("protect {protected}"));
+            self.calls.push(EraseCall::Protect(protected));
         }
 
         fn selective_clear_line(&mut self, mode: LineClearMode) {
-            self.calls.push(format!("DECSEL {mode:?}"));
+            self.calls.push(EraseCall::Decsel(mode));
         }
 
         fn selective_clear_screen(&mut self, mode: ClearMode) {
-            self.calls.push(format!("DECSED {mode:?}"));
+            self.calls.push(EraseCall::Decsed(mode));
         }
 
         fn clear_line(&mut self, mode: LineClearMode) {
-            self.calls.push(format!("EL {mode:?}"));
+            self.calls.push(EraseCall::El(mode));
         }
 
         fn clear_screen(&mut self, mode: ClearMode) {
-            self.calls.push(format!("ED {mode:?}"));
+            self.calls.push(EraseCall::Ed(mode));
         }
     }
 
@@ -2421,18 +2699,18 @@ mod tests {
         assert_eq!(
             handler.calls,
             [
-                "protect false",
-                "protect false",
-                "protect true",
-                "protect false",
-                "DECSED Below",
-                "DECSED Above",
-                "DECSED All",
-                "DECSEL Right",
-                "DECSEL Left",
-                "DECSEL All",
-                "ED All",
-                "EL All",
+                EraseCall::Protect(false),
+                EraseCall::Protect(false),
+                EraseCall::Protect(true),
+                EraseCall::Protect(false),
+                EraseCall::Decsed(ClearMode::Below),
+                EraseCall::Decsed(ClearMode::Above),
+                EraseCall::Decsed(ClearMode::All),
+                EraseCall::Decsel(LineClearMode::Right),
+                EraseCall::Decsel(LineClearMode::Left),
+                EraseCall::Decsel(LineClearMode::All),
+                EraseCall::Ed(ClearMode::All),
+                EraseCall::El(LineClearMode::All),
             ]
         );
     }
@@ -2464,6 +2742,144 @@ mod tests {
         processor.advance(&mut handler, b"\x1b_25a1s\x1b\\");
         processor.advance(&mut handler, b"\x1b_2\x1b\\");
         assert_eq!(handler.replies.len(), 1);
+    }
+
+    /// Records the bodies of the APCs no built-in protocol claimed.
+    #[derive(Default)]
+    struct ApcHandler {
+        max: usize,
+        bodies: Vec<(Vec<u8>, bool)>,
+    }
+
+    impl Handler for ApcHandler {
+        fn apc_max_bytes(&self) -> usize {
+            self.max
+        }
+
+        fn apc(&mut self, data: &[u8], truncated: bool) {
+            self.bodies.push((data.to_vec(), truncated));
+        }
+    }
+
+    fn apc_bodies(handler: &ApcHandler) -> Vec<(&[u8], bool)> {
+        handler
+            .bodies
+            .iter()
+            .map(|(body, truncated)| (body.as_slice(), *truncated))
+            .collect()
+    }
+
+    #[test]
+    fn unclaimed_apc_reaches_handler() {
+        let mut handler = ApcHandler {
+            max: 1024,
+            ..Default::default()
+        };
+        let mut processor = Processor::default();
+
+        // No built-in protocol claims these bodies.
+        processor.advance(&mut handler, b"\x1b_99;payload\x1b\\");
+        // `APC 2` without the Glyph Protocol identifier is unclaimed too.
+        processor.advance(&mut handler, b"\x1b_25a2;s\x1b\\");
+        processor.advance(&mut handler, b"\x1b_2\x1b\\");
+        // A BEL terminator is not part of the body.
+        processor.advance(&mut handler, b"\x1b_tmux;data\x07");
+        // The body arrives whole when the input is split across writes,
+        // including inside the Glyph Protocol identifier.
+        processor.advance(&mut handler, b"\x1b_iTerm");
+        processor.advance(&mut handler, b"2;AAAA\x1b\\");
+        processor.advance(&mut handler, b"\x1b_25");
+        processor.advance(&mut handler, b"a1x;s\x1b\\");
+
+        assert_eq!(
+            apc_bodies(&handler),
+            vec![
+                (&b"99;payload"[..], false),
+                (&b"25a2;s"[..], false),
+                (&b"2"[..], false),
+                (&b"tmux;data"[..], false),
+                (&b"iTerm2;AAAA"[..], false),
+                (&b"25a1x;s"[..], false),
+            ]
+        );
+    }
+
+    #[test]
+    fn claimed_or_empty_apc_bodies_do_not_reach_handler() {
+        let mut handler = ApcHandler {
+            max: 1024,
+            ..Default::default()
+        };
+        let mut processor = Processor::default();
+
+        // Glyph Protocol and kitty graphics keep precedence.
+        processor.advance(&mut handler, b"\x1b_25a1;s\x1b\\");
+        processor.advance(&mut handler, b"\x1b_Ga=t;AAAA\x1b\\");
+        // An APC without a body is dropped before dispatch.
+        processor.advance(&mut handler, b"\x1b_\x1b\\");
+        assert!(handler.bodies.is_empty());
+    }
+
+    #[test]
+    fn unclaimed_apc_is_dropped_unless_the_handler_keeps_some() {
+        let mut handler = ApcHandler::default();
+        let mut processor = Processor::default();
+
+        processor.advance(&mut handler, b"\x1b_99;payload\x1b\\");
+        assert!(handler.bodies.is_empty());
+        // Nothing was buffered for it.
+        assert!(processor.state.apc_state.buffer.is_empty());
+        // A body too short to tell from Glyph Protocol is dropped at its end.
+        processor.advance(&mut handler, b"\x1b_2\x1b\\");
+        assert!(handler.bodies.is_empty());
+
+        // A large one is not stored either.
+        let mut big = b"\x1b_99;".to_vec();
+        big.resize(big.len() + 1024 * 1024, b'x');
+        big.extend_from_slice(b"\x1b\\");
+        processor.advance(&mut handler, &big);
+        assert!(handler.bodies.is_empty());
+        assert!(processor.state.apc_state.buffer.is_empty());
+    }
+
+    #[test]
+    fn unclaimed_apc_is_cut_at_the_handlers_limit() {
+        let mut handler = ApcHandler {
+            max: 8,
+            ..Default::default()
+        };
+        let mut processor = Processor::default();
+
+        // Exactly the limit is whole, with either terminator.
+        processor.advance(&mut handler, b"\x1b_12345678\x1b\\");
+        processor.advance(&mut handler, b"\x1b_12345678\x07");
+        // One byte over is cut and says so, whole or across writes.
+        processor.advance(&mut handler, b"\x1b_123456789\x1b\\");
+        processor.advance(&mut handler, b"\x1b_1234");
+        processor.advance(&mut handler, &[b'x'; 4096]);
+        processor.advance(&mut handler, b"\x1b\\");
+
+        assert_eq!(
+            apc_bodies(&handler),
+            vec![
+                (&b"12345678"[..], false),
+                (&b"12345678"[..], false),
+                (&b"12345678"[..], true),
+                (&b"1234xxxx"[..], true),
+            ]
+        );
+        assert!(processor.state.apc_state.buffer.len() <= 10);
+
+        // A body that ends inside `25a1;` is unclaimed and cut like any.
+        processor.advance(&mut handler, b"\x1b_25a1\x1b\\");
+        assert_eq!(apc_bodies(&handler).last(), Some(&(&b"25a1"[..], false)));
+        handler.max = 2;
+        processor.advance(&mut handler, b"\x1b_25a1\x1b\\");
+        assert_eq!(apc_bodies(&handler).last(), Some(&(&b"25"[..], true)));
+
+        // The next APC starts clean.
+        processor.advance(&mut handler, b"\x1b_ok\x1b\\");
+        assert_eq!(apc_bodies(&handler).last(), Some(&(&b"ok"[..], false)));
     }
 
     /// Captures kitty graphics replies and simulates an image store, so
