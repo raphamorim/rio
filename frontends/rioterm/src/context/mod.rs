@@ -612,7 +612,7 @@ impl<T: EventListener + Clone + std::marker::Send + 'static> ContextManager<T> {
             terminal.configure_charset(CharsetIndex::G0, StandardCharset::Ascii);
             terminal.set_active_charset(CharsetIndex::G0);
             terminal.carriage_return();
-            terminal.linefeed();
+            terminal.index();
             terminal.input_str("Process exited. Press any key to close the terminal.");
             for mode in [
                 NamedPrivateMode::ShowCursor,
