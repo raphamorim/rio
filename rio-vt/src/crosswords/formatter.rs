@@ -1031,7 +1031,7 @@ impl<U: EventListener> Crosswords<U> {
                     .is_some()
                     // A blank row's prompt mark and soft wrap are worth
                     // keeping too.
-                    || (opts.state && grid.hdr(Line(line)).semantic_prompt() != SemanticPrompt::None)
+                    || (opts.state && grid.header(Line(line)).semantic_prompt() != SemanticPrompt::None)
                     || (opts.unwrap
                         && line + 1 < rows
                         && grid[Line(line)][Column(cols - 1)].wrapline())
@@ -1076,7 +1076,7 @@ impl<U: EventListener> Crosswords<U> {
             // to wrap at the end of the last) would mark that one.
             out.p_kind = match mark {
                 SemanticPrompt::None => SemanticPrompt::None,
-                _ if wrapped => grid.hdr(Line(line - 1)).semantic_prompt(),
+                _ if wrapped => grid.header(Line(line - 1)).semantic_prompt(),
                 _ => mark,
             };
             if wrapped && end.is_none() {
@@ -1114,7 +1114,7 @@ impl<U: EventListener> Crosswords<U> {
                 if out.style.renders_on_blank() {
                     out.unstyled();
                 }
-                out.line_feed(grid.hdr(Line(line + 1)).semantic_prompt());
+                out.line_feed(grid.header(Line(line + 1)).semantic_prompt());
                 out.s.push_str("\r\n");
             }
         }
@@ -1142,7 +1142,7 @@ impl<U: EventListener> Crosswords<U> {
             let pair = line[col].is_spacer() && col > 0 && line[col - 1].is_wide();
             let at = if pair { col - 1 } else { col };
             let _ = write!(out.s, "\x1b[{to};{}H", at + 1);
-            out.p_kind = grid.hdr(Line(row)).semantic_prompt();
+            out.p_kind = grid.header(Line(row)).semantic_prompt();
             out.cell(grid, Pos::new(Line(row), Column(at)));
             out.unstyled();
         } else {
@@ -1299,7 +1299,7 @@ impl<U: EventListener> Crosswords<U> {
                 let at = (next_to, cursor.pos.col.0);
                 self.place_cursor(out, grid, at, offset, true);
                 if mv == "\n" {
-                    out.line_feed(grid.hdr(Line(row)).semantic_prompt());
+                    out.line_feed(grid.header(Line(row)).semantic_prompt());
                 }
                 out.s.push_str(mv);
             }
@@ -1489,7 +1489,7 @@ fn finish_semantic(out: &mut Out, grid: &Grid<Square>, running: bool) {
         return;
     }
     let want = grid.semantic;
-    out.p_kind = grid.hdr(grid.cursor.pos.row).semantic_prompt();
+    out.p_kind = grid.header(grid.cursor.pos.row).semantic_prompt();
     if want.content == SemanticContent::Output {
         if running {
             if !out.clock || out.content != SemanticContent::Output {
@@ -1814,7 +1814,7 @@ fn step_over(out: &mut Out, n: usize, wraps: bool, filled: bool) {
 /// at the end of the row above; how many columns its cursor moves.
 fn wrap_onto(out: &mut Out, grid: &Grid<Square>, line: i32) -> usize {
     let pos = Pos::new(Line(line), Column(0));
-    let mark = grid.hdr(pos.row).semantic_prompt();
+    let mark = grid.header(pos.row).semantic_prompt();
     let square = grid[pos];
     // A `P` before the wrap marks the row above: there it has none to set
     // prompt content with, so once the cell has wrapped the client, the
@@ -1846,10 +1846,10 @@ fn rewrap(out: &mut Out, grid: &Grid<Square>, mut row: i32) {
         && row + 1 < grid.screen_lines() as i32
         && grid[Line(row)][Column(cols - 1)].wrapline()
     {
-        let mark = grid.hdr(Line(row + 1)).semantic_prompt();
+        let mark = grid.header(Line(row + 1)).semantic_prompt();
         out.p_kind = match mark {
             SemanticPrompt::None => SemanticPrompt::None,
-            _ => grid.hdr(Line(row)).semantic_prompt(),
+            _ => grid.header(Line(row)).semantic_prompt(),
         };
         let cells = &grid[Line(row + 1)][..];
         let mut written = wrap_onto(out, grid, row + 1);
@@ -2311,7 +2311,7 @@ mod snapshot_tests {
             let grid = &self.term.grid;
             let top = -(grid.history_size() as i32);
             (top..grid.screen_lines() as i32)
-                .map(|line| grid.hdr(Line(line)).semantic_prompt())
+                .map(|line| grid.header(Line(line)).semantic_prompt())
                 .collect()
         }
 
@@ -2348,8 +2348,8 @@ mod snapshot_tests {
                         .collect();
                     (
                         cells,
-                        g.hdr(Line(line)).semantic_prompt(),
-                        g.hdr(Line(line)).command_start(),
+                        g.header(Line(line)).semantic_prompt(),
+                        g.header(Line(line)).command_start(),
                     )
                 }));
             }
@@ -4100,7 +4100,7 @@ mod snapshot_tests {
     /// `prompt_start_at_or_above` finds it.
     fn prompt_start(g: &Grid<Square>, line: i32) -> Option<i32> {
         let top = -(g.history_size() as i32);
-        let mark = |line: i32| g.hdr(Line(line)).semantic_prompt();
+        let mark = |line: i32| g.header(Line(line)).semantic_prompt();
         let mut line = line;
         while line >= top && mark(line) == SemanticPrompt::None {
             line -= 1;
@@ -4150,8 +4150,9 @@ mod snapshot_tests {
         }
         grids.into_iter().any(|g| {
             let top = -(g.history_size() as i32);
-            let unmarked =
-                |line: i32| g.hdr(Line(line)).semantic_prompt() == SemanticPrompt::None;
+            let unmarked = |line: i32| {
+                g.header(Line(line)).semantic_prompt() == SemanticPrompt::None
+            };
             let has = |line: i32, content: SemanticContent| {
                 g[Line(line)][..]
                     .iter()
@@ -4167,7 +4168,7 @@ mod snapshot_tests {
             // (Each screen's state is finished with that `C`.)
             if running {
                 let flagged = prompt_start(g, cursor.row.0)
-                    .is_none_or(|start| g.hdr(Line(start)).command_start());
+                    .is_none_or(|start| g.header(Line(start)).command_start());
                 let takes_mark = !unmarked(cursor.row.0)
                     && (cursor.col.0 == 0 || output_only(cursor.row.0));
                 if !flagged || takes_mark {
@@ -4182,7 +4183,7 @@ mod snapshot_tests {
                         && unmarked(line - 1)
                         && first.is_wide()
                         && first.semantic_content() == SemanticContent::Prompt)
-                    || (g.hdr(Line(line)).command_start()
+                    || (g.header(Line(line)).command_start()
                         && (output_only(line) || prompt_start(g, line) != Some(line)))
                     || {
                         let row = &g[Line(line)][..];

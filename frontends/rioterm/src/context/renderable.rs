@@ -440,7 +440,7 @@ mod pipeline_tests {
     }
 
     fn any_visible_row_dirty(term: &Crosswords<VoidListener>) -> bool {
-        visible_range(term).any(|y| term.grid.hdr(Line(y)).dirty())
+        visible_range(term).any(|y| term.grid.header(Line(y)).dirty())
     }
 
     /// The renderer's per-panel state: the real snapshot plus the

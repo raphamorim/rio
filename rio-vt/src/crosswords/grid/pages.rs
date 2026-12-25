@@ -5,7 +5,7 @@
 
 //! Pages: where the grid's cells live, like Ghostty's.
 //!
-//! A row is a header in the storage's ring ([`RowHdr`](super::row::RowHdr),
+//! A row is a header in the storage's ring ([`RowHeader`](super::row::RowHeader),
 //! eight bytes) and a slot of a page: [`PAGE_ROWS`] rows' cells, one width,
 //! in one mapping straight from the OS. Rows made one after another share
 //! pages and leave them together, so a page goes back to the OS (or to the

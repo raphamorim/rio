@@ -43,19 +43,19 @@ bitflags::bitflags! {
 /// `has_extras`, `has_styles` and `fill_tail` are hints that never have
 /// false negatives: sweeps and fast paths rely on them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RowHdr(u64);
+pub struct RowHeader(u64);
 
-impl Default for RowHdr {
+impl Default for RowHeader {
     /// Nothing set, no cells location.
     fn default() -> Self {
-        RowHdr((super::pages::NO_LOC as u64) << Self::LOC_SHIFT)
+        RowHeader((super::pages::NO_LOC as u64) << Self::LOC_SHIFT)
     }
 }
 
-impl RowHdr {
+impl RowHeader {
     /// A blank row: nothing written, dirty so its first snapshot happens.
-    pub(crate) const NEW: RowHdr =
-        RowHdr(Self::DIRTY | (super::pages::NO_LOC as u64) << Self::LOC_SHIFT);
+    pub(crate) const NEW: RowHeader =
+        RowHeader(Self::DIRTY | (super::pages::NO_LOC as u64) << Self::LOC_SHIFT);
 
     const OCC: u64 = 0xffff;
     const DIRTY: u64 = 1 << 16;
@@ -202,7 +202,7 @@ pub struct Row<T> {
     pub inner: Vec<T>,
 
     /// What else the row keeps: `occ`, the dirty bit, the hints and the
-    /// prompt mark ([`RowHdr`]; see the accessors below).
+    /// prompt mark ([`RowHeader`]; see the accessors below).
     ///
     /// `occ` is an upper bound on the cells that may differ from the row's
     /// tail: cells at and after it hold one `GridSquare::is_fill` value
@@ -223,7 +223,7 @@ pub struct Row<T> {
     /// `iter_mut` / `reset` / `append*` / `front_split_off`, read and
     /// cleared by the renderer's snapshot path so it copies only the rows
     /// that changed. A new row starts dirty, so its first snapshot happens.
-    pub(crate) hdr: RowHdr,
+    pub(crate) header: RowHeader,
     marks: Marks,
 }
 
@@ -280,12 +280,12 @@ impl<T: Clone + Default> Row<T> {
     pub fn copy_from_ref(&mut self, src: RowRef<'_, T>) {
         self.inner.clear();
         self.inner.extend_from_slice(src.cells);
-        self.hdr.set_occ(src.hdr.occ());
-        self.hdr.set_flags(src.hdr.flags());
-        self.hdr.set_has_extras(src.hdr.has_extras());
-        self.hdr.set_has_styles(src.hdr.has_styles());
-        self.hdr.set_prompt(src.hdr.prompt());
-        self.hdr.set_fill_tail(src.hdr.fill_tail());
+        self.header.set_occ(src.header.occ());
+        self.header.set_flags(src.header.flags());
+        self.header.set_has_extras(src.header.has_extras());
+        self.header.set_has_styles(src.header.has_styles());
+        self.header.set_prompt(src.header.prompt());
+        self.header.set_fill_tail(src.header.fill_tail());
         self.marks.copy_from(src.marks);
     }
 
@@ -293,7 +293,7 @@ impl<T: Clone + Default> Row<T> {
     pub fn from_ref(src: RowRef<'_, T>) -> Row<T> {
         let mut row = Row::default();
         row.copy_from_ref(src);
-        row.hdr.set_dirty(src.hdr.dirty());
+        row.header.set_dirty(src.header.dirty());
         row
     }
 
@@ -420,39 +420,39 @@ use super::view::ends_with_fill;
 /// What a row's header says after `added` went on the end of its cells
 /// (`cells` is the row's cells after that).
 #[inline]
-pub(super) fn after_append<T>(hdr: &mut RowHdr, cells: &[T], added: &[T])
+pub(super) fn after_append<T>(header: &mut RowHeader, cells: &[T], added: &[T])
 where
     T: Default + PartialEq + GridSquare,
 {
     if !added.is_empty() {
-        hdr.set_fill_tail(ends_with_fill(cells));
+        header.set_fill_tail(ends_with_fill(cells));
     }
-    hdr.set_occ(hdr.occ() + added.len());
-    hdr.set_dirty(true);
-    hdr.set_has_extras(true);
-    hdr.or_has_styles(added.iter().any(GridSquare::carries_style));
+    header.set_occ(header.occ() + added.len());
+    header.set_dirty(true);
+    header.set_has_extras(true);
+    header.or_has_styles(added.iter().any(GridSquare::carries_style));
 }
 
-macro_rules! hdr_bit {
+macro_rules! header_bit {
     ($($(#[$doc:meta])* $get:ident, $set:ident, $or:ident, $bit:ident;)*) => {
-        impl RowHdr {
+        impl RowHeader {
             $(
                 $(#[$doc])*
                 #[inline]
                 pub fn $get(self) -> bool {
-                    self.get(RowHdr::$bit)
+                    self.get(RowHeader::$bit)
                 }
 
                 #[inline]
                 pub fn $set(&mut self, on: bool) {
-                    self.set(RowHdr::$bit, on);
+                    self.set(RowHeader::$bit, on);
                 }
 
                 /// `|=`: sets it if `on`, never clears it.
                 #[inline]
                 pub fn $or(&mut self, on: bool) {
                     if on {
-                        self.set(RowHdr::$bit, true);
+                        self.set(RowHeader::$bit, true);
                     }
                 }
             )*
@@ -462,25 +462,25 @@ macro_rules! hdr_bit {
             $(
                 #[inline]
                 pub fn $get(&self) -> bool {
-                    self.hdr.$get()
+                    self.header.$get()
                 }
 
                 #[inline]
                 pub fn $set(&mut self, on: bool) {
-                    self.hdr.$set(on);
+                    self.header.$set(on);
                 }
 
                 /// `|=`: sets it if `on`, never clears it.
                 #[inline]
                 pub fn $or(&mut self, on: bool) {
-                    self.hdr.$or(on);
+                    self.header.$or(on);
                 }
             )*
         }
     };
 }
 
-hdr_bit! {
+header_bit! {
     /// Written since the renderer's snapshot last cleared it.
     dirty, set_dirty, or_dirty, DIRTY;
     /// Some cell may carry an extras id (a hint without false negatives).
@@ -502,7 +502,7 @@ impl<T> Row<T> {
     pub(crate) fn with_cells(inner: Vec<T>) -> Row<T> {
         Row {
             inner,
-            hdr: RowHdr::NEW,
+            header: RowHeader::NEW,
             marks: Marks::default(),
         }
     }
@@ -511,7 +511,7 @@ impl<T> Row<T> {
     #[inline]
     pub fn as_ref(&self) -> RowRef<'_, T> {
         RowRef {
-            hdr: self.hdr,
+            header: self.header,
             cells: &self.inner,
             marks: &self.marks,
         }
@@ -521,7 +521,7 @@ impl<T> Row<T> {
     #[inline]
     pub fn as_mut(&mut self) -> RowMut<'_, T> {
         RowMut {
-            hdr: &mut self.hdr,
+            header: &mut self.header,
             cells: &mut self.inner,
             marks: MarksMut::Row(&mut self.marks),
         }
@@ -530,12 +530,12 @@ impl<T> Row<T> {
     /// The OSC 133 prompt mark of the row.
     #[inline]
     pub fn semantic_prompt(&self) -> SemanticPrompt {
-        self.hdr.prompt()
+        self.header.prompt()
     }
 
     #[inline]
     pub fn set_semantic_prompt(&mut self, prompt: SemanticPrompt) {
-        self.hdr.set_prompt(prompt);
+        self.header.set_prompt(prompt);
     }
 
     /// The marks (combining characters) attached to cells of this row.
@@ -557,44 +557,44 @@ impl<T> Row<T> {
     /// The rarely set marks of the row.
     #[inline]
     pub fn flags(&self) -> RowFlags {
-        self.hdr.flags()
+        self.header.flags()
     }
 
     #[inline]
     pub fn set_flags(&mut self, flags: RowFlags) {
-        self.hdr.set_flags(flags);
+        self.header.set_flags(flags);
     }
 
     #[inline]
     pub fn remove_flags(&mut self, flags: RowFlags) {
-        self.hdr.set_flags(self.hdr.flags() - flags);
+        self.header.set_flags(self.header.flags() - flags);
     }
 
     #[inline]
     pub fn insert_flags(&mut self, flags: RowFlags) {
-        self.hdr.set_flags(self.hdr.flags() | flags);
+        self.header.set_flags(self.header.flags() | flags);
     }
 
     #[inline]
     pub fn kitty_virtual_placeholder(&self) -> bool {
-        self.hdr
+        self.header
             .flags()
             .contains(RowFlags::KITTY_VIRTUAL_PLACEHOLDER)
     }
 
     #[inline]
     pub fn command_start(&self) -> bool {
-        self.hdr.flags().contains(RowFlags::COMMAND_START)
+        self.header.flags().contains(RowFlags::COMMAND_START)
     }
 
     #[inline]
     pub(crate) fn occ(&self) -> usize {
-        self.hdr.occ()
+        self.header.occ()
     }
 
     #[inline]
     pub(crate) fn set_occ(&mut self, occ: usize) {
-        self.hdr.set_occ(occ);
+        self.header.set_occ(occ);
     }
 
     #[inline]
@@ -604,14 +604,14 @@ impl<T> Row<T> {
     {
         let has_styles = vec.iter().any(GridSquare::carries_style);
         let fill_tail = ends_with_fill(&vec);
-        let mut hdr = RowHdr::NEW;
-        hdr.set_occ(occ);
-        hdr.set(RowHdr::HAS_EXTRAS, true);
-        hdr.set(RowHdr::HAS_STYLES, has_styles);
-        hdr.set(RowHdr::FILL_TAIL, fill_tail);
+        let mut header = RowHeader::NEW;
+        header.set_occ(occ);
+        header.set(RowHeader::HAS_EXTRAS, true);
+        header.set(RowHeader::HAS_STYLES, has_styles);
+        header.set(RowHeader::FILL_TAIL, fill_tail);
         Row {
             inner: vec,
-            hdr,
+            header,
             marks: Marks::default(),
         }
     }
@@ -628,9 +628,9 @@ impl<T> Row<T> {
 
     #[inline]
     pub fn last_mut(&mut self) -> Option<&mut T> {
-        self.hdr.set_occ(self.inner.len());
-        self.hdr.set_fill_tail(true);
-        self.hdr.set_dirty(true);
+        self.header.set_occ(self.inner.len());
+        self.header.set_fill_tail(true);
+        self.header.set_dirty(true);
         self.inner.last_mut()
     }
 
@@ -677,7 +677,7 @@ impl<T> Row<T> {
     {
         let count = cells.len();
         self.inner.extend_from_slice(cells);
-        after_append(&mut self.hdr, &self.inner, cells);
+        after_append(&mut self.header, &self.inner, cells);
         let offset = self.inner.len() - count;
         self.marks.append_shifted(marks, offset);
     }

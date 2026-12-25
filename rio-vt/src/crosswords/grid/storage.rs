@@ -12,7 +12,7 @@ use std::sync::Arc;
 use super::compress::{self, Block, HistoryMemory, BLOCK_ROWS};
 use super::marks::{Marks, MarksTable, NO_MARKS};
 use super::pages::{PageState, Pages, Pool, INHERIT_DEPTH, INHERIT_MIN_PAGES, NO_LOC};
-use super::row::RowHdr;
+use super::row::RowHeader;
 use super::view::{MarksMut, RowCells, RowMut, RowRef};
 use super::{GridSquare, Row};
 use crate::crosswords::square::Square;
@@ -67,7 +67,7 @@ impl<T> std::fmt::Debug for RowMemo<T> {
 
 /// A ring buffer for optimizing indexing and rotation.
 ///
-/// The ring holds one [`RowHdr`] (eight bytes) per row; a row's cells are
+/// The ring holds one [`RowHeader`] (eight bytes) per row; a row's cells are
 /// a slot of one of the storage's [`Pages`], found by the header. The
 /// [`Storage::rotate`] and [`Storage::rotate_down`] functions are fast
 /// modular additions on the internal [`zero`] field, and swapping two
@@ -86,7 +86,7 @@ impl<T> std::fmt::Debug for RowMemo<T> {
 pub struct Storage<T> {
     /// The rows' headers, in ring order. A header without cells
     /// (`NO_LOC`) is headroom: a row only costs memory once it's used.
-    hdrs: Vec<RowHdr>,
+    headers: Vec<RowHeader>,
 
     /// Starting point for the storage of rows.
     ///
@@ -101,8 +101,8 @@ pub struct Storage<T> {
     /// Total number of lines currently active in the terminal (scrollback + visible)
     ///
     /// Shrinking this length allows reducing the number of lines in the scrollback buffer without
-    /// having to truncate the raw `hdrs` buffer.
-    /// As long as `len` is bigger than `hdrs`, it is also possible to grow the scrollback buffer
+    /// having to truncate the raw `headers` buffer.
+    /// As long as `len` is bigger than `headers`, it is also possible to grow the scrollback buffer
     /// without any additional insertions.
     len: usize,
 
@@ -124,8 +124,8 @@ impl<T: PartialEq> PartialEq for Storage<T> {
         // starts and how much headroom follows don't matter.
         self.len == other.len
             && (0..self.len).all(|p| {
-                let a = self.hdrs[(self.zero + p) % self.hdrs.len()];
-                let b = other.hdrs[(other.zero + p) % other.hdrs.len()];
+                let a = self.headers[(self.zero + p) % self.headers.len()];
+                let b = other.headers[(other.zero + p) % other.headers.len()];
                 self.cells_of(a) == other.cells_of(b)
             })
     }
@@ -151,12 +151,12 @@ impl<T> Storage<T> {
     {
         // Initialize visible lines; the scrollback buffer is initialized dynamically.
         let mut pages = Pages::new(columns, pool);
-        let hdrs = (0..visible_lines)
-            .map(|_| Self::hdr_at(pages.alloc()))
+        let headers = (0..visible_lines)
+            .map(|_| Self::header_at(pages.alloc()))
             .collect();
 
         Storage {
-            hdrs,
+            headers,
             zero: 0,
             visible_lines,
             len: visible_lines,
@@ -176,16 +176,16 @@ impl<T> Storage<T> {
 
     /// A blank row's header, on the cells at `loc`.
     #[inline]
-    fn hdr_at(loc: u32) -> RowHdr {
-        let mut hdr = RowHdr::NEW;
-        hdr.set_loc(loc);
-        hdr
+    fn header_at(loc: u32) -> RowHeader {
+        let mut header = RowHeader::NEW;
+        header.set_loc(loc);
+        header
     }
 
     /// The cells a header points at (none for headroom).
     #[inline]
-    fn cells_of(&self, hdr: RowHdr) -> &[T] {
-        match hdr.loc() {
+    fn cells_of(&self, header: RowHeader) -> &[T] {
+        match header.loc() {
             NO_LOC => &[],
             loc => self.pages.cells(loc),
         }
@@ -193,9 +193,9 @@ impl<T> Storage<T> {
 
     /// The marks a header points at.
     #[inline]
-    fn marks_of(&self, hdr: RowHdr) -> &Marks {
-        if hdr.has_marks() {
-            self.marks.get(hdr.loc()).unwrap_or(&NO_MARKS)
+    fn marks_of(&self, header: RowHeader) -> &Marks {
+        if header.has_marks() {
+            self.marks.get(header.loc()).unwrap_or(&NO_MARKS)
         } else {
             &NO_MARKS
         }
@@ -207,17 +207,17 @@ impl<T> Storage<T> {
         self.pages.width()
     }
 
-    /// Give up the cells of the row with header `hdr` (and its marks).
-    fn release(&mut self, hdr: RowHdr)
+    /// Give up the cells of the row with header `header` (and its marks).
+    fn release(&mut self, header: RowHeader)
     where
         T: Default,
     {
         self.forget();
-        let loc = hdr.loc();
+        let loc = header.loc();
         if loc == NO_LOC {
             return;
         }
-        if hdr.has_marks() {
+        if header.has_marks() {
             self.marks.remove(loc);
         }
         self.pages.free(loc);
@@ -238,7 +238,7 @@ impl<T> Storage<T> {
         // discards any spare rows, so the scrollback over-allocation that
         // `initialize` does would be pure waste here.
         let target = self.len + growage;
-        if target > self.hdrs.len() {
+        if target > self.headers.len() {
             self.refill_to(target);
         }
         let from = self.len;
@@ -274,7 +274,7 @@ impl<T> Storage<T> {
         self.len -= shrinkage;
 
         // Free memory.
-        if self.hdrs.len() > self.len + MAX_CACHE_SIZE {
+        if self.headers.len() > self.len + MAX_CACHE_SIZE {
             self.truncate();
         }
     }
@@ -289,12 +289,12 @@ impl<T> Storage<T> {
         self.forget();
         self.rezero();
 
-        if self.hdrs.len() <= self.len {
+        if self.headers.len() <= self.len {
             return;
         }
-        let gone = self.hdrs.split_off(self.len);
-        for hdr in gone {
-            self.release(hdr);
+        let gone = self.headers.split_off(self.len);
+        for header in gone {
+            self.release(header);
         }
     }
 
@@ -305,10 +305,10 @@ impl<T> Storage<T> {
         T: Clone + Default,
     {
         self.forget();
-        if self.len + additional_rows > self.hdrs.len() {
+        if self.len + additional_rows > self.headers.len() {
             // Keep the scrollback over-allocation headroom (amortizes the
             // per-line growth as content scrolls into history).
-            let realloc_size = self.hdrs.len() + max(additional_rows, MAX_CACHE_SIZE);
+            let realloc_size = self.headers.len() + max(additional_rows, MAX_CACHE_SIZE);
             self.refill_to(realloc_size);
         }
 
@@ -334,13 +334,13 @@ impl<T> Storage<T> {
     where
         T: Default,
     {
-        let n = self.hdrs.len();
+        let n = self.headers.len();
         for i in from..to {
             // `zero < n` and `i < n`: one wrap at most.
             let at = self.zero + i;
-            let hdr = &mut self.hdrs[if at >= n { at - n } else { at }];
-            if hdr.loc() == NO_LOC {
-                hdr.set_loc(self.pages.alloc());
+            let header = &mut self.headers[if at >= n { at - n } else { at }];
+            if header.loc() == NO_LOC {
+                header.set_loc(self.pages.alloc());
             }
         }
     }
@@ -368,16 +368,16 @@ impl<T> Storage<T> {
     #[inline]
     fn refill_to(&mut self, target: usize) {
         self.forget();
-        if self.hdrs.len() >= target {
+        if self.headers.len() >= target {
             return;
         }
-        let add = target - self.hdrs.len();
-        let rows = std::iter::repeat_n(RowHdr::NEW, add);
+        let add = target - self.headers.len();
+        let rows = std::iter::repeat_n(RowHeader::NEW, add);
 
         if self.zero == 0 {
-            self.hdrs.extend(rows);
+            self.headers.extend(rows);
         } else {
-            self.hdrs.splice(self.zero..self.zero, rows);
+            self.headers.splice(self.zero..self.zero, rows);
             self.zero += add;
         }
     }
@@ -401,9 +401,9 @@ impl<T> Storage<T> {
             return;
         }
         let mut idx = self.compute_index(start);
-        let len = self.hdrs.len();
+        let len = self.headers.len();
         for _ in 0..count {
-            self.hdrs[idx].set_dirty(true);
+            self.headers[idx].set_dirty(true);
             idx = if idx == 0 { len - 1 } else { idx - 1 };
         }
     }
@@ -412,14 +412,14 @@ impl<T> Storage<T> {
     /// without decoding it.
     #[inline]
     pub fn is_dirty(&self, line: Line) -> bool {
-        self.hdrs[self.compute_index(line)].dirty()
+        self.headers[self.compute_index(line)].dirty()
     }
 
     /// The OSC 133 mark of the row at `line`, read without decoding a
     /// compressed row (it keeps its mark).
     #[inline]
     pub fn semantic_prompt(&self, line: Line) -> super::row::SemanticPrompt {
-        self.hdrs[self.compute_index(line)].prompt()
+        self.headers[self.compute_index(line)].prompt()
     }
 
     /// Set the dirty bit of the row at `line`: a compressed row stays
@@ -427,25 +427,25 @@ impl<T> Storage<T> {
     #[inline]
     pub fn set_dirty(&mut self, line: Line, dirty: bool) {
         let index = self.compute_index(line);
-        self.hdrs[index].set_dirty(dirty);
+        self.headers[index].set_dirty(dirty);
     }
 
     /// Every stored row's header, in raw ring order (not logical line
     /// order): for whole-buffer predicates that don't depend on position.
     /// Nothing is decoded.
     #[inline]
-    pub(crate) fn hdrs(&self) -> impl ExactSizeIterator<Item = RowHdr> + '_ {
-        self.hdrs.iter().copied()
+    pub(crate) fn headers(&self) -> impl ExactSizeIterator<Item = RowHeader> + '_ {
+        self.headers.iter().copied()
     }
 
     /// Every stored row, in raw ring order (a compressed row's page is
     /// decoded as it is read).
     #[cfg(test)]
     pub(crate) fn rows(&self) -> impl ExactSizeIterator<Item = RowRef<'_, T>> + '_ {
-        self.hdrs.iter().map(|&hdr| RowRef {
-            hdr,
-            cells: self.cells_of(hdr),
-            marks: self.marks_of(hdr),
+        self.headers.iter().map(|&header| RowRef {
+            header,
+            cells: self.cells_of(header),
+            marks: self.marks_of(header),
         })
     }
 
@@ -455,16 +455,16 @@ impl<T> Storage<T> {
     /// out of.
     pub(crate) fn rows_where<'a>(
         &'a self,
-        mut wanted: impl FnMut(RowHdr) -> bool + 'a,
+        mut wanted: impl FnMut(RowHeader) -> bool + 'a,
     ) -> impl Iterator<Item = RowRef<'a, T>> + 'a {
-        self.hdrs
+        self.headers
             .iter()
             .copied()
-            .filter(move |&hdr| wanted(hdr))
-            .map(|hdr| RowRef {
-                hdr,
-                cells: self.cells_of(hdr),
-                marks: self.marks_of(hdr),
+            .filter(move |&header| wanted(header))
+            .map(|header| RowRef {
+                header,
+                cells: self.cells_of(header),
+                marks: self.marks_of(header),
             })
     }
 
@@ -474,18 +474,18 @@ impl<T> Storage<T> {
     /// decoded).
     pub(crate) fn walk_cells(
         &self,
-        mut row: impl FnMut(RowHdr, &[T]),
+        mut row: impl FnMut(RowHeader, &[T]),
         mut packed: impl FnMut(&Block<T>),
     ) {
         let mut seen = vec![false; self.pages.pages().len()];
-        for &hdr in &self.hdrs {
-            let loc = hdr.loc();
+        for &header in &self.headers {
+            let loc = header.loc();
             if loc == NO_LOC {
                 continue;
             }
             let p = Pages::<T>::page_of(loc);
             match &self.pages.pages()[p].state {
-                PageState::Live(_) => row(hdr, self.pages.cells(loc)),
+                PageState::Live(_) => row(header, self.pages.cells(loc)),
                 PageState::Packed(block) => {
                     if !mem::replace(&mut seen[p], true) {
                         packed(block);
@@ -504,38 +504,38 @@ impl<T> Storage<T> {
         &mut self,
         columns: usize,
         stride: usize,
-        mut fill: impl FnMut(RowHdr, &[T], &mut [T], Option<&mut Marks>) -> RowHdr,
+        mut fill: impl FnMut(RowHeader, &[T], &mut [T], Option<&mut Marks>) -> RowHeader,
     ) where
         T: Default,
     {
         self.forget();
         let mut pages = Pages::with_stride(columns, stride, self.pages.pool().clone());
         let mut marks: MarksTable = MarksTable::default();
-        for i in 0..self.hdrs.len() {
-            let hdr = self.hdrs[i];
-            let loc = hdr.loc();
+        for i in 0..self.headers.len() {
+            let header = self.headers[i];
+            let loc = header.loc();
             if loc == NO_LOC {
                 continue;
             }
             let new_loc = pages.alloc();
-            let mut row_marks = if hdr.has_marks() {
+            let mut row_marks = if header.has_marks() {
                 self.marks.remove(loc)
             } else {
                 None
             };
-            let mut hdr = fill(
-                hdr,
+            let mut header = fill(
+                header,
                 self.pages.cells(loc),
                 pages.cells_mut(new_loc),
                 row_marks.as_mut(),
             );
-            hdr.set_loc(new_loc);
+            header.set_loc(new_loc);
             if let Some(m) = row_marks.filter(|m| !m.is_empty()) {
                 marks.insert(new_loc, m);
             } else {
-                hdr.set_has_marks(false);
+                header.set_has_marks(false);
             }
-            self.hdrs[i] = hdr;
+            self.headers[i] = header;
         }
         self.pages = pages;
         self.marks = marks;
@@ -556,18 +556,18 @@ impl<T> Storage<T> {
             return;
         }
         if columns > self.pages.stride() {
-            self.rewidth(columns, columns + columns / 8, |hdr, old, new, _| {
+            self.rewidth(columns, columns + columns / 8, |header, old, new, _| {
                 new[..old.len()].clone_from_slice(old);
-                Self::grow_row(hdr, old.len(), new)
+                Self::grow_row(header, old.len(), new)
             });
             return;
         }
         self.pages.set_width(columns);
-        for i in 0..self.hdrs.len() {
-            let hdr = self.hdrs[i];
-            if hdr.loc() != NO_LOC {
-                let cells = self.pages.cells_mut(hdr.loc());
-                Self::grow_row(hdr, old, cells);
+        for i in 0..self.headers.len() {
+            let header = self.headers[i];
+            if header.loc() != NO_LOC {
+                let cells = self.pages.cells_mut(header.loc());
+                Self::grow_row(header, old, cells);
             }
         }
     }
@@ -575,17 +575,17 @@ impl<T> Storage<T> {
     /// Write the cells past `old` of a row grown: defaults, or the row's
     /// trailing fill repeated.
     #[inline]
-    fn grow_row(hdr: RowHdr, old: usize, cells: &mut [T]) -> RowHdr
+    fn grow_row(header: RowHeader, old: usize, cells: &mut [T]) -> RowHeader
     where
         T: Clone + Default + PartialEq + GridSquare,
     {
-        if hdr.fill_tail() && old > 0 && super::view::ends_with_fill(&cells[..old]) {
+        if header.fill_tail() && old > 0 && super::view::ends_with_fill(&cells[..old]) {
             let fill = cells[old - 1].clone();
             cells[old..].fill(fill);
         } else {
             cells[old..].fill_with(T::default);
         }
-        hdr
+        header
     }
 
     /// Truncate every stored row to `columns`. Used by the no-reflow column
@@ -602,19 +602,19 @@ impl<T> Storage<T> {
         if columns >= self.columns() {
             return;
         }
-        let shrunk = |mut hdr: RowHdr| {
-            hdr.or_fill_tail(hdr.occ() >= columns);
-            hdr.set_occ(std::cmp::min(hdr.occ(), columns));
-            hdr.set_dirty(true);
-            hdr
+        let shrunk = |mut header: RowHeader| {
+            header.or_fill_tail(header.occ() >= columns);
+            header.set_occ(std::cmp::min(header.occ(), columns));
+            header.set_dirty(true);
+            header
         };
         if columns * 2 < self.pages.stride() {
-            self.rewidth(columns, columns, |hdr, old, new, marks| {
+            self.rewidth(columns, columns, |header, old, new, marks| {
                 new.clone_from_slice(&old[..columns]);
                 if let Some(marks) = marks {
                     marks.truncate(columns);
                 }
-                shrunk(hdr)
+                shrunk(header)
             });
             return;
         }
@@ -623,14 +623,14 @@ impl<T> Storage<T> {
         // is as it should be after it: no cells, so nothing to cut); the few
         // rows with marks are visited after it.
         let mut any_marks = false;
-        for hdr in &mut self.hdrs {
-            any_marks |= hdr.has_marks();
-            *hdr = shrunk(*hdr);
+        for header in &mut self.headers {
+            any_marks |= header.has_marks();
+            *header = shrunk(*header);
         }
         if any_marks {
-            for hdr in &self.hdrs {
-                if hdr.has_marks() {
-                    if let Some(marks) = self.marks.get_mut(hdr.loc()) {
+            for header in &self.headers {
+                if header.has_marks() {
+                    if let Some(marks) = self.marks.get_mut(header.loc()) {
                         marks.truncate(columns);
                     }
                 }
@@ -644,7 +644,7 @@ impl<T> Storage<T> {
         self.forget();
         let a = self.compute_index(a);
         let b = self.compute_index(b);
-        self.hdrs.swap(a, b);
+        self.headers.swap(a, b);
     }
 
     /// Rotate the grid, moving all lines up/down in history.
@@ -653,11 +653,11 @@ impl<T> Storage<T> {
     where
         T: Default,
     {
-        debug_assert!(count.unsigned_abs() <= self.hdrs.len());
+        debug_assert!(count.unsigned_abs() <= self.headers.len());
 
         // A compare, not a remainder (`zero < len` and `|count| <= len`):
         // this runs for every line that scrolls.
-        let len = self.hdrs.len() as isize;
+        let len = self.headers.len() as isize;
         let mut zero = self.zero as isize + count;
         if zero < 0 {
             zero += len;
@@ -673,9 +673,9 @@ impl<T> Storage<T> {
     /// ([`Self::blank_line`]).
     #[inline]
     pub fn rotate_unfilled(&mut self, count: isize) {
-        debug_assert!(count.unsigned_abs() <= self.hdrs.len());
+        debug_assert!(count.unsigned_abs() <= self.headers.len());
 
-        let len = self.hdrs.len() as isize;
+        let len = self.headers.len() as isize;
         let mut zero = self.zero as isize + count;
         if zero < 0 {
             zero += len;
@@ -705,7 +705,7 @@ impl<T> Storage<T> {
         let columns = rows.first().map_or(self.columns(), Row::len);
         let mut pages = Pages::new(columns, self.pages.pool().clone());
         let mut marks = MarksTable::default();
-        let mut hdrs = Vec::with_capacity(rows.len());
+        let mut headers = Vec::with_capacity(rows.len());
         for row in rows {
             debug_assert_eq!(row.inner.len(), columns, "rows of one width");
             let loc = if row.inner.len() == columns {
@@ -716,18 +716,18 @@ impl<T> Storage<T> {
                 cells.resize_with(columns, T::default);
                 pages.alloc_copy(&cells)
             };
-            let mut hdr = row.hdr;
-            hdr.set_loc(loc);
+            let mut header = row.header;
+            header.set_loc(loc);
             let row_marks = row.marks().clone();
-            hdr.set_has_marks(!row_marks.is_empty());
+            header.set_has_marks(!row_marks.is_empty());
             if !row_marks.is_empty() {
                 marks.insert(loc, row_marks);
             }
-            hdrs.push(hdr);
+            headers.push(header);
         }
         pages.seal();
-        self.len = hdrs.len();
-        self.hdrs = hdrs;
+        self.len = headers.len();
+        self.headers = headers;
         self.pages = pages;
         self.marks = marks;
         self.zero = 0;
@@ -742,16 +742,16 @@ impl<T> Storage<T> {
         self.forget();
         self.truncate();
 
-        let hdrs = mem::take(&mut self.hdrs);
+        let headers = mem::take(&mut self.headers);
         let mut marks = mem::take(&mut self.marks);
-        let rows = hdrs
+        let rows = headers
             .iter()
-            .map(|&hdr| {
-                let mut row = Row::with_cells(self.cells_of(hdr).to_vec());
-                row.hdr = hdr;
-                row.hdr.set_loc(NO_LOC);
-                if hdr.has_marks() {
-                    row.set_marks(marks.remove(hdr.loc()).unwrap_or_default());
+            .map(|&header| {
+                let mut row = Row::with_cells(self.cells_of(header).to_vec());
+                row.header = header;
+                row.header.set_loc(NO_LOC);
+                if header.has_marks() {
+                    row.set_marks(marks.remove(header.loc()).unwrap_or_default());
                 }
                 row
             })
@@ -774,10 +774,10 @@ impl<T> Storage<T> {
 
         // Use if/else instead of remainder here to improve performance.
         //
-        // Requires `zeroed` to be smaller than `self.hdrs.len() * 2`,
-        // but both `self.zero` and `requested` are always smaller than `self.hdrs.len()`.
-        if zeroed >= self.hdrs.len() {
-            zeroed - self.hdrs.len()
+        // Requires `zeroed` to be smaller than `self.headers.len() * 2`,
+        // but both `self.zero` and `requested` are always smaller than `self.headers.len()`.
+        if zeroed >= self.headers.len() {
+            zeroed - self.headers.len()
         } else {
             zeroed
         }
@@ -791,7 +791,7 @@ impl<T> Storage<T> {
             return;
         }
 
-        self.hdrs.rotate_left(self.zero);
+        self.headers.rotate_left(self.zero);
         self.zero = 0;
     }
 }
@@ -807,15 +807,15 @@ pub(crate) struct Slotted<T> {
     /// reflow runs, so it's found once: every edit of the newest row would
     /// otherwise look its page up again).
     cells: *mut T,
-    hdr: RowHdr,
+    header: RowHeader,
     len: usize,
     marks: Marks,
 }
 
 impl<T> Slotted<T> {
     /// What the header says (prompt mark, flags).
-    pub(crate) fn hdr_mut(&mut self) -> &mut RowHdr {
-        &mut self.hdr
+    pub(crate) fn header_mut(&mut self) -> &mut RowHeader {
+        &mut self.header
     }
 }
 
@@ -827,18 +827,18 @@ pub(crate) struct TailMut<'a, T> {
 }
 
 impl<T> Deref for TailMut<'_, T> {
-    type Target = RowHdr;
+    type Target = RowHeader;
 
     #[inline]
-    fn deref(&self) -> &RowHdr {
-        &self.row.hdr
+    fn deref(&self) -> &RowHeader {
+        &self.row.header
     }
 }
 
 impl<T> DerefMut for TailMut<'_, T> {
     #[inline]
-    fn deref_mut(&mut self) -> &mut RowHdr {
-        &mut self.row.hdr
+    fn deref_mut(&mut self) -> &mut RowHeader {
+        &mut self.row.header
     }
 }
 
@@ -857,9 +857,9 @@ impl<T: Default + PartialEq + GridSquare> TailMut<'_, T> {
     /// The last cell, to change (the way `Row::last_mut` marks the row).
     #[inline]
     pub(crate) fn last_mut(&mut self) -> Option<&mut T> {
-        self.row.hdr.set_occ(self.row.len);
-        self.row.hdr.set_fill_tail(true);
-        self.row.hdr.set_dirty(true);
+        self.row.header.set_occ(self.row.len);
+        self.row.header.set_fill_tail(true);
+        self.row.header.set_dirty(true);
         self.cells[..self.row.len].last_mut()
     }
 
@@ -869,10 +869,10 @@ impl<T: Default + PartialEq + GridSquare> TailMut<'_, T> {
             self.cells[columns..self.row.len].fill_with(T::default);
             self.row.len = columns;
             self.row.marks.truncate(columns);
-            let hdr = &mut self.row.hdr;
-            hdr.or_fill_tail(hdr.occ() >= columns);
-            hdr.set_occ(std::cmp::min(hdr.occ(), columns));
-            hdr.set_dirty(true);
+            let header = &mut self.row.header;
+            header.or_fill_tail(header.occ() >= columns);
+            header.set_occ(std::cmp::min(header.occ(), columns));
+            header.set_dirty(true);
         }
     }
 
@@ -880,8 +880,8 @@ impl<T: Default + PartialEq + GridSquare> TailMut<'_, T> {
     pub(crate) fn push_cell(&mut self, cell: T) {
         self.cells[self.row.len] = cell;
         self.row.len += 1;
-        let hdr = &mut self.row.hdr;
-        hdr.set_occ(hdr.occ() + 1);
+        let header = &mut self.row.header;
+        header.set_occ(header.occ() + 1);
     }
 }
 
@@ -893,13 +893,13 @@ impl<T: Default + PartialEq + GridSquare> TailMut<'_, T> {
 /// slot of the new pages, where the rows that continue it are written
 /// straight from the old pages (every cell is copied once).
 pub(crate) struct Reflow<T> {
-    src_hdrs: Vec<RowHdr>,
+    src_headers: Vec<RowHeader>,
     src_marks: MarksTable,
     src_pages: Pages<T>,
     dst: Pages<T>,
     dst_marks: MarksTable,
     /// Finished rows' headers, in the order pushed (oldest first).
-    dst_hdrs: Vec<RowHdr>,
+    dst_headers: Vec<RowHeader>,
     /// The newest row, still open to the rows that continue it.
     tail: Option<Slotted<T>>,
     /// Cell buffers of rows that are done with, for `take_src` to fill
@@ -953,32 +953,32 @@ const SPARE_ROWS: usize = 64;
 /// How many of a row's `cells` hold anything: past the header's `occ` a row
 /// is defaults, unless its tail may be a fill (then all of it is read).
 #[inline]
-fn used_cells<T>(hdr: RowHdr, cells: &[T]) -> usize {
-    if hdr.fill_tail() {
+fn used_cells<T>(header: RowHeader, cells: &[T]) -> usize {
+    if header.fill_tail() {
         cells.len()
     } else {
-        std::cmp::min(hdr.occ(), cells.len())
+        std::cmp::min(header.occ(), cells.len())
     }
 }
 
 impl<T> Reflow<T> {
     /// Rows left to take.
     pub(crate) fn src_len(&self) -> usize {
-        self.src_hdrs.len()
+        self.src_headers.len()
     }
 
     /// The `i`th source row (0 is the bottom line), still there.
     pub(crate) fn src_row(&self, i: usize) -> RowRef<'_, T> {
-        let hdr = self.src_hdrs[i];
+        let header = self.src_headers[i];
         RowRef {
-            hdr,
+            header,
             cells: if self.in_place {
-                &self.dst.cells(hdr.loc())[..self.src_width]
+                &self.dst.cells(header.loc())[..self.src_width]
             } else {
-                self.src_pages.cells(hdr.loc())
+                self.src_pages.cells(header.loc())
             },
-            marks: if hdr.has_marks() {
-                self.src_marks.get(hdr.loc()).unwrap_or(&NO_MARKS)
+            marks: if header.has_marks() {
+                self.src_marks.get(header.loc()).unwrap_or(&NO_MARKS)
             } else {
                 &NO_MARKS
             },
@@ -987,14 +987,14 @@ impl<T> Reflow<T> {
 
     /// Rows pushed so far.
     pub(crate) fn len(&self) -> usize {
-        self.dst_hdrs.len() + self.tail.is_some() as usize
+        self.dst_headers.len() + self.tail.is_some() as usize
     }
 
     /// The newest row.
     pub(crate) fn last(&self) -> Option<RowRef<'_, T>> {
         match &self.tail {
             Some(row) => Some(self.slotted(row)),
-            None => self.dst_hdrs.last().map(|&hdr| self.dst_row(hdr)),
+            None => self.dst_headers.last().map(|&header| self.dst_row(header)),
         }
     }
 
@@ -1005,7 +1005,7 @@ impl<T> Reflow<T> {
         // is borrowed.
         let cells = unsafe { slice::from_raw_parts(row.cells, row.len) };
         RowRef {
-            hdr: row.hdr,
+            header: row.header,
             cells,
             marks: &row.marks,
         }
@@ -1022,12 +1022,12 @@ impl<T> Reflow<T> {
     }
 
     /// A row already in the new pages.
-    fn dst_row(&self, hdr: RowHdr) -> RowRef<'_, T> {
+    fn dst_row(&self, header: RowHeader) -> RowRef<'_, T> {
         RowRef {
-            hdr,
-            cells: self.dst.cells(hdr.loc()),
-            marks: if hdr.has_marks() {
-                self.dst_marks.get(hdr.loc()).unwrap_or(&NO_MARKS)
+            header,
+            cells: self.dst.cells(header.loc()),
+            marks: if header.has_marks() {
+                self.dst_marks.get(header.loc()).unwrap_or(&NO_MARKS)
             } else {
                 &NO_MARKS
             },
@@ -1051,11 +1051,11 @@ impl<T> Reflow<T> {
             self.dst.free(row.loc);
             return;
         }
-        if let Some(hdr) = self.dst_hdrs.pop() {
-            if hdr.has_marks() {
-                self.dst_marks.remove(hdr.loc());
+        if let Some(header) = self.dst_headers.pop() {
+            if header.has_marks() {
+                self.dst_marks.remove(header.loc());
             }
-            self.dst.free(hdr.loc());
+            self.dst.free(header.loc());
         }
     }
 
@@ -1076,10 +1076,10 @@ impl<T> Reflow<T> {
     {
         let tail = self.tail.iter().map(|row| self.slotted(row).is_clear());
         let done = self
-            .dst_hdrs
+            .dst_headers
             .iter()
             .rev()
-            .map(|&hdr| self.dst_row(hdr).is_clear());
+            .map(|&header| self.dst_row(header).is_clear());
         tail.chain(done)
             .take(self.window)
             .take_while(|&clear| clear)
@@ -1116,8 +1116,8 @@ impl<T: Clone + Default + PartialEq + GridSquare> Reflow<T> {
 
     /// Take the `i`th source row (0 is the bottom line) out of its page.
     pub(crate) fn take_src(&mut self, i: usize) -> Row<T> {
-        let hdr = self.src_hdrs[i];
-        let loc = hdr.loc();
+        let header = self.src_headers[i];
+        let loc = header.loc();
         let cells = self.src_pages.cells(loc);
         // Room for the cells a merge brings, so appending doesn't move them.
         let want = self.columns.max(cells.len());
@@ -1130,9 +1130,9 @@ impl<T: Clone + Default + PartialEq + GridSquare> Reflow<T> {
         };
         inner.extend_from_slice(cells);
         let mut row = Row::with_cells(inner);
-        row.hdr = hdr;
-        row.hdr.set_loc(NO_LOC);
-        if hdr.has_marks() {
+        row.header = header;
+        row.header.set_loc(NO_LOC);
+        if header.has_marks() {
             row.set_marks(self.src_marks.remove(loc).unwrap_or_default());
         }
         self.src_pages.release_unscrubbed_to(loc, &mut self.dst);
@@ -1150,18 +1150,18 @@ impl<T: Clone + Default + PartialEq + GridSquare> Reflow<T> {
         mut front: Vec<T>,
         front_marks: Marks,
     ) -> Row<T> {
-        let hdr = self.src_hdrs[i];
-        let loc = hdr.loc();
+        let header = self.src_headers[i];
+        let loc = header.loc();
         let cells = self.src_pages.cells(loc);
         let added = front.len();
         let carries_style = front.iter().any(GridSquare::carries_style);
         front.reserve(cells.len().max(self.columns.saturating_sub(added)));
         front.extend_from_slice(cells);
         let mut row = Row::with_cells(front);
-        row.hdr = hdr;
-        row.hdr.set_loc(NO_LOC);
+        row.header = header;
+        row.header.set_loc(NO_LOC);
         let mut marks = front_marks;
-        if hdr.has_marks() {
+        if header.has_marks() {
             let rest = self.src_marks.remove(loc).unwrap_or_default();
             marks.append_shifted(rest, added);
         }
@@ -1177,15 +1177,15 @@ impl<T: Clone + Default + PartialEq + GridSquare> Reflow<T> {
     /// Move the `i`th source row, whole, to be the newest row: its cells
     /// go from the old page into the new one without an owned copy.
     pub(crate) fn push_src(&mut self, i: usize) {
-        let hdr = self.src_hdrs[i];
-        let loc = hdr.loc();
+        let header = self.src_headers[i];
+        let loc = header.loc();
         if self.in_place {
             // The row stays in its slot; the cells the wider row adds are
             // defaults (a trailing fill is repeated when it's committed).
             let slot = self.dst.slot_mut(loc, self.columns);
             slot[self.src_width..].fill_with(T::default);
             let cells = slot.as_mut_ptr();
-            let marks = if hdr.has_marks() {
+            let marks = if header.has_marks() {
                 self.src_marks.remove(loc).unwrap_or_default()
             } else {
                 Marks::default()
@@ -1193,7 +1193,7 @@ impl<T: Clone + Default + PartialEq + GridSquare> Reflow<T> {
             self.open(Slotted {
                 loc,
                 cells,
-                hdr,
+                header,
                 len: self.src_width,
                 marks,
             });
@@ -1202,20 +1202,20 @@ impl<T: Clone + Default + PartialEq + GridSquare> Reflow<T> {
         let cells = self.src_pages.cells(loc);
         let len = cells.len().min(self.columns);
         // The cells after the used ones are the slot's defaults.
-        let used = used_cells(hdr, &cells[..len]);
+        let used = used_cells(header, &cells[..len]);
         let (new, slot) = self.dst.alloc_copy_at(&cells[..used]);
-        let marks = if hdr.has_marks() {
+        let marks = if header.has_marks() {
             self.src_marks.remove(loc).unwrap_or_default()
         } else {
             Marks::default()
         };
         self.src_pages.release_unscrubbed_to(loc, &mut self.dst);
-        let mut hdr = hdr;
-        hdr.set_loc(new);
+        let mut header = header;
+        header.set_loc(new);
         self.open(Slotted {
             loc: new,
             cells: slot,
-            hdr,
+            header,
             len,
             marks,
         });
@@ -1226,13 +1226,13 @@ impl<T: Clone + Default + PartialEq + GridSquare> Reflow<T> {
     /// pushed yet): the cells are read once, from the old page into where
     /// they go.
     pub(crate) fn append_front_to_last(&mut self, i: usize, count: usize) -> Slotted<T> {
-        let hdr = self.src_hdrs[i];
-        let loc = hdr.loc();
+        let header = self.src_headers[i];
+        let loc = header.loc();
         if self.in_place {
             return self.append_front_in_place(i, count);
         }
         let cells = self.src_pages.cells(loc);
-        let mut marks = if hdr.has_marks() {
+        let mut marks = if header.has_marks() {
             self.src_marks.remove(loc).unwrap_or_default()
         } else {
             Marks::default()
@@ -1246,24 +1246,24 @@ impl<T: Clone + Default + PartialEq + GridSquare> Reflow<T> {
         let at = tail.len;
         room[at..at + count].clone_from_slice(&cells[..count]);
         tail.len += count;
-        super::row::after_append(&mut tail.hdr, &room[..tail.len], &cells[..count]);
+        super::row::after_append(&mut tail.header, &room[..tail.len], &cells[..count]);
         tail.marks.append_shifted(front, at);
 
         let rest = &cells[count..];
-        let used = if hdr.fill_tail() {
+        let used = if header.fill_tail() {
             rest.len()
         } else {
-            hdr.occ().saturating_sub(count).min(rest.len())
+            header.occ().saturating_sub(count).min(rest.len())
         };
         let (new, slot) = self.dst.alloc_copy_at(&rest[..used]);
-        let mut hdr = hdr;
-        hdr.set_loc(new);
-        hdr.set_occ(hdr.occ().saturating_sub(count));
-        hdr.set_dirty(true);
+        let mut header = header;
+        header.set_loc(new);
+        header.set_occ(header.occ().saturating_sub(count));
+        header.set_dirty(true);
         let row = Slotted {
             loc: new,
             cells: slot,
-            hdr,
+            header,
             len: rest.len(),
             marks,
         };
@@ -1276,9 +1276,9 @@ impl<T: Clone + Default + PartialEq + GridSquare> Reflow<T> {
     /// ones left shift to the front of their own slot (which the row that
     /// is left keeps), so only the cells that move are written.
     fn append_front_in_place(&mut self, i: usize, count: usize) -> Slotted<T> {
-        let hdr = self.src_hdrs[i];
-        let loc = hdr.loc();
-        let mut marks = if hdr.has_marks() {
+        let header = self.src_headers[i];
+        let loc = header.loc();
+        let mut marks = if header.has_marks() {
             self.src_marks.remove(loc).unwrap_or_default()
         } else {
             Marks::default()
@@ -1302,29 +1302,29 @@ impl<T: Clone + Default + PartialEq + GridSquare> Reflow<T> {
         let at = tail.len;
         room[at..at + count].clone_from_slice(&old[..count]);
         tail.len += count;
-        super::row::after_append(&mut tail.hdr, &room[..tail.len], &old[..count]);
+        super::row::after_append(&mut tail.header, &room[..tail.len], &old[..count]);
         tail.marks.append_shifted(front, at);
 
         // What is left of the old row moves to the front of its slot, as
         // many cells as it has that aren't defaults; past them it is.
         let rest_len = self.src_width - count;
-        let used = if hdr.fill_tail() {
+        let used = if header.fill_tail() {
             rest_len
         } else {
-            hdr.occ().saturating_sub(count).min(rest_len)
+            header.occ().saturating_sub(count).min(rest_len)
         };
         // SAFETY: both ranges are in the slot (`count + used <= src_width
         // <= columns`); `ptr::copy` is a memmove. The cells have no drop
         // glue (the page's invariant), so the ones overwritten need none.
         unsafe { ptr::copy(src.add(count), src, used) };
         old[used..].fill_with(T::default);
-        let mut hdr = hdr;
-        hdr.set_occ(hdr.occ().saturating_sub(count));
-        hdr.set_dirty(true);
+        let mut header = header;
+        header.set_occ(header.occ().saturating_sub(count));
+        header.set_dirty(true);
         Slotted {
             loc,
             cells: src,
-            hdr,
+            header,
             len: rest_len,
             marks,
         }
@@ -1334,15 +1334,15 @@ impl<T: Clone + Default + PartialEq + GridSquare> Reflow<T> {
     pub(crate) fn push(&mut self, row: Row<T>) {
         let len = row.len().min(self.columns);
         let (loc, slot) = self.dst.alloc_copy_at(&row.inner[..len]);
-        let mut hdr = row.hdr;
-        hdr.set_loc(loc);
+        let mut header = row.header;
+        header.set_loc(loc);
         let mut row = row;
         let marks = mem::take(row.marks_mut());
         self.keep(row.inner);
         self.open(Slotted {
             loc,
             cells: slot,
-            hdr,
+            header,
             len,
             marks,
         });
@@ -1378,7 +1378,7 @@ impl<T: Clone + Default + PartialEq + GridSquare> Reflow<T> {
         // The slot past the row's cells holds defaults (it was made so, and
         // `TailMut::shrink` writes them back): only a trailing fill is
         // repeated into it.
-        if row.len < self.columns && row.len > 0 && row.hdr.fill_tail() {
+        if row.len < self.columns && row.len > 0 && row.header.fill_tail() {
             // SAFETY: the row's slot, as in `slotted`.
             let cells = unsafe { slice::from_raw_parts_mut(row.cells, self.columns) };
             if super::view::ends_with_fill(&cells[..row.len]) {
@@ -1386,11 +1386,11 @@ impl<T: Clone + Default + PartialEq + GridSquare> Reflow<T> {
                 cells[row.len..].fill(fill);
             }
         }
-        row.hdr.set_has_marks(!row.marks.is_empty());
+        row.header.set_has_marks(!row.marks.is_empty());
         if !row.marks.is_empty() {
             self.dst_marks.insert(row.loc, row.marks);
         }
-        self.dst_hdrs.push(row.hdr);
+        self.dst_headers.push(row.header);
     }
 }
 
@@ -1432,17 +1432,17 @@ impl<T: Clone + Default + PartialEq + GridSquare> Storage<T> {
         let pool = self.pages.pool().clone();
         let mut dst = mem::replace(&mut self.pages, Pages::new(0, pool.clone()));
         dst.set_width(columns);
-        let src_hdrs = mem::take(&mut self.hdrs);
+        let src_headers = mem::take(&mut self.headers);
         let src_marks = mem::take(&mut self.marks);
         self.len = 0;
         self.zero = 0;
         Reflow {
-            src_hdrs,
+            src_headers,
             src_marks,
             src_pages: Pages::new(0, pool),
             dst,
             dst_marks: MarksTable::default(),
-            dst_hdrs: Vec::new(),
+            dst_headers: Vec::new(),
             tail: None,
             spare: Vec::new(),
             window,
@@ -1467,7 +1467,7 @@ impl<T: Clone + Default + PartialEq + GridSquare> Storage<T> {
         };
         let pool = self.pages.pool().clone();
         let src_pages = mem::replace(&mut self.pages, Pages::new(columns, pool.clone()));
-        let src_hdrs = mem::take(&mut self.hdrs);
+        let src_headers = mem::take(&mut self.headers);
         let src_marks = mem::take(&mut self.marks);
         self.len = 0;
         self.zero = 0;
@@ -1480,12 +1480,12 @@ impl<T: Clone + Default + PartialEq + GridSquare> Storage<T> {
             dst.inherit_from(INHERIT_DEPTH);
         }
         Reflow {
-            src_hdrs,
+            src_headers,
             src_marks,
             src_pages,
             dst,
             dst_marks: MarksTable::default(),
-            dst_hdrs: Vec::new(),
+            dst_headers: Vec::new(),
             tail: None,
             spare: Vec::new(),
             window,
@@ -1505,9 +1505,9 @@ impl<T: Clone + Default + PartialEq + GridSquare> Storage<T> {
         r.dst.drop_inherited();
         r.dst.seal();
         // Raw order is the bottom line first: the newest row.
-        r.dst_hdrs.reverse();
-        self.len = r.dst_hdrs.len();
-        self.hdrs = r.dst_hdrs;
+        r.dst_headers.reverse();
+        self.len = r.dst_headers.len();
+        self.headers = r.dst_headers;
         self.pages = r.dst;
         self.marks = r.dst_marks;
         self.zero = 0;
@@ -1524,11 +1524,11 @@ impl<T> Storage<T> {
     #[inline]
     pub fn row(&self, line: Line) -> RowRef<'_, T> {
         let i = self.compute_index(line);
-        let hdr = self.hdrs[i];
+        let header = self.headers[i];
         RowRef {
-            hdr,
+            header,
             cells: self.cells_at(i),
-            marks: self.marks_of(hdr),
+            marks: self.marks_of(header),
         }
     }
 
@@ -1540,14 +1540,14 @@ impl<T> Storage<T> {
             debug_assert!(
                 std::ptr::eq(
                     self.memo.cells.cast_const(),
-                    self.pages.cells(self.hdrs[index].loc()).as_ptr()
+                    self.pages.cells(self.headers[index].loc()).as_ptr()
                 ),
                 "the row memo is stale"
             );
             // SAFETY: as in `live_cells`; `&self` keeps the storage as is.
             unsafe { slice::from_raw_parts(self.memo.cells, self.pages.width()) }
         } else {
-            self.pages.cells(self.hdrs[index].loc())
+            self.pages.cells(self.headers[index].loc())
         }
     }
 
@@ -1559,16 +1559,16 @@ impl<T> Storage<T> {
     {
         self.forget();
         let index = self.compute_index(line);
-        let loc = self.hdrs[index].loc();
+        let loc = self.headers[index].loc();
         self.pages.cells_mut(loc).clone_from_slice(&row.inner);
-        let mut hdr = row.hdr;
-        hdr.set_loc(loc);
-        hdr.set_has_marks(!row.marks().is_empty());
+        let mut header = row.header;
+        header.set_loc(loc);
+        header.set_has_marks(!row.marks().is_empty());
         self.marks.remove(loc);
         if !row.marks().is_empty() {
             self.marks.insert(loc, row.marks().clone());
         }
-        self.hdrs[index] = hdr;
+        self.headers[index] = header;
     }
 
     /// A storage over `rows` in raw ring order (tests).
@@ -1603,15 +1603,15 @@ impl<T> Storage<T> {
     /// The row's header, without touching its cells (a compressed row
     /// stays compressed).
     #[inline]
-    pub fn hdr(&self, line: Line) -> RowHdr {
-        self.hdrs[self.compute_index(line)]
+    pub fn header(&self, line: Line) -> RowHeader {
+        self.headers[self.compute_index(line)]
     }
 
     /// The row's header to change, without touching its cells.
     #[inline]
-    pub fn hdr_mut(&mut self, line: Line) -> &mut RowHdr {
+    pub fn header_mut(&mut self, line: Line) -> &mut RowHeader {
         let index = self.compute_index(line);
-        &mut self.hdrs[index]
+        &mut self.headers[index]
     }
 }
 
@@ -1653,15 +1653,15 @@ impl<T> Storage<T> {
 
     #[inline(always)]
     fn row_mut_at(&mut self, index: usize) -> RowMut<'_, T> {
-        let hdr = &mut self.hdrs[index];
-        let loc = hdr.loc();
+        let header = &mut self.headers[index];
+        let loc = header.loc();
         RowMut {
             cells: Self::live_cells(&mut self.memo, &mut self.pages, index, loc),
             marks: MarksMut::Table {
                 map: &mut self.marks,
                 loc,
             },
-            hdr,
+            header,
         }
     }
 
@@ -1669,9 +1669,10 @@ impl<T> Storage<T> {
     #[inline]
     pub fn cell_mut(&mut self, line: Line, column: Column) -> &mut T {
         let index = self.compute_index(line);
-        let hdr = &mut self.hdrs[index];
-        let cells = Self::live_cells(&mut self.memo, &mut self.pages, index, hdr.loc());
-        hdr.touch(cells.len(), Some(column.0 + 1));
+        let header = &mut self.headers[index];
+        let cells =
+            Self::live_cells(&mut self.memo, &mut self.pages, index, header.loc());
+        header.touch(cells.len(), Some(column.0 + 1));
         &mut cells[column.0]
     }
 }
@@ -1695,9 +1696,10 @@ impl<T> IndexMut<Line> for Storage<T> {
     #[inline]
     fn index_mut(&mut self, index: Line) -> &mut RowCells<T> {
         let index = self.compute_index(index);
-        let hdr = &mut self.hdrs[index];
-        let cells = Self::live_cells(&mut self.memo, &mut self.pages, index, hdr.loc());
-        hdr.touch(cells.len(), None);
+        let header = &mut self.headers[index];
+        let cells =
+            Self::live_cells(&mut self.memo, &mut self.pages, index, header.loc());
+        header.touch(cells.len(), None);
         RowCells::new_mut(cells)
     }
 }
@@ -1709,7 +1711,7 @@ impl<T: Clone + Default> Storage<T> {
     #[inline]
     pub fn row_mut_discard(&mut self, line: Line) -> RowMut<'_, T> {
         let index = self.compute_index(line);
-        let loc = self.hdrs[index].loc();
+        let loc = self.headers[index].loc();
         if self.pages.is_packed(loc) {
             self.discard_packed(index);
         }
@@ -1731,7 +1733,7 @@ impl<T: Clone + Default> Storage<T> {
         T: PartialEq + GridSquare,
     {
         let index = self.compute_index(line);
-        let old = self.hdrs[index];
+        let old = self.headers[index];
         // A row that held little is cheaper reset where it is (only what it
         // held is written) than replaced (a row's width of fresh page is
         // cleared): the row that left stands for the lines coming.
@@ -1750,9 +1752,9 @@ impl<T: Clone + Default> Storage<T> {
             }
             self.pages.release_unscrubbed(old.loc());
         }
-        let mut hdr = RowHdr::NEW;
-        hdr.set_loc(loc);
-        self.hdrs[index] = hdr;
+        let mut header = RowHeader::NEW;
+        header.set_loc(loc);
+        self.headers[index] = header;
         // A template that isn't a default cell is written to the cells.
         let mut blank = T::default();
         blank.reset(template);
@@ -1765,12 +1767,12 @@ impl<T: Clone + Default> Storage<T> {
     #[inline(never)]
     fn discard_packed(&mut self, index: usize) {
         self.forget();
-        let hdr = self.hdrs[index];
-        self.release(hdr);
-        let hdr = &mut self.hdrs[index];
-        hdr.set_loc(self.pages.alloc());
-        hdr.set_has_marks(false);
-        hdr.set_dirty(true);
+        let header = self.headers[index];
+        self.release(header);
+        let header = &mut self.headers[index];
+        header.set_loc(self.pages.alloc());
+        header.set_has_marks(false);
+        header.set_dirty(true);
     }
 
     /// Make every compressed row plain again (before a column resize,
@@ -1790,7 +1792,7 @@ impl Storage<Square> {
     /// that left the history for a later grow to show again).
     #[inline]
     fn ring_index(&self, positive: usize) -> usize {
-        (self.zero + positive) % self.hdrs.len()
+        (self.zero + positive) % self.headers.len()
     }
 
     /// Compress the pages whose rows are all in the history from `newest`
@@ -1814,7 +1816,7 @@ impl Storage<Square> {
     }
 
     fn compress_pages(&mut self, newest: usize, max_blocks: Option<usize>) -> bool {
-        let top = self.hdrs.len();
+        let top = self.headers.len();
         if newest >= top {
             return false;
         }
@@ -1827,7 +1829,7 @@ impl Storage<Square> {
         let mut hist = vec![0u16; self.pages.pages().len()];
         let mut pages = Vec::new();
         for k in 0..count {
-            let loc = self.hdrs[order(k)].loc();
+            let loc = self.headers[order(k)].loc();
             if loc == NO_LOC {
                 continue;
             }
@@ -1845,7 +1847,7 @@ impl Storage<Square> {
         let mut protect = Vec::new();
         if max_blocks.is_some() {
             for k in count.saturating_sub(BLOCK_ROWS)..count {
-                let loc = self.hdrs[order(k)].loc();
+                let loc = self.headers[order(k)].loc();
                 if loc != NO_LOC {
                     protect.push(Pages::<Square>::page_of(loc));
                 }
@@ -1885,8 +1887,8 @@ impl Storage<Square> {
     pub(crate) fn memory_from(&self, newest: usize) -> HistoryMemory {
         let mut m = HistoryMemory::default();
         let mut seen: rustc_hash::FxHashSet<usize> = Default::default();
-        for p in newest..self.hdrs.len() {
-            let loc = self.hdrs[self.ring_index(p)].loc();
+        for p in newest..self.headers.len() {
+            let loc = self.headers[self.ring_index(p)].loc();
             // Headroom rows hold nothing yet.
             if loc == NO_LOC {
                 continue;
@@ -1919,7 +1921,7 @@ impl Storage<Square> {
     /// Whether the row at `line` is in a compressed page.
     #[cfg(test)]
     pub(crate) fn is_compressed(&self, line: Line) -> bool {
-        self.pages.is_packed(self.hdr(line).loc())
+        self.pages.is_packed(self.header(line).loc())
     }
 }
 
@@ -1934,7 +1936,7 @@ mod tests {
     fn with_capacity() {
         let storage = Storage::<char>::with_capacity(3, 1);
 
-        assert_eq!(storage.hdrs.len(), 3);
+        assert_eq!(storage.headers.len(), 3);
         assert_eq!(storage.len, 3);
         assert_eq!(storage.zero, 0);
         assert_eq!(storage.visible_lines, 3);
@@ -1970,7 +1972,7 @@ mod tests {
         assert_eq!(storage.zero, 2);
         storage.shrink_lines(2);
         assert_eq!(storage.len, 1);
-        assert_eq!(storage.hdrs.len(), 3);
+        assert_eq!(storage.headers.len(), 3);
         assert_eq!(storage.zero, 2);
     }
 
@@ -2435,7 +2437,7 @@ mod tests {
 
         assert_eq!(storage.len, expected_storage.len);
         assert_eq!(storage.visible_lines, expected_storage.visible_lines);
-        assert!(storage.hdrs.len() >= storage.len);
+        assert!(storage.headers.len() >= storage.len);
     }
 
     #[test]
@@ -2449,7 +2451,7 @@ mod tests {
 
         storage.rotate(2);
 
-        assert!(storage.zero < storage.hdrs.len());
+        assert!(storage.zero < storage.headers.len());
     }
 
     /// The ring's headroom has no cells until its rows are in use, and a
@@ -2460,7 +2462,7 @@ mod tests {
             Storage::with_capacity(3, 4);
         storage.initialize(1, 4);
         let empty = |s: &Storage<crate::crosswords::square::Square>| {
-            s.hdrs.iter().filter(|h| h.loc() == NO_LOC).count()
+            s.headers.iter().filter(|h| h.loc() == NO_LOC).count()
         };
         assert_eq!(storage.len, 4);
         assert_eq!(empty(&storage), MAX_CACHE_SIZE - 1);
@@ -2469,12 +2471,12 @@ mod tests {
             storage.initialize(1, 4);
             storage.rotate(-1);
             let bottom = storage.compute_index(Line(2));
-            assert_eq!(storage.cells_of(storage.hdrs[bottom]).len(), 4);
+            assert_eq!(storage.cells_of(storage.headers[bottom]).len(), 4);
         }
         // The lines in use all have their cells.
         for i in 0..storage.len {
-            let hdr = storage.hdrs[(storage.zero + i) % storage.hdrs.len()];
-            assert_eq!(storage.cells_of(hdr).len(), 4, "row {i}");
+            let header = storage.headers[(storage.zero + i) % storage.headers.len()];
+            assert_eq!(storage.cells_of(header).len(), 4, "row {i}");
         }
     }
 
@@ -2488,11 +2490,11 @@ mod tests {
 
     /// The stored rows, in raw order: a headroom row has no cells.
     fn raw_rows<T: Clone + Default>(s: &Storage<T>) -> Vec<Row<T>> {
-        s.hdrs
+        s.headers
             .iter()
-            .map(|&hdr| {
+            .map(|&header| {
                 let mut row = Row::default();
-                row.inner = s.cells_of(hdr).to_vec();
+                row.inner = s.cells_of(header).to_vec();
                 row
             })
             .collect()
@@ -2521,7 +2523,7 @@ mod tests {
         let mut storage = Storage::<char>::with_capacity(3, 2);
         storage.initialize(1500, 2);
         assert_eq!(storage.len, 1503);
-        assert_eq!(storage.hdrs.len(), 1503);
+        assert_eq!(storage.headers.len(), 1503);
         let pages_for_1503 = live_pages() - before;
         assert_eq!(pages_for_1503, 1503usize.div_ceil(PAGE_ROWS));
 
@@ -2529,21 +2531,21 @@ mod tests {
         // ring: the rows past `len` give up their cells.
         storage.shrink_lines(1200);
         assert_eq!(storage.len, 303);
-        assert_eq!(storage.hdrs.len(), 303);
+        assert_eq!(storage.headers.len(), 303);
         assert_eq!(live_pages() - before, 303usize.div_ceil(PAGE_ROWS));
 
         // Growing again: the row that comes into use gets blank cells;
         // the headroom rows get theirs when they come into use.
         storage.initialize(1, 2);
         assert_eq!(storage.len, 304);
-        assert_eq!(storage.hdrs.len(), 303 + MAX_CACHE_SIZE);
-        let used = storage.hdrs[303];
+        assert_eq!(storage.headers.len(), 303 + MAX_CACHE_SIZE);
+        let used = storage.headers[303];
         assert_ne!(used.loc(), NO_LOC);
         assert_eq!(storage.cells_of(used), &[char::default(); 2]);
         assert_eq!(used.occ(), 0);
-        for hdr in &storage.hdrs[304..] {
-            assert_eq!(hdr.loc(), NO_LOC, "headroom has no cells yet");
-            assert_eq!(hdr.occ(), 0);
+        for header in &storage.headers[304..] {
+            assert_eq!(header.loc(), NO_LOC, "headroom has no cells yet");
+            assert_eq!(header.occ(), 0);
         }
         drop(storage);
         assert_eq!(live_pages(), before, "every page went with its storage");

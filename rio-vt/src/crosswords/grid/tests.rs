@@ -27,25 +27,25 @@ fn scroll_up() {
     grid.scroll_up(&(Line(0)..Line(10)), 2);
 
     assert_eq!(grid[Line(0)][Column(0)], 2);
-    assert_eq!(grid.hdr(Line(0)).occ(), 1);
+    assert_eq!(grid.header(Line(0)).occ(), 1);
     assert_eq!(grid[Line(1)][Column(0)], 3);
-    assert_eq!(grid.hdr(Line(1)).occ(), 1);
+    assert_eq!(grid.header(Line(1)).occ(), 1);
     assert_eq!(grid[Line(2)][Column(0)], 4);
-    assert_eq!(grid.hdr(Line(2)).occ(), 1);
+    assert_eq!(grid.header(Line(2)).occ(), 1);
     assert_eq!(grid[Line(3)][Column(0)], 5);
-    assert_eq!(grid.hdr(Line(3)).occ(), 1);
+    assert_eq!(grid.header(Line(3)).occ(), 1);
     assert_eq!(grid[Line(4)][Column(0)], 6);
-    assert_eq!(grid.hdr(Line(4)).occ(), 1);
+    assert_eq!(grid.header(Line(4)).occ(), 1);
     assert_eq!(grid[Line(5)][Column(0)], 7);
-    assert_eq!(grid.hdr(Line(5)).occ(), 1);
+    assert_eq!(grid.header(Line(5)).occ(), 1);
     assert_eq!(grid[Line(6)][Column(0)], 8);
-    assert_eq!(grid.hdr(Line(6)).occ(), 1);
+    assert_eq!(grid.header(Line(6)).occ(), 1);
     assert_eq!(grid[Line(7)][Column(0)], 9);
-    assert_eq!(grid.hdr(Line(7)).occ(), 1);
+    assert_eq!(grid.header(Line(7)).occ(), 1);
     assert_eq!(grid[Line(8)][Column(0)], 0); // was 0.
-    assert_eq!(grid.hdr(Line(8)).occ(), 0);
+    assert_eq!(grid.header(Line(8)).occ(), 0);
     assert_eq!(grid[Line(9)][Column(0)], 0); // was 1.
-    assert_eq!(grid.hdr(Line(9)).occ(), 0);
+    assert_eq!(grid.header(Line(9)).occ(), 0);
 }
 
 // Scroll down moves lines downward.
@@ -59,25 +59,25 @@ fn scroll_down() {
     grid.scroll_down(&(Line(0)..Line(10)), 2);
 
     assert_eq!(grid[Line(0)][Column(0)], 0); // was 8.
-    assert_eq!(grid.hdr(Line(0)).occ(), 0);
+    assert_eq!(grid.header(Line(0)).occ(), 0);
     assert_eq!(grid[Line(1)][Column(0)], 0); // was 9.
-    assert_eq!(grid.hdr(Line(1)).occ(), 0);
+    assert_eq!(grid.header(Line(1)).occ(), 0);
     assert_eq!(grid[Line(2)][Column(0)], 0);
-    assert_eq!(grid.hdr(Line(2)).occ(), 1);
+    assert_eq!(grid.header(Line(2)).occ(), 1);
     assert_eq!(grid[Line(3)][Column(0)], 1);
-    assert_eq!(grid.hdr(Line(3)).occ(), 1);
+    assert_eq!(grid.header(Line(3)).occ(), 1);
     assert_eq!(grid[Line(4)][Column(0)], 2);
-    assert_eq!(grid.hdr(Line(4)).occ(), 1);
+    assert_eq!(grid.header(Line(4)).occ(), 1);
     assert_eq!(grid[Line(5)][Column(0)], 3);
-    assert_eq!(grid.hdr(Line(5)).occ(), 1);
+    assert_eq!(grid.header(Line(5)).occ(), 1);
     assert_eq!(grid[Line(6)][Column(0)], 4);
-    assert_eq!(grid.hdr(Line(6)).occ(), 1);
+    assert_eq!(grid.header(Line(6)).occ(), 1);
     assert_eq!(grid[Line(7)][Column(0)], 5);
-    assert_eq!(grid.hdr(Line(7)).occ(), 1);
+    assert_eq!(grid.header(Line(7)).occ(), 1);
     assert_eq!(grid[Line(8)][Column(0)], 6);
-    assert_eq!(grid.hdr(Line(8)).occ(), 1);
+    assert_eq!(grid.header(Line(8)).occ(), 1);
     assert_eq!(grid[Line(9)][Column(0)], 7);
-    assert_eq!(grid.hdr(Line(9)).occ(), 1);
+    assert_eq!(grid.header(Line(9)).occ(), 1);
 }
 
 #[test]
@@ -91,25 +91,25 @@ fn scroll_down_with_history() {
     grid.scroll_down(&(Line(0)..Line(10)), 2);
 
     assert_eq!(grid[Line(0)][Column(0)], 0); // was 8.
-    assert_eq!(grid.hdr(Line(0)).occ(), 0);
+    assert_eq!(grid.header(Line(0)).occ(), 0);
     assert_eq!(grid[Line(1)][Column(0)], 0); // was 9.
-    assert_eq!(grid.hdr(Line(1)).occ(), 0);
+    assert_eq!(grid.header(Line(1)).occ(), 0);
     assert_eq!(grid[Line(2)][Column(0)], 0);
-    assert_eq!(grid.hdr(Line(2)).occ(), 1);
+    assert_eq!(grid.header(Line(2)).occ(), 1);
     assert_eq!(grid[Line(3)][Column(0)], 1);
-    assert_eq!(grid.hdr(Line(3)).occ(), 1);
+    assert_eq!(grid.header(Line(3)).occ(), 1);
     assert_eq!(grid[Line(4)][Column(0)], 2);
-    assert_eq!(grid.hdr(Line(4)).occ(), 1);
+    assert_eq!(grid.header(Line(4)).occ(), 1);
     assert_eq!(grid[Line(5)][Column(0)], 3);
-    assert_eq!(grid.hdr(Line(5)).occ(), 1);
+    assert_eq!(grid.header(Line(5)).occ(), 1);
     assert_eq!(grid[Line(6)][Column(0)], 4);
-    assert_eq!(grid.hdr(Line(6)).occ(), 1);
+    assert_eq!(grid.header(Line(6)).occ(), 1);
     assert_eq!(grid[Line(7)][Column(0)], 5);
-    assert_eq!(grid.hdr(Line(7)).occ(), 1);
+    assert_eq!(grid.header(Line(7)).occ(), 1);
     assert_eq!(grid[Line(8)][Column(0)], 6);
-    assert_eq!(grid.hdr(Line(8)).occ(), 1);
+    assert_eq!(grid.header(Line(8)).occ(), 1);
     assert_eq!(grid[Line(9)][Column(0)], 7);
-    assert_eq!(grid.hdr(Line(9)).occ(), 1);
+    assert_eq!(grid.header(Line(9)).occ(), 1);
 }
 
 // Test that GridIterator works.
@@ -496,7 +496,7 @@ fn extras_reclaim_keeps_ids_of_hidden_cached_rows() {
         glyph: Some(1),
     });
     grid[Line(3)][Column(0)].set_extras_id(Some(id));
-    grid.hdr_mut(Line(3)).set_has_extras(true);
+    grid.header_mut(Line(3)).set_has_extras(true);
     let dead = grid.alloc_extras(Extras {
         hyperlink: None,
         glyph: Some(2),

@@ -6,7 +6,7 @@
 //! exists for a row in the grid.
 
 use super::marks::{Marks, MarksTable, NO_MARKS};
-use super::row::{RowFlags, RowHdr, SemanticPrompt};
+use super::row::{RowFlags, RowHeader, SemanticPrompt};
 use crate::crosswords::{Column, GridSquare};
 use std::cmp::{max, min};
 use std::ops::{
@@ -206,7 +206,7 @@ column_index!(RowCells<T>, [T], self, self.0, self.0, |_, _| {});
 
 /// A row for reading: its header (a copy), its cells and its marks.
 pub struct RowRef<'a, T> {
-    pub(crate) hdr: RowHdr,
+    pub(crate) header: RowHeader,
     pub(crate) cells: &'a [T],
     pub(crate) marks: &'a Marks,
 }
@@ -221,8 +221,8 @@ impl<T> Copy for RowRef<'_, T> {}
 
 impl<'a, T> RowRef<'a, T> {
     #[inline]
-    pub fn hdr(&self) -> RowHdr {
-        self.hdr
+    pub fn header(&self) -> RowHeader {
+        self.header
     }
 
     /// The cells, with the lifetime of the borrow of the grid.
@@ -258,39 +258,39 @@ impl<'a, T> RowRef<'a, T> {
 
     #[inline]
     pub fn dirty(&self) -> bool {
-        self.hdr.dirty()
+        self.header.dirty()
     }
 
     #[inline]
     pub fn has_extras(&self) -> bool {
-        self.hdr.has_extras()
+        self.header.has_extras()
     }
 
     #[inline]
     pub fn has_styles(&self) -> bool {
-        self.hdr.has_styles()
+        self.header.has_styles()
     }
 
     #[inline]
     pub fn semantic_prompt(&self) -> SemanticPrompt {
-        self.hdr.prompt()
+        self.header.prompt()
     }
 
     #[inline]
     pub fn flags(&self) -> RowFlags {
-        self.hdr.flags()
+        self.header.flags()
     }
 
     #[inline]
     pub fn kitty_virtual_placeholder(&self) -> bool {
-        self.hdr
+        self.header
             .flags()
             .contains(RowFlags::KITTY_VIRTUAL_PLACEHOLDER)
     }
 
     #[inline]
     pub fn command_start(&self) -> bool {
-        self.hdr.flags().contains(RowFlags::COMMAND_START)
+        self.header.flags().contains(RowFlags::COMMAND_START)
     }
 
     #[inline]
@@ -303,11 +303,11 @@ impl<'a, T> RowRef<'a, T> {
 }
 
 impl<T> Deref for RowRef<'_, T> {
-    type Target = RowHdr;
+    type Target = RowHeader;
 
     #[inline]
-    fn deref(&self) -> &RowHdr {
-        &self.hdr
+    fn deref(&self) -> &RowHeader {
+        &self.header
     }
 }
 
@@ -381,15 +381,15 @@ pub(crate) enum MarksMut<'a> {
 /// A row for writing: what's written through it keeps the header (`occ`,
 /// `fill_tail`, the dirty bit) in step.
 pub struct RowMut<'a, T> {
-    pub(crate) hdr: &'a mut RowHdr,
+    pub(crate) header: &'a mut RowHeader,
     pub(crate) cells: &'a mut [T],
     pub(crate) marks: MarksMut<'a>,
 }
 
 impl<'a, T> RowMut<'a, T> {
     #[inline]
-    pub fn hdr(&mut self) -> &mut RowHdr {
-        self.hdr
+    pub fn header(&mut self) -> &mut RowHeader {
+        self.header
     }
 
     /// The row's marks to change (the row gets an entry in the storage's
@@ -399,7 +399,7 @@ impl<'a, T> RowMut<'a, T> {
         match &mut self.marks {
             MarksMut::Row(marks) => marks,
             MarksMut::Table { map, loc } => {
-                self.hdr.set_has_marks(true);
+                self.header.set_has_marks(true);
                 map.entry(*loc)
             }
         }
@@ -411,7 +411,7 @@ impl<'a, T> RowMut<'a, T> {
         match &mut self.marks {
             MarksMut::Row(marks) => Some(marks),
             MarksMut::Table { map, loc } => {
-                if self.hdr.has_marks() {
+                if self.header.has_marks() {
                     map.get_mut(*loc)
                 } else {
                     None
@@ -426,13 +426,13 @@ impl<'a, T> RowMut<'a, T> {
         match &mut self.marks {
             MarksMut::Row(marks) => marks.clear(),
             MarksMut::Table { map, loc } => {
-                if self.hdr.has_marks() {
+                if self.header.has_marks() {
                     // Emptied, not removed: the next marks this row gets
                     // (a recycled row printed to again) reuse its list.
                     if let Some(marks) = map.get_mut(*loc) {
                         marks.clear();
                     }
-                    self.hdr.set_has_marks(false);
+                    self.header.set_has_marks(false);
                 }
             }
         }
@@ -443,7 +443,7 @@ impl<'a, T> RowMut<'a, T> {
         let marks = match &self.marks {
             MarksMut::Row(marks) => &**marks,
             MarksMut::Table { map, loc } => {
-                if self.hdr.has_marks() {
+                if self.header.has_marks() {
                     map.get(*loc).unwrap_or(&NO_MARKS)
                 } else {
                     &NO_MARKS
@@ -451,7 +451,7 @@ impl<'a, T> RowMut<'a, T> {
             }
         };
         RowRef {
-            hdr: *self.hdr,
+            header: *self.header,
             cells: self.cells,
             marks,
         }
@@ -470,8 +470,8 @@ impl<'a, T> RowMut<'a, T> {
     /// The row's header and a view of its cells, for what writes cells
     /// itself and keeps the header right.
     #[inline]
-    pub fn hdr_and_cells(&mut self) -> (&mut RowHdr, &mut [T]) {
-        (self.hdr, self.cells)
+    pub fn header_and_cells(&mut self) -> (&mut RowHeader, &mut [T]) {
+        (self.header, self.cells)
     }
 
     /// The last cell, the whole row counted as written.
@@ -485,7 +485,7 @@ impl<'a, T> RowMut<'a, T> {
     /// (`None`: all).
     #[inline]
     pub(crate) fn touch(&mut self, end: Option<usize>) {
-        self.hdr.touch(self.cells.len(), end);
+        self.header.touch(self.cells.len(), end);
     }
 
     /// Write `blank` to `start..end`, lowering `occ` when the tail is fill.
@@ -496,7 +496,7 @@ impl<'a, T> RowMut<'a, T> {
     {
         let len = self.cells.len();
         debug_assert!(start <= end && end <= len);
-        let occ = self.hdr.occ();
+        let occ = self.header.occ();
         let lowers =
             blank.is_fill() && (end == len || (end >= occ && self.cells[end] == blank));
         let tail_was_blank = occ < len && self.cells[occ] == blank;
@@ -504,11 +504,11 @@ impl<'a, T> RowMut<'a, T> {
         if let Some(marks) = self.marks_existing() {
             marks.clear_range(start, end);
         }
-        self.hdr.set_dirty(true);
+        self.header.set_dirty(true);
         if end == len && end > start {
-            self.hdr.set_fill_tail(ends_with_fill(&[blank]));
+            self.header.set_fill_tail(ends_with_fill(&[blank]));
         }
-        self.hdr.set_occ(if !lowers {
+        self.header.set_occ(if !lowers {
             max(occ, end)
         } else if start <= occ || !tail_was_blank {
             start
@@ -526,23 +526,23 @@ impl<'a, T> RowMut<'a, T> {
         let len = self.cells.len();
         debug_assert!(start <= len);
         let count = count.min(len - start);
-        let occ = self.hdr.occ();
+        let occ = self.header.occ();
         let tail_was_blank = occ == len || self.cells[occ] == blank;
         self.cells.copy_within(start + count..len, start);
         self.cells[len - count..].fill(blank);
         if let Some(marks) = self.marks_existing() {
             marks.delete(start, count);
         }
-        self.hdr.set_dirty(true);
+        self.header.set_dirty(true);
         if count > 0 {
-            self.hdr.set_fill_tail(ends_with_fill(&[blank]));
+            self.header.set_fill_tail(ends_with_fill(&[blank]));
         }
         let shifted_end = if occ <= start {
             occ
         } else {
             max(start, occ.saturating_sub(count))
         };
-        self.hdr.set_occ(if !blank.is_fill() {
+        self.header.set_occ(if !blank.is_fill() {
             len
         } else if tail_was_blank {
             shifted_end
@@ -560,16 +560,16 @@ impl<'a, T> RowMut<'a, T> {
         let len = self.cells.len();
         debug_assert!(start <= len);
         let count = count.min(len - start);
-        let occ = self.hdr.occ();
+        let occ = self.header.occ();
         let tail_was_blank = occ < len && self.cells[occ] == blank;
         self.cells.copy_within(start..len - count, start + count);
         self.cells[start..start + count].fill(blank);
         if let Some(marks) = self.marks_existing() {
             marks.insert(start, count, len);
         }
-        self.hdr.set_fill_tail(true);
-        self.hdr.set_dirty(true);
-        self.hdr.set_occ(if occ > start {
+        self.header.set_fill_tail(true);
+        self.header.set_dirty(true);
+        self.header.set_occ(if occ > start {
             min(len, occ + count)
         } else if tail_was_blank {
             occ
@@ -590,11 +590,11 @@ impl<'a, T> RowMut<'a, T> {
         // reset's fill, then defaults appended by `grow`. If both tail
         // ends match what this reset writes, only the prefix needs work.
         let len = self.cells.len();
-        let mut occ = self.hdr.occ();
+        let mut occ = self.header.occ();
         let mut proto = T::default();
         proto.reset(template);
         if occ < len {
-            if !self.hdr.fill_tail() && proto == T::default() {
+            if !self.header.fill_tail() && proto == T::default() {
                 // The header says the last cell isn't a fill, so the tail is
                 // defaults throughout (a fill value is followed by defaults
                 // only where `grow` added them, which it does after a fill
@@ -619,14 +619,14 @@ impl<'a, T> RowMut<'a, T> {
                 item.reset(template);
             }
         }
-        self.hdr.set_occ(0);
-        self.hdr.set_flags(RowFlags::empty());
-        self.hdr.set_has_extras(false);
-        self.hdr.set_has_styles(template.carries_style());
-        self.hdr.set_prompt(SemanticPrompt::None);
-        self.hdr
+        self.header.set_occ(0);
+        self.header.set_flags(RowFlags::empty());
+        self.header.set_has_extras(false);
+        self.header.set_has_styles(template.carries_style());
+        self.header.set_prompt(SemanticPrompt::None);
+        self.header
             .set_fill_tail(ends_with_fill(std::slice::from_ref(&proto)));
-        self.hdr.set_dirty(true);
+        self.header.set_dirty(true);
         self.clear_marks();
     }
 }
@@ -639,18 +639,18 @@ pub(crate) fn ends_with_fill<T: GridSquare + Default + PartialEq>(cells: &[T]) -
 }
 
 impl<T> Deref for RowMut<'_, T> {
-    type Target = RowHdr;
+    type Target = RowHeader;
 
     #[inline]
-    fn deref(&self) -> &RowHdr {
-        self.hdr
+    fn deref(&self) -> &RowHeader {
+        self.header
     }
 }
 
 impl<T> DerefMut for RowMut<'_, T> {
     #[inline]
-    fn deref_mut(&mut self) -> &mut RowHdr {
-        self.hdr
+    fn deref_mut(&mut self) -> &mut RowHeader {
+        self.header
     }
 }
 
@@ -660,9 +660,9 @@ impl<'a, T> IntoIterator for RowMut<'a, T> {
 
     #[inline]
     fn into_iter(self) -> slice::IterMut<'a, T> {
-        self.hdr.set_occ(self.cells.len());
-        self.hdr.or_fill_tail(true);
-        self.hdr.set_dirty(true);
+        self.header.set_occ(self.cells.len());
+        self.header.or_fill_tail(true);
+        self.header.set_dirty(true);
         self.cells.iter_mut()
     }
 }

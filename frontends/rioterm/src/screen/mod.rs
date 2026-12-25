@@ -5084,7 +5084,7 @@ impl Screen<'_> {
                 for line in dirty_lines {
                     terminal
                         .grid
-                        .hdr_mut(rio_backend::crosswords::pos::Line(line))
+                        .header_mut(rio_backend::crosswords::pos::Line(line))
                         .set_dirty(true);
                 }
                 drop(terminal);

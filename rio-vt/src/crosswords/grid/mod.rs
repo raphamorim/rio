@@ -16,7 +16,7 @@ mod tests;
 use crate::crosswords::pos::Pos;
 use crate::crosswords::Cursor;
 use crate::crosswords::{Column, Line};
-use row::{Row, RowHdr};
+use row::{Row, RowHeader};
 use std::cmp::{max, min};
 use std::ops::{Bound, Deref, Index, IndexMut, Range, RangeBounds};
 use storage::Storage;
@@ -735,7 +735,7 @@ use crate::crosswords::style::{Style, StyleId, DEFAULT_STYLE_ID};
 
 // A guard on a row's size in the ring (every row pays for it, as in
 // Ghostty): one `u64`. Set it again, on purpose, when a field is added.
-const _: () = assert!(std::mem::size_of::<RowHdr>() == 8);
+const _: () = assert!(std::mem::size_of::<RowHeader>() == 8);
 
 impl Grid<Square> {
     /// Compress cold history (see `grid::compress`): the history rows
@@ -805,7 +805,7 @@ impl Grid<Square> {
     pub fn reclaim_extras(&mut self) {
         let live = self.collect_live_ids(
             |sq| sq.extras_id_checked(),
-            |hdr| !hdr.has_extras(),
+            |header| !header.has_extras(),
             |b| &b.extras,
         );
         self.extras_table.sweep_unmarked(&live);
@@ -825,7 +825,7 @@ impl Grid<Square> {
     fn collect_live_ids(
         &self,
         id_of: impl Fn(&Square) -> Option<u16>,
-        skip_row: impl Fn(RowHdr) -> bool,
+        skip_row: impl Fn(RowHeader) -> bool,
         packed_ids: impl Fn(&compress::Block<Square>) -> &[u16],
     ) -> Vec<u64> {
         let mut live = vec![0u64; ID_BITSET_WORDS];
@@ -838,8 +838,8 @@ impl Grid<Square> {
         // once per block, nothing decoded.
         let mut packed = Vec::new();
         self.raw.walk_cells(
-            |hdr, cells| {
-                if skip_row(hdr) {
+            |header, cells| {
+                if skip_row(header) {
                     debug_assert!(
                         cells.iter().all(|sq| id_of(sq).is_none()),
                         "skip_row excluded a row that still carries live ids",
@@ -993,7 +993,7 @@ impl Grid<Square> {
                 sq.style_id_checked()
                     .filter(|&id| id != crate::crosswords::style::DEFAULT_STYLE_ID)
             },
-            |hdr| !hdr.has_styles(),
+            |header| !header.has_styles(),
             |b| &b.styles,
         );
         // Scale the post-sweep re-arm floor with the walk cost, so a big
@@ -1002,8 +1002,12 @@ impl Grid<Square> {
         // sweep can recover would strand novel styles on the default
         // fallback for the whole window. Counts styled rows only, since
         // the walk skips the rest.
-        let walked_cells =
-            self.raw.hdrs().filter(|hdr| hdr.has_styles()).count() * self.raw.columns();
+        let walked_cells = self
+            .raw
+            .headers()
+            .filter(|header| header.has_styles())
+            .count()
+            * self.raw.columns();
         let min_novel = (walked_cells / 256).min(u16::MAX as usize / 4);
         self.style_set.sweep_unmarked(&live, min_novel);
     }
@@ -1080,16 +1084,16 @@ impl<T> Grid<T> {
         self.raw.row(line)
     }
 
-    /// The row's header, its cells left alone (see [`Storage::hdr`]).
+    /// The row's header, its cells left alone (see [`Storage::header`]).
     #[inline]
-    pub fn hdr(&self, line: Line) -> RowHdr {
-        self.raw.hdr(line)
+    pub fn header(&self, line: Line) -> RowHeader {
+        self.raw.header(line)
     }
 
-    /// The row's header to change (see [`Storage::hdr_mut`]).
+    /// The row's header to change (see [`Storage::header_mut`]).
     #[inline]
-    pub fn hdr_mut(&mut self, line: Line) -> &mut RowHdr {
-        self.raw.hdr_mut(line)
+    pub fn header_mut(&mut self, line: Line) -> &mut RowHeader {
+        self.raw.header_mut(line)
     }
 }
 

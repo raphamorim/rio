@@ -129,7 +129,7 @@ impl Grid<Square> {
         if !self.track_reflow_remap
             && !self
                 .raw
-                .rows_where(|hdr| hdr.occ() >= width)
+                .rows_where(|header| header.occ() >= width)
                 .any(should_reflow)
         {
             self.columns = columns;
@@ -250,11 +250,11 @@ impl Grid<Square> {
                 last_row.push_cell(spacer);
             }
             if src_prompt != SemanticPrompt::None {
-                row.hdr_mut()
+                row.header_mut()
                     .set_semantic_prompt(SemanticPrompt::PromptContinuation);
             }
             if src_command_start {
-                row.hdr_mut().remove_flags(RowFlags::COMMAND_START);
+                row.header_mut().remove_flags(RowFlags::COMMAND_START);
             }
 
             // The old row's first cell just landed at the end of the
@@ -418,11 +418,14 @@ impl Grid<Square> {
             self.cursor.pos.col.0 + usize::from(self.cursor.should_wrap && reflow);
         if !self.track_reflow_remap
             && (!reflow || effective_cursor_col <= columns)
-            && self.raw.rows_where(|hdr| hdr.occ() > columns).all(|row| {
-                row.cells().get(columns..).is_none_or(|tail| {
-                    tail.iter().all(|cell| cell.is_empty() || cell.is_fill())
+            && self
+                .raw
+                .rows_where(|header| header.occ() > columns)
+                .all(|row| {
+                    row.cells().get(columns..).is_none_or(|tail| {
+                        tail.iter().all(|cell| cell.is_empty() || cell.is_fill())
+                    })
                 })
-            })
         {
             self.columns = columns;
             if self.cursor.should_wrap && reflow {
