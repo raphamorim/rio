@@ -2438,8 +2438,9 @@ impl<U: EventListener> Crosswords<U> {
     /// The row no longer soft-wraps into the one below it. An edit of
     /// its cells (ICH, DCH, and DECIC and DECDC per row) leaves the text
     /// it wrapped with something else, and a reflow would otherwise join
-    /// lines that were never one. Inside the margins the edit doesn't
-    /// reach the last cell, where the flag lives, so it's cleared here.
+    /// lines that were never one. An edit that ends at a right margin
+    /// doesn't reach the last cell, where the flag lives, so it's cleared
+    /// here; one to the screen's edge overwrites that cell itself.
     /// A leading spacer only exists for a wide character that wrapped, so
     /// it goes with the flag.
     fn reset_row_wrap(&mut self, line: Line) {
@@ -2492,7 +2493,9 @@ impl<U: EventListener> Crosswords<U> {
         let mut row = self.grid.row_mut(line);
         row.or_has_styles(blank.carries_style());
         row.insert_cells(col, right, count, blank);
-        self.reset_row_wrap(line);
+        if right < self.grid.columns() {
+            self.reset_row_wrap(line);
+        }
     }
 
     /// DCH on one row: delete `count` cells at `col`, shifting the
@@ -2519,7 +2522,9 @@ impl<U: EventListener> Crosswords<U> {
         let mut row = self.grid.row_mut(line);
         row.or_has_styles(blank.carries_style());
         row.delete_cells(col, right, count, blank);
-        self.reset_row_wrap(line);
+        if right < self.grid.columns() {
+            self.reset_row_wrap(line);
+        }
     }
 
     /// The left and right margins back at the screen's edges.
