@@ -77,111 +77,7 @@ pub struct Context<T: EventListener> {
     pub spawned_program: String,
     /// The command exited and the pane is held open until a key press.
     pub exited: bool,
-    /// Its scrollback's compression.
-    pub idle: IdleCompression,
     _io_thread: Option<JoinHandle<(Machine<teletypewriter::Pty, T>, performer::State)>>,
-}
-
-#[derive(Default)]
-pub struct IdleCompression {
-    /// What the history was when the last pass over it found nothing left
-    /// (see [`HistoryKey`]): nothing to do until it changes.
-    done: Option<HistoryKey>,
-    /// The history's rows as the last look saw them: rows still arriving
-    /// if they changed.
-    seen: Option<(usize, u64)>,
-}
-
-/// What a pass leaves behind changes with: rows in the history and rows
-/// dropped from it (output), the width (a column resize decompresses all of
-/// it to reflow), the viewport (the history outside it is compressed),
-/// and blocks decoded by reads (scrolling back decodes what it shows, which
-/// the next pass drops).
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct HistoryKey {
-    rows: usize,
-    evicted: u64,
-    columns: usize,
-    display_offset: usize,
-    decodes: u64,
-}
-
-/// What a look at a terminal's scrollback leaves to do.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Look {
-    /// Nothing, until its history changes (see [`HistoryKey`]).
-    Done,
-    /// Something, later: someone else had the terminal, or rows keep
-    /// arriving and a slice of work was done.
-    Later,
-    /// More, now: the time was up first.
-    Soon,
-}
-
-impl<T: EventListener> Context<T> {
-    /// What this terminal's history is, as a pass leaves it.
-    fn history_key(terminal: &Crosswords<T>) -> HistoryKey {
-        use rio_backend::crosswords::grid::Dimensions;
-        HistoryKey {
-            rows: terminal.grid.history_size(),
-            evicted: terminal.grid.lines_evicted(),
-            columns: terminal.grid.columns(),
-            display_offset: terminal.grid.display_offset(),
-            decodes: terminal.history_decodes(),
-        }
-    }
-
-    /// Whether a look at this terminal has something to do (or may: the
-    /// terminal is busy).
-    pub fn compression_pending(&self) -> bool {
-        self.terminal
-            .try_lock()
-            .is_none_or(|terminal| self.idle.done != Some(Self::history_key(&terminal)))
-    }
-
-    /// Compress this terminal's scrollback until `until`.
-    ///
-    /// Only the history outside the viewport is touched (what's on screen,
-    /// and what's in view when scrolled back, stays as it is), a block at a
-    /// time, oldest first; and only when the rows have stopped arriving for a
-    /// look (a second) and no one else has the terminal: the next look tries
-    /// again.
-    pub fn compress_idle_scrollback(&mut self, until: std::time::Instant) -> Look {
-        self.compress_while(|| std::time::Instant::now() < until)
-    }
-
-    /// [`Self::compress_idle_scrollback`] with `time_left` for the clock,
-    /// asked between steps.
-    fn compress_while(&mut self, mut time_left: impl FnMut() -> bool) -> Look {
-        // Not while someone has it (the reader parsing a flood, a frame).
-        let Some(mut terminal) = self.terminal.try_lock() else {
-            return Look::Later;
-        };
-        let key = Self::history_key(&terminal);
-        if self.idle.done == Some(key) {
-            return Look::Done;
-        }
-        // The other terminals' looks took this one's time.
-        if !time_left() {
-            return Look::Soon;
-        }
-        // Rows still arriving (a build, `tail -f`): nothing is done until
-        // they pause for a look (the looks are a second apart), so a flood
-        // is left alone.
-        let rows = (key.rows, key.evicted);
-        if self.idle.seen.replace(rows).is_some_and(|r| r != rows) {
-            return Look::Later;
-        }
-        loop {
-            if !terminal.compress_history(Some(1)) {
-                self.idle.done = Some(key);
-                return Look::Done;
-            }
-            if !time_left() {
-                return Look::Soon;
-            }
-        }
-    }
 }
 
 impl<T: rio_backend::event::EventListener> Drop for Context<T> {
@@ -354,7 +250,6 @@ pub fn create_dead_context<T: rio_backend::event::EventListener>(
         title_dirty: false,
         spawned_program: String::new(),
         exited: false,
-        idle: IdleCompression::default(),
         _io_thread: None,
     }
 }
@@ -437,6 +332,7 @@ impl<T: EventListener + Clone + std::marker::Send + 'static> ContextManager<T> {
             config.scrollback_history_limit,
         );
         terminal.set_grapheme_clustering(config.grapheme_clustering);
+        terminal.set_compress_when_quiet(config.scrollback_compression);
         terminal.set_default_colors(config.colors);
         // The application answers `q;grapheme=` by shaping the cluster
         // with the grid rasterizer (`GlyphProtocolGraphemeQuery`).
@@ -563,7 +459,6 @@ impl<T: EventListener + Clone + std::marker::Send + 'static> ContextManager<T> {
             title_dirty: false,
             spawned_program: spawned_program_name(config),
             exited: false,
-            idle: IdleCompression::default(),
             _io_thread: io_thread,
         };
         context.title = ContextTitle {
@@ -1392,11 +1287,6 @@ impl<T: EventListener + Clone + std::marker::Send + 'static> ContextManager<T> {
     }
 
     #[inline]
-    pub fn contexts(&self) -> &SmallVec<[ContextGrid<T>; DEFAULT_CONTEXT_CAPACITY]> {
-        &self.contexts
-    }
-
-    #[inline]
     pub fn current_grid_len(&self) -> usize {
         self.contexts[self.current_index].len()
     }
@@ -1847,206 +1737,6 @@ pub mod test {
                 _ => {}
             }
         }
-    }
-
-    fn idle_test_context() -> Context<VoidListener> {
-        use rio_backend::config::layout::Margin;
-        use rio_backend::sugarloaf::layout::TextDimensions;
-        let text = TextDimensions {
-            scale: 1.0,
-            width: 18.,
-            height: 9.,
-        };
-        let cell = rio_backend::sugarloaf::layout::CellMetrics {
-            cell_width: 18,
-            cell_height: 9,
-            cell_baseline: 0,
-            face_width: 18.0,
-            face_height: 9.0,
-            face_y: 0.0,
-        };
-        let dimension = ContextDimension::build(
-            1200.0,
-            800.0,
-            text,
-            cell,
-            1.0,
-            14.0,
-            Margin::default(),
-        );
-        let mut ctx =
-            create_mock_context(VoidListener {}, WindowId::from(0), 0, dimension);
-        // (A dead context keeps no history.)
-        let terminal = Crosswords::new(
-            ctx.dimension,
-            CursorShape::Block,
-            VoidListener {},
-            WindowId::from(0),
-            0,
-            10_000,
-        );
-        ctx.terminal = Arc::new(TerminalLock::new(terminal));
-        ctx
-    }
-
-    fn feed_lines(ctx: &Context<VoidListener>, from: usize, n: usize) {
-        use rio_backend::performer::handler::Processor;
-        let mut parser = Processor::default();
-        let mut terminal = ctx.terminal.lock();
-        for i in from..from + n {
-            parser.advance(
-                &mut *terminal,
-                format!("\x1b[3{}mline {i}\x1b[0m of some output\r\n", i % 8).as_bytes(),
-            );
-        }
-    }
-
-    fn compressed(ctx: &Context<VoidListener>) -> usize {
-        ctx.terminal.lock().history_memory().compressed_rows
-    }
-
-    fn plain(ctx: &Context<VoidListener>) -> usize {
-        ctx.terminal.lock().history_memory().plain_rows
-    }
-
-    /// One look with all the time it wants (rows that arrived since the
-    /// last look make it a pause: it does nothing).
-    fn look_once(ctx: &mut Context<VoidListener>) -> Look {
-        ctx.compress_while(|| true)
-    }
-
-    /// Looks, with all the time they want, until the rows have paused.
-    fn look(ctx: &mut Context<VoidListener>) -> Look {
-        match look_once(ctx) {
-            Look::Later => look_once(ctx),
-            done => done,
-        }
-    }
-
-    /// A look the clock allows `steps` steps (one: time is up after it).
-    fn look_for(ctx: &mut Context<VoidListener>, steps: usize) -> Look {
-        let mut asked = 0;
-        ctx.compress_while(|| {
-            asked += 1;
-            asked <= steps
-        })
-    }
-
-    #[test]
-    fn a_terminals_history_is_compressed_and_left_alone_until_it_changes() {
-        let mut ctx = idle_test_context();
-        feed_lines(&ctx, 0, 3_000);
-        assert_eq!(look(&mut ctx), Look::Done);
-        let done = compressed(&ctx);
-        assert!(done >= 2_000, "{done}");
-        assert!(plain(&ctx) < 512);
-        // Nothing new: not looked over again (no time needed either).
-        assert!(ctx.idle.done.is_some());
-        assert_eq!(ctx.compress_while(|| false), Look::Done);
-        // Rows arriving: compressed too.
-        feed_lines(&ctx, 3_000, 2_000);
-        assert_eq!(look(&mut ctx), Look::Done);
-        assert!(compressed(&ctx) > done);
-        assert!(plain(&ctx) < 512);
-    }
-
-    #[test]
-    fn a_wake_finds_work_only_when_the_terminal_changed() {
-        let mut ctx = idle_test_context();
-        // Nothing yet looked at: pending.
-        feed_lines(&ctx, 0, 3_000);
-        assert!(ctx.compression_pending());
-        assert_eq!(look(&mut ctx), Look::Done);
-        // Done: a redraw or output with no new rows starts nothing.
-        assert!(!ctx.compression_pending());
-        // Rows arrive: pending again.
-        feed_lines(&ctx, 3_000, 100);
-        assert!(ctx.compression_pending());
-        assert_eq!(look(&mut ctx), Look::Done);
-        assert!(!ctx.compression_pending());
-        // Busy terminal: it may have changed, so pending.
-        let held = ctx.terminal.lock();
-        assert!(ctx.compression_pending());
-        drop(held);
-    }
-
-    #[test]
-    fn what_changes_the_history_without_rows_is_compressed_again() {
-        use rio_backend::crosswords::grid::Scroll;
-        use rio_backend::crosswords::pos::{Column, Line};
-        use rio_backend::crosswords::CrosswordsSize;
-        let mut ctx = idle_test_context();
-        feed_lines(&ctx, 0, 3_000);
-        assert_eq!(look(&mut ctx), Look::Done);
-        assert!(plain(&ctx) < 512);
-        // A column resize decompresses it all to reflow (no rows arrive).
-        ctx.terminal.lock().resize(CrosswordsSize::new(90, 40));
-        assert!(plain(&ctx) > 2_000);
-        assert_eq!(look(&mut ctx), Look::Done);
-        // (What's left plain: the screen and pages the history shares.)
-        assert!(plain(&ctx) < 1024, "{}", plain(&ctx));
-        // Scrolled up, read, and back between two looks: what the frames
-        // decoded is dropped by the next one.
-        ctx.terminal.lock().scroll_display(Scroll::Top);
-        {
-            // What a frame at the top reads, which decodes the block.
-            let terminal = ctx.terminal.lock();
-            let top = -(terminal.history_size() as i32);
-            let before = terminal.history_decodes();
-            let mut line = top;
-            while terminal.history_decodes() == before {
-                let _ = terminal.grid[Line(line)][Column(0)].c();
-                line += 1;
-            }
-            assert!(terminal.history_memory().decoded_bytes > 0);
-        }
-        ctx.terminal.lock().scroll_display(Scroll::Bottom);
-        assert_eq!(look(&mut ctx), Look::Done);
-        assert_eq!(ctx.terminal.lock().history_memory().decoded_bytes, 0);
-    }
-
-    #[test]
-    fn the_viewport_stays_as_it_is_and_the_history_around_it_is_compressed() {
-        use rio_backend::crosswords::grid::Scroll;
-        use rio_backend::crosswords::pos::{Column, Line};
-        let mut ctx = idle_test_context();
-        feed_lines(&ctx, 0, 3_000);
-        // Scrolled back by 2,000 lines: what's in view isn't touched, and
-        // the history on both sides of it is compressed.
-        ctx.terminal.lock().scroll_display(Scroll::Delta(2_000));
-        assert_eq!(look(&mut ctx), Look::Done);
-        assert!(plain(&ctx) < 1024, "{}", plain(&ctx));
-        // Reading the viewport decodes nothing.
-        let terminal = ctx.terminal.lock();
-        let before = terminal.history_decodes();
-        let top = -(terminal.grid.display_offset() as i32);
-        for line in top..top + 40 {
-            let _ = terminal.grid[Line(line)][Column(0)].c();
-        }
-        assert_eq!(terminal.history_decodes(), before);
-        // Below it is compressed: reading there decodes.
-        let _ = terminal.grid[Line(top + 40 + 600)][Column(0)].c();
-        assert!(terminal.history_decodes() > before);
-    }
-
-    #[test]
-    fn flowing_output_is_left_alone_until_it_pauses() {
-        let mut ctx = idle_test_context();
-        feed_lines(&ctx, 0, 3_000);
-        assert_eq!(look(&mut ctx), Look::Done);
-        for round in 0..3 {
-            // A whole history's worth between two looks: no work, back in
-            // a second.
-            feed_lines(&ctx, 3_000 + round * 10_000, 10_000);
-            let before = plain(&ctx);
-            assert_eq!(look_once(&mut ctx), Look::Later, "round {round}");
-            assert_eq!(plain(&ctx), before, "round {round}");
-        }
-        // Rows stop: the next look works, a step at a time.
-        assert_eq!(look_for(&mut ctx, 1), Look::Soon);
-        assert_eq!(look(&mut ctx), Look::Done);
-        // (What's left plain: the screen and pages the history shares.)
-        assert!(plain(&ctx) < 1024, "{}", plain(&ctx));
     }
 
     #[test]

@@ -46,7 +46,7 @@ use std::sync::Arc;
 #[cfg(feature = "pty")]
 use std::thread::{Builder, JoinHandle};
 #[cfg(feature = "pty")]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Like `thread::spawn`, but with a `name` argument.
 #[cfg(feature = "pty")]
@@ -81,6 +81,20 @@ pub fn raise_io_thread_priority() {
 
 #[cfg(feature = "pty")]
 const READ_BUFFER_SIZE: usize = 0x10_0000;
+
+/// How long nothing may have woken the reader before it compresses the
+/// terminal's history (when the terminal asks for it).
+#[cfg(all(feature = "pty", not(test)))]
+const QUIET_BEFORE_COMPRESSING: Duration = Duration::from_secs(1);
+#[cfg(all(feature = "pty", test))]
+const QUIET_BEFORE_COMPRESSING: Duration = Duration::from_millis(50);
+/// The most one step of compression takes, a block at a time.
+#[cfg(feature = "pty")]
+const COMPRESS_STEP: Duration = Duration::from_millis(1);
+/// How long the reader leaves the terminal alone between two steps, or
+/// after finding it in use, so frames and output get the lock.
+#[cfg(feature = "pty")]
+const COMPRESS_PAUSE: Duration = Duration::from_millis(10);
 /// Max bytes per read(2). Draining the whole tty queue in one giant
 /// read and then parking in poll serializes against the writer;
 /// reading in bounded chunks, with a parse between chunks, keeps the
@@ -180,6 +194,9 @@ pub struct Machine<T: teletypewriter::EventedPty, U: EventListener> {
     event_proxy: U,
     window_id: WindowId,
     route_id: usize,
+    /// Whether to compress the terminal's history when it's quiet (the
+    /// terminal's setting, read without its lock).
+    compress_when_quiet: Arc<AtomicBool>,
 }
 
 #[cfg(feature = "pty")]
@@ -189,6 +206,13 @@ pub struct State {
     /// Deadline of the terminal's active synchronized update, refreshed
     /// whenever the terminal lock is held.
     sync_deadline: Option<Instant>,
+    /// When the reader next looks at compressing the history (see
+    /// [`Machine::compress_quietly`]); armed by every wakeup, so it is
+    /// reached once output (and everything else) has paused.
+    quiet_deadline: Option<Instant>,
+    /// What the history was like when a compression pass last found
+    /// nothing left to do.
+    compressed: Option<crate::crosswords::HistoryKey>,
 }
 
 #[cfg(feature = "pty")]
@@ -246,13 +270,23 @@ where
         // Installed last: a terminal whose machine could not be made
         // keeps sending its replies to the owner as events.
         let reply_writes = writes.clone();
-        terminal
-            .lock()
-            .set_reply_sink(Some(crate::crosswords::ReplySink(Box::new(
+        let wake_writes = writes.clone();
+        let compress_when_quiet = {
+            let mut terminal = terminal.lock();
+            terminal.set_reply_sink(Some(crate::crosswords::ReplySink(Box::new(
                 move |reply: String| {
                     let _ = reply_writes.send(Msg::Input(Cow::Owned(reply.into_bytes())));
                 },
             ))));
+            // Moving the viewport is no output: the reader is told, so
+            // what that leaves to compress is looked at once it's quiet.
+            terminal.set_viewport_wake(Some(crate::crosswords::ViewportWake(Box::new(
+                move || {
+                    let _ = wake_writes.send(Msg::Wake);
+                },
+            ))));
+            terminal.compress_when_quiet_flag()
+        };
 
         Ok(Machine {
             receiver: PeekableReceiver::new(receiver),
@@ -266,6 +300,7 @@ where
             event_proxy,
             window_id,
             route_id,
+            compress_when_quiet,
         })
     }
 
@@ -420,7 +455,7 @@ where
             match msg {
                 // Bytes for the PTY are the writer's; this channel only
                 // ever carries what the writer passed on, so none come.
-                Msg::Input(_) | Msg::Reply(_) => (),
+                Msg::Input(_) | Msg::Reply(_) | Msg::Wake => (),
                 Msg::Resize(window_size) => {
                     let _ = self.pty.set_winsize(window_size.into());
                 }
@@ -520,8 +555,10 @@ where
 
         loop {
             // Wakeup the event loop when a synchronized update timeout was reached.
-            let timeout = state
-                .sync_deadline
+            let timeout = [state.sync_deadline, state.quiet_deadline]
+                .into_iter()
+                .flatten()
+                .min()
                 .map(|deadline| deadline.saturating_duration_since(Instant::now()));
 
             events.clear();
@@ -546,8 +583,17 @@ where
             }
 
             if events.is_empty() && self.receiver.peek().is_none() {
+                // Nothing woke the reader for the whole wait.
+                if state.quiet_deadline.is_some_and(|d| d <= Instant::now()) {
+                    self.compress_quietly(state);
+                }
                 continue;
             }
+            // Whatever it was, the wait for quiet starts again.
+            state.quiet_deadline = self
+                .compress_when_quiet
+                .load(Ordering::Relaxed)
+                .then(|| Instant::now() + QUIET_BEFORE_COMPRESSING);
 
             // Handle control messages, if there are any.
             if !self.drain_recv_channel() {
@@ -593,6 +639,39 @@ where
                     }
                     _ => (),
                 }
+            }
+        }
+    }
+
+    /// The wait for quiet is over: compress the terminal's history, a step
+    /// of at most a millisecond, outside the viewport, oldest first. Only
+    /// while no one else has the terminal (the next try is a few
+    /// milliseconds on), and the pause between steps lets a frame or a
+    /// burst of output take it. Done when there's nothing left, until
+    /// something changes what there is (see `Crosswords::history_key`);
+    /// anything that wakes the reader starts the wait over.
+    fn compress_quietly(&mut self, state: &mut State) {
+        state.quiet_deadline = None;
+        if !self.compress_when_quiet.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(mut terminal) = self.terminal.try_lock_reader() else {
+            state.quiet_deadline = Some(Instant::now() + COMPRESS_PAUSE);
+            return;
+        };
+        let key = terminal.history_key();
+        if state.compressed == Some(key) {
+            return;
+        }
+        let until = Instant::now() + COMPRESS_STEP;
+        loop {
+            if !terminal.compress_history(Some(1)) {
+                state.compressed = Some(key);
+                return;
+            }
+            if Instant::now() >= until {
+                state.quiet_deadline = Some(Instant::now() + COMPRESS_PAUSE);
+                return;
             }
         }
     }
@@ -788,6 +867,9 @@ where
                     }
                     Msg::Resize(size) => {
                         let _ = self.control.send(Msg::Resize(size));
+                    }
+                    Msg::Wake => {
+                        let _ = self.control.send(Msg::Wake);
                     }
                     Msg::Shutdown => {
                         stopping = true;

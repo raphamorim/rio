@@ -267,10 +267,10 @@ pub struct Config {
         rename = "scrollback-history-limit"
     )]
     pub scrollback_history_limit: usize,
-    /// Compress the scrollback of terminals no one has used for a few
-    /// seconds (no input, keys, mouse or wheel). It reads the same, takes a
-    /// fraction of the memory, and is decoded when scrolled back to. The
-    /// history limit counts lines either way.
+    /// Compress the scrollback of a terminal once its output has paused for
+    /// a second. It reads the same, takes a fraction of the memory, and is
+    /// decoded when scrolled back to. The history limit counts lines either
+    /// way.
     #[serde(default = "default_bool_true", rename = "scrollback-compression")]
     pub scrollback_compression: bool,
     #[serde(default = "effects::Effects::default")]

@@ -16,7 +16,7 @@ use crate::bindings::{
 };
 use crate::context;
 use crate::context::renderable::RenderableContent;
-use crate::context::{next_rich_text_id, process_open_url, ContextManager, Look};
+use crate::context::{next_rich_text_id, process_open_url, ContextManager};
 use crate::crosswords::{
     grid::{Dimensions, Scroll},
     pos::{Column, Pos, Side},
@@ -575,9 +575,16 @@ impl Screen<'_> {
         // them the new one.
         let colors = rio_backend::config::colors::term::List::from(&config.colors);
         self.context_manager.config.colors = colors;
+        self.context_manager.config.scrollback_compression =
+            config.scrollback_compression;
         for grid in self.context_manager.contexts_mut() {
             for item in grid.contexts_mut().values_mut() {
-                item.val.terminal.lock().set_default_colors(colors);
+                let mut terminal = item.val.terminal.lock();
+                terminal.set_default_colors(colors);
+                // On or off: the reader looks at the flag the next time it's
+                // quiet (turning it on is noticed after the next output or
+                // scroll).
+                terminal.set_compress_when_quiet(config.scrollback_compression);
             }
         }
         if let Some(mut island) = old_island {
@@ -639,9 +646,6 @@ impl Screen<'_> {
 
         // Update keyboard config in context manager
         self.context_manager.config.keyboard = config.keyboard.clone();
-        // Tabs and splits opened from now on take it too.
-        self.context_manager.config.scrollback_compression =
-            config.scrollback_compression;
         // New terminals take the reloaded cursor defaults.
         self.context_manager.config.cursor_shape = config.cursor.shape;
         self.context_manager.config.cursor_blinking = config.cursor.blinking;
@@ -2509,32 +2513,6 @@ impl Screen<'_> {
         } else {
             0
         }
-    }
-
-    /// Compress the scrollback of this window's terminals until `until`.
-    /// Returns what's left to do.
-    pub fn compress_idle_scrollback(&mut self, until: std::time::Instant) -> Look {
-        let mut left = Look::Done;
-        if !self.context_manager.config.scrollback_compression {
-            return left;
-        }
-        for context_grid in self.context_manager.contexts_mut() {
-            for item in context_grid.contexts_mut().values_mut() {
-                left = left.max(item.context_mut().compress_idle_scrollback(until));
-            }
-        }
-        left
-    }
-
-    /// Whether a look at any of this window's terminals has something to do.
-    pub fn compression_pending(&self) -> bool {
-        self.context_manager.config.scrollback_compression
-            && self
-                .context_manager
-                .contexts()
-                .iter()
-                .flat_map(|context_grid| context_grid.contexts().values())
-                .any(|item| item.context().compression_pending())
     }
 
     /// Perform one tick of selection auto-scroll.

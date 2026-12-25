@@ -311,7 +311,7 @@ fn machine_with(pty: TestPty) -> Machine<TestPty, VoidListener> {
         VoidListener,
         WindowId::from(0),
         0,
-        0,
+        2_000,
     );
     Machine::new(
         Arc::new(TerminalLock::new(terminal)),
@@ -2082,4 +2082,96 @@ fn sync_hold_times_out_and_wakes_the_renderer() {
         "woken after {elapsed:?}, before the deadline"
     );
     assert!(!terminal.lock().synchronized_output());
+}
+
+/// `lines` lines of output, fed to `terminal`.
+fn feed_history(terminal: &mut Crosswords<VoidListener>, lines: usize) {
+    let mut processor = handler::Processor::default();
+    let mut text = String::new();
+    for line in 0..lines {
+        text.push_str(&format!("\x1b[3{}mline {line} of the output\r\n", line % 8));
+    }
+    processor.advance(terminal, text.as_bytes());
+}
+
+fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !ready() {
+        assert!(Instant::now() < deadline, "{what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn a_quiet_terminal_has_its_history_compressed_by_the_reader() {
+    let machine = machine(Vec::new(), None);
+    let terminal = Arc::clone(&machine.terminal);
+    feed_history(&mut terminal.lock(), 1_500);
+    terminal.lock().set_compress_when_quiet(true);
+    assert_eq!(terminal.lock().history_memory().compressed_rows, 0);
+    let channel = machine.channel();
+    let worker = machine.spawn();
+
+    // Nothing wakes the reader but this: the wait for quiet starts, and
+    // ends with the history compressed.
+    channel.send(Msg::Wake).unwrap();
+    wait_for("the history is compressed", || {
+        terminal.lock().history_memory().compressed_rows > 1_000
+    });
+    // Compressed oldest first, then all of it: what's on the screen stays.
+    wait_for("nothing is left plain but the edges", || {
+        terminal.lock().history_memory().plain_rows < 512
+    });
+
+    channel.send(Msg::Shutdown).unwrap();
+    worker.join().unwrap();
+}
+
+#[test]
+fn a_terminal_that_did_not_ask_is_left_plain() {
+    let machine = machine(Vec::new(), None);
+    let terminal = Arc::clone(&machine.terminal);
+    feed_history(&mut terminal.lock(), 1_500);
+    let channel = machine.channel();
+    let worker = machine.spawn();
+
+    channel.send(Msg::Wake).unwrap();
+    std::thread::sleep(QUIET_BEFORE_COMPRESSING * 4);
+    assert_eq!(terminal.lock().history_memory().compressed_rows, 0);
+
+    channel.send(Msg::Shutdown).unwrap();
+    worker.join().unwrap();
+}
+
+#[test]
+fn scrolling_back_wakes_the_reader_to_drop_what_it_decoded() {
+    use crate::crosswords::grid::Scroll;
+    let machine = machine(Vec::new(), None);
+    let terminal = Arc::clone(&machine.terminal);
+    feed_history(&mut terminal.lock(), 1_500);
+    terminal.lock().set_compress_when_quiet(true);
+    let channel = machine.channel();
+    let worker = machine.spawn();
+    channel.send(Msg::Wake).unwrap();
+    wait_for("compressed", || {
+        terminal.lock().history_memory().plain_rows < 512
+    });
+
+    // Scroll to the top: reads decode what's shown, and the move itself
+    // wakes the reader.
+    {
+        let mut t = terminal.lock();
+        t.scroll_display(Scroll::Top);
+        let top = -(t.history_size() as i32);
+        let _ = t.grid[Line(top)][Column(0)].c();
+        assert!(t.history_memory().decoded_bytes > 0);
+    }
+    // Back at the bottom, the decoded copies go once it's quiet.
+    terminal.lock().scroll_display(Scroll::Bottom);
+    wait_for("the decoded copies are dropped", || {
+        terminal.lock().history_memory().decoded_bytes == 0
+    });
+
+    channel.send(Msg::Shutdown).unwrap();
+    worker.join().unwrap();
 }

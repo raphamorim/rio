@@ -60,6 +60,7 @@ use std::mem;
 use std::ops::{Index, IndexMut, Range};
 use std::option::Option;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use vi_mode::{ViModeCursor, ViMotion};
 
@@ -552,6 +553,23 @@ const TITLE_STACK_MAX_DEPTH: usize = 4096;
 // Max size of the keyboard modes.
 const KEYBOARD_MODE_STACK_MAX_DEPTH: usize = 8;
 
+/// What the history looks like to the compression a quiet terminal does
+/// (see [`Crosswords::history_key`]): while it's the same, there is
+/// nothing new to compress.
+#[cfg(any(feature = "pty", test))]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct HistoryKey {
+    rows: usize,
+    evicted: u64,
+    columns: usize,
+    display_offset: usize,
+    decodes: u64,
+}
+
+/// What the terminal does when the viewport moves; see
+/// [`Crosswords::set_viewport_wake`].
+pub struct ViewportWake(pub Box<dyn Fn() + Send>);
+
 /// Where parser replies go when the PTY has a writer thread; see
 /// [`Crosswords::set_reply_sink`].
 pub struct ReplySink(pub Box<dyn Fn(String) + Send>);
@@ -560,6 +578,12 @@ impl std::ops::Deref for ReplySink {
     type Target = dyn Fn(String) + Send;
     fn deref(&self) -> &Self::Target {
         &*self.0
+    }
+}
+
+impl std::fmt::Debug for ViewportWake {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ViewportWake")
     }
 }
 
@@ -585,6 +609,13 @@ where
     /// moment it is produced, when the PTY has a writer thread; see
     /// [`Self::set_reply_sink`]. Without one, replies are events.
     reply_sink: Option<ReplySink>,
+    /// Called when the viewport moves, from the thread that moved it; see
+    /// [`Self::set_viewport_wake`].
+    viewport_wake: Option<ViewportWake>,
+    /// Whether the PTY's reader compresses the history once the output
+    /// has paused; see [`Self::set_compress_when_quiet`]. Shared with the
+    /// reader, which looks at it without the terminal's lock.
+    compress_when_quiet: Arc<AtomicBool>,
     /// The configured palette, so a color query is answered here with
     /// the program's override or the configured color, without a trip
     /// to the owner of the terminal. Unset for an embedder that keeps
@@ -724,6 +755,8 @@ impl<U: EventListener> Crosswords<U> {
             active_charset: CharsetIndex::default(),
             scroll_region,
             reply_sink: None,
+            viewport_wake: None,
+            compress_when_quiet: Arc::new(AtomicBool::new(false)),
             default_colors: None,
             ui_queries_pending: 0,
             event_proxy,
@@ -997,6 +1030,9 @@ impl<U: EventListener> Crosswords<U> {
         // viewport operation from the UI thread, so no PTY drain will
         // announce the damage; ask for the render here.
         if old_display_offset != self.grid.display_offset() {
+            if let Some(wake) = &self.viewport_wake {
+                (wake.0)();
+            }
             self.mark_fully_damaged();
             self.request_render();
             // Scrolling changes image positions on screen
@@ -1509,6 +1545,53 @@ impl<U: EventListener> Crosswords<U> {
     /// [`compress_history`](Self::compress_history) drops.
     pub fn history_decodes(&self) -> u64 {
         self.grid.history_decodes() + self.inactive_grid.history_decodes()
+    }
+
+    /// What [`compress_history`](Self::compress_history) would look at:
+    /// the history's rows, the rows dropped from it, the width, the
+    /// viewport and the blocks reads have decoded. A compression pass that
+    /// found nothing left to do is not run again until this changes.
+    #[cfg(any(feature = "pty", test))]
+    pub(crate) fn history_key(&self) -> HistoryKey {
+        use grid::Dimensions;
+        HistoryKey {
+            rows: self.grid.history_size(),
+            evicted: self.grid.lines_evicted(),
+            columns: self.grid.columns(),
+            display_offset: self.grid.display_offset(),
+            decodes: self.history_decodes(),
+        }
+    }
+
+    /// Have the PTY's reader compress the history, outside the viewport, a
+    /// block at a time, once the output has paused for a second, and
+    /// again after the width or the viewport changed or blocks were
+    /// decoded by reads. Off by default. It works while no one else has
+    /// the terminal, so a frame or a flood is never waited for.
+    pub fn set_compress_when_quiet(&mut self, on: bool) {
+        self.compress_when_quiet.store(on, Ordering::Relaxed);
+    }
+
+    /// Whether [`set_compress_when_quiet`](Self::set_compress_when_quiet)
+    /// is on.
+    pub fn compresses_when_quiet(&self) -> bool {
+        self.compress_when_quiet.load(Ordering::Relaxed)
+    }
+
+    /// The flag behind [`set_compress_when_quiet`](Self::set_compress_when_quiet),
+    /// for the reader.
+    #[cfg(feature = "pty")]
+    pub(crate) fn compress_when_quiet_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.compress_when_quiet)
+    }
+
+    /// Call `wake` whenever the viewport moves, on the thread that moved it
+    /// (the UI's, not the PTY's), without the terminal's lock released
+    /// first: it must not lock the terminal. The PTY's reader sets one to
+    /// restart its wait for quiet, since moving the viewport changes what
+    /// there is to compress and no output announces it.
+    pub fn set_viewport_wake(&mut self, wake: Option<ViewportWake>) {
+        self.viewport_wake = wake;
     }
 
     /// Route parser replies to the PTY's writer thread instead of the
