@@ -977,7 +977,7 @@ fn a_parser_reply_is_written_without_the_event_loop() {
 
     readiness.set_readiness(Ready::readable()).unwrap();
     let reply = written.recv_timeout(Duration::from_secs(5)).unwrap();
-    assert_eq!(reply, b"\x1b[?62;4;6;22;52c".to_vec());
+    assert_eq!(reply, b"\x1b[?62;4;6;21;22;52c".to_vec());
 
     channel.send(Msg::Shutdown).unwrap();
     let (machine, _) = handle.join().unwrap();
@@ -1240,7 +1240,7 @@ fn a_waiting_thread_gets_the_terminal_within_a_chunk_of_asking() {
         let waiter = waiter_against_a_pile(4);
         assert_eq!(
             waiter.written,
-            b"\x1b[?62;4;6;22;52c".to_vec(),
+            b"\x1b[?62;4;6;21;22;52c".to_vec(),
             "the reply was written without the event loop"
         );
         assert_eq!(waiter.first_line, "4", "the rest of the pile followed");
@@ -1409,7 +1409,7 @@ fn an_injected_reply_during_a_handoff_keeps_its_place() {
         let timeout = Duration::from_secs(5);
 
         reader.readiness.set_readiness(Ready::readable()).unwrap();
-        let da = b"\x1b[?62;4;6;22;52c".to_vec();
+        let da = b"\x1b[?62;4;6;21;22;52c".to_vec();
         let dsr = b"\x1b[1;2R".to_vec();
         let mut got = Vec::new();
         while got.len() < 2 * da.len() + dsr.len() {
@@ -1530,7 +1530,7 @@ fn replies_keep_their_place_before_an_owner_answer_in_the_same_read() {
     let timeout = Duration::from_secs(5);
 
     readiness.set_readiness(Ready::readable()).unwrap();
-    let expected = b"\x1b[1;1R\x1b[4;480;640t\x1b[?62;4;6;22;52c".to_vec();
+    let expected = b"\x1b[1;1R\x1b[4;480;640t\x1b[?62;4;6;21;22;52c".to_vec();
     let mut got = Vec::new();
     while got.len() < expected.len() {
         got.extend(written.recv_timeout(timeout).unwrap());
@@ -1843,7 +1843,7 @@ fn a_fence_in_a_later_write_waits_for_the_owners_answer() {
     );
 
     // The owner passes both back, in order, and the fence lifts.
-    let da = b"\x1b[?62;4;6;22;52c".to_vec();
+    let da = b"\x1b[?62;4;6;21;22;52c".to_vec();
     channel
         .send(Msg::Reply(std::borrow::Cow::Owned(da.clone())))
         .unwrap();
@@ -1948,14 +1948,14 @@ fn a_declined_query_lifts_the_fence_without_writing() {
     readiness.set_readiness(Ready::readable()).unwrap();
     assert_eq!(
         written.recv_timeout(timeout).unwrap(),
-        b"\x1b[?62;4;6;22;52c".to_vec()
+        b"\x1b[?62;4;6;21;22;52c".to_vec()
     );
 
     channel.send(Msg::Shutdown).unwrap();
     let (machine, _) = handle.join().unwrap();
     assert_eq!(
         machine.pty.writer.recorded(),
-        b"m\x1b[?62;4;6;22;52c".to_vec()
+        b"m\x1b[?62;4;6;21;22;52c".to_vec()
     );
 }
 
