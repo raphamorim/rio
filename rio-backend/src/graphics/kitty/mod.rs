@@ -3203,7 +3203,7 @@ fn test_resize_widen_unwraps_command_image_follows() {
     // Type a 32-char command. With columns=20 it wraps onto 2 rows;
     // after we widen to columns=50 it will fit on 1 row.
     type_text(&mut term, "$ kitten icat /path/to/image.png");
-    term.linefeed();
+    term.index();
     term.carriage_return();
 
     let cursor_before = term.grid.cursor.pos.row.0;
@@ -3283,7 +3283,7 @@ fn test_resize_narrow_wraps_command_image_follows() {
     term.graphics.cell_height = 20.0;
 
     type_text(&mut term, "$ kitten icat /path/to/image.png");
-    term.linefeed();
+    term.index();
     term.carriage_return();
 
     let cursor_before = term.grid.cursor.pos.row.0;
@@ -3400,12 +3400,12 @@ fn test_debug_widen_visible_layout() {
     term.graphics.cell_height = 20.0;
 
     for _ in 0..18 {
-        term.linefeed();
+        term.index();
     }
     term.carriage_return();
 
     type_text(&mut term, "$ kitten icat /path/to/image.png");
-    term.linefeed();
+    term.index();
     term.carriage_return();
 
     store_red_pixel(&mut term, 1);
@@ -3427,7 +3427,7 @@ fn test_debug_widen_visible_layout() {
     };
     term.place_graphic(placement);
 
-    term.linefeed();
+    term.index();
     term.carriage_return();
     type_text(&mut term, "$ ");
 
@@ -3460,12 +3460,12 @@ fn test_debug_narrow_visible_layout() {
     term.graphics.cell_height = 20.0;
 
     for _ in 0..20 {
-        term.linefeed();
+        term.index();
     }
     term.carriage_return();
 
     type_text(&mut term, "$ kitten icat /path/to/image.png");
-    term.linefeed();
+    term.index();
     term.carriage_return();
 
     store_red_pixel(&mut term, 1);
@@ -3487,7 +3487,7 @@ fn test_debug_narrow_visible_layout() {
     };
     term.place_graphic(placement);
 
-    term.linefeed();
+    term.index();
     term.carriage_return();
     type_text(&mut term, "$ ");
 
@@ -3522,12 +3522,12 @@ fn test_resize_narrow_combined_col_and_row_change() {
     term.graphics.cell_height = 20.0;
 
     for _ in 0..10 {
-        term.linefeed();
+        term.index();
     }
     term.carriage_return();
 
     type_text(&mut term, "$ kitten icat /path/to/image.png");
-    term.linefeed();
+    term.index();
     term.carriage_return();
 
     store_red_pixel(&mut term, 1);
@@ -3549,7 +3549,7 @@ fn test_resize_narrow_combined_col_and_row_change() {
     };
     term.place_graphic(placement);
 
-    term.linefeed();
+    term.index();
     term.carriage_return();
     type_text(&mut term, "$ ");
 
@@ -3619,12 +3619,12 @@ fn test_resize_narrow_with_multi_row_image() {
 
     // Push the cursor down to where icat would normally land.
     for _ in 0..10 {
-        term.linefeed();
+        term.index();
     }
     term.carriage_return();
 
     type_text(&mut term, "$ kitten icat /path/to/image.png");
-    term.linefeed();
+    term.index();
     term.carriage_return();
 
     let placement_row = term.grid.cursor.pos.row.0;
@@ -3658,7 +3658,7 @@ fn test_resize_narrow_with_multi_row_image() {
     );
 
     // Then the next shell prompt.
-    term.linefeed();
+    term.index();
     term.carriage_return();
     type_text(&mut term, "$ ");
 
@@ -3731,13 +3731,13 @@ fn test_resize_narrow_with_cursor_at_bottom_of_screen() {
     // This simulates a terminal session where some history has been
     // built up before icat runs.
     for _ in 0..20 {
-        term.linefeed();
+        term.index();
     }
     term.carriage_return();
 
     // Now run the icat-style sequence.
     type_text(&mut term, "$ kitten icat /path/to/image.png");
-    term.linefeed();
+    term.index();
     term.carriage_return();
 
     let placement_row = term.grid.cursor.pos.row.0;
@@ -3763,7 +3763,7 @@ fn test_resize_narrow_with_cursor_at_bottom_of_screen() {
     term.place_graphic(placement);
 
     // Then the shell prints its next prompt.
-    term.linefeed();
+    term.index();
     term.carriage_return();
     type_text(&mut term, "$ ");
 
@@ -3840,7 +3840,7 @@ fn test_resize_narrow_with_prompt_after_image() {
 
     // Row 0: the command (32 chars, fits at columns=50)
     type_text(&mut term, "$ kitten icat /path/to/image.png");
-    term.linefeed();
+    term.index();
     term.carriage_return();
 
     // Row 1: this is where the image goes. Place it here.
@@ -3865,7 +3865,7 @@ fn test_resize_narrow_with_prompt_after_image() {
     term.place_graphic(placement);
 
     // Then the shell moves to row 2 and prints its prompt.
-    term.linefeed();
+    term.index();
     term.carriage_return();
     type_text(&mut term, "$ ");
 
@@ -3930,7 +3930,7 @@ fn test_resize_widen_unwraps_sixel_follows() {
 
     // 32 chars wrap onto 2 rows at columns=20, fit on 1 at columns=50.
     type_text(&mut term, "$ convert image.png sixel:- 1234");
-    term.linefeed();
+    term.index();
     term.carriage_return();
 
     term.insert_graphic(atlas_graphic(), None, None);
@@ -3974,7 +3974,7 @@ fn test_resize_narrow_wraps_sixel_follows() {
     term.graphics.cell_height = 20.0;
 
     type_text(&mut term, "$ convert image.png sixel:- 1234");
-    term.linefeed();
+    term.index();
     term.carriage_return();
 
     term.insert_graphic(atlas_graphic(), None, None);
@@ -4018,15 +4018,15 @@ fn test_resize_widen_sixel_above_wrap_change_stays_put() {
 
     // Row 0: short label, no wrap. Rows 1-2: the sixel.
     type_text(&mut term, "img");
-    term.linefeed();
+    term.index();
     term.carriage_return();
     term.insert_graphic(atlas_graphic(), None, None);
-    term.linefeed();
+    term.index();
     term.carriage_return();
 
     // Below the image: 32 chars wrap onto 2 rows at columns=20.
     type_text(&mut term, "$ convert image.png sixel:- 1234");
-    term.linefeed();
+    term.index();
     term.carriage_return();
 
     let initial_abs_row = term.graphics.atlas_placements[0].abs_row;
@@ -4067,7 +4067,7 @@ fn test_resize_widen_kitty_above_wrap_change_stays_put() {
     term.graphics.cell_height = 20.0;
 
     type_text(&mut term, "img");
-    term.linefeed();
+    term.index();
     term.carriage_return();
 
     store_red_pixel(&mut term, 1);
@@ -4088,11 +4088,11 @@ fn test_resize_widen_kitty_above_wrap_change_stays_put() {
         cell_y_offset: 0,
     };
     term.place_graphic(placement);
-    term.linefeed();
+    term.index();
     term.carriage_return();
 
     type_text(&mut term, "$ convert image.png sixel:- 1234");
-    term.linefeed();
+    term.index();
     term.carriage_return();
 
     let initial_dest_row = term
@@ -4637,7 +4637,7 @@ fn test_cursor_movement_scrolls_at_screen_bottom() {
 
     // Park the cursor on the bottom row.
     for _ in 0..23 {
-        term.linefeed();
+        term.index();
     }
     assert_eq!(term.grid.cursor.pos.row.0, 23);
 
@@ -4955,14 +4955,14 @@ fn test_kitty_placement_glued_across_ring_saturation_and_expiry() {
 
     // Fill the screen, then scroll into history up to the cap.
     for _ in 0..6 {
-        term.linefeed();
+        term.index();
     }
     assert_eq!(term.history_size(), 3);
     assert_eq!(term.lines_evicted(), 0);
 
     // One more line: the ring is at cap, the oldest row (the image's
     // first) is evicted.
-    term.linefeed();
+    term.index();
     assert_eq!(term.lines_evicted(), 1);
     let stored = term
         .graphics
@@ -4989,7 +4989,7 @@ fn test_kitty_placement_glued_across_ring_saturation_and_expiry() {
 
     // One more eviction takes the image's last row off the ring: the
     // placement expires like kitty's do.
-    term.linefeed();
+    term.index();
     assert_eq!(term.lines_evicted(), 2);
     assert!(
         !term.graphics.kitty_placements.contains_key(&(1, 20)),
@@ -5088,7 +5088,7 @@ fn test_atlas_placement_expires_off_the_ring() {
 
     // Push the image's two rows out of the screen and the 2-line ring.
     for _ in 0..10 {
-        term.linefeed();
+        term.index();
     }
     assert!(
         term.graphics.atlas_placements.is_empty(),
@@ -5379,7 +5379,7 @@ fn test_height_grow_keeps_absolute_base_stable() {
 
     // Build two lines of history, then grow the window taller.
     for _ in 0..5 {
-        term.linefeed();
+        term.index();
     }
     assert_eq!(term.history_size(), 2);
     assert_eq!(term.lines_evicted(), 0);

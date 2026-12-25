@@ -1424,7 +1424,7 @@ impl<U: EventListener> Crosswords<U> {
 
         let semantic = self.grid.semantic;
         if self.grid.cursor.pos.row + 1 >= self.scroll_region.end {
-            self.linefeed();
+            self.index();
         } else {
             self.damage_cursor();
             self.grid.cursor.pos.row += 1;
@@ -4557,7 +4557,7 @@ impl<U: EventListener> Handler for Crosswords<U> {
         ) && (self.grid.cursor.pos.col != Column(0) || self.grid.cursor.should_wrap)
         {
             self.carriage_return();
-            self.linefeed();
+            self.index();
         }
 
         let row = self.grid.cursor.pos.row;
@@ -5223,8 +5223,8 @@ impl<U: EventListener> Handler for Crosswords<U> {
     }
 
     #[inline]
-    fn newline(&mut self) {
-        self.linefeed();
+    fn linefeed(&mut self) {
+        self.index();
 
         if self.mode.contains(Mode::LINE_FEED_NEW_LINE) {
             self.carriage_return();
@@ -5382,8 +5382,8 @@ impl<U: EventListener> Handler for Crosswords<U> {
     }
 
     #[inline]
-    fn linefeed(&mut self) {
-        // A line feed drops a pending wrap, as in xterm: a character
+    fn index(&mut self) {
+        // Moving down drops a pending wrap, as in xterm: a character
         // written after it lands in the last column of the new row
         // rather than wrapping to the row after.
         self.grid.cursor.should_wrap = false;
@@ -6004,7 +6004,7 @@ impl<U: EventListener> Handler for Crosswords<U> {
             self.mark_line_damaged(line);
 
             if scrolling && offset_y < height.saturating_sub(cell_height as u16) {
-                self.linefeed();
+                self.index();
             }
         }
 
@@ -7040,7 +7040,7 @@ impl<U: EventListener> Crosswords<U> {
             return;
         }
         for _ in 0..rows {
-            self.linefeed();
+            self.index();
         }
         if self.grid.cursor.pos.row.0 > 0 {
             self.grid.cursor.pos.row -= 1;
@@ -9608,7 +9608,7 @@ mod tests {
         // it so the sweep keeps its id live.
         for _ in 0..8 {
             cw.goto(Line(3), Column(0));
-            cw.linefeed();
+            cw.index();
         }
         cw.grid.reclaim_styles();
         assert!(cw.grid.styles().iter().any(|s| s.bg == teal));
@@ -9619,7 +9619,7 @@ mod tests {
         let mut cw = make_crosswords();
         for _ in 0..3 {
             cw.input('a');
-            cw.linefeed();
+            cw.index();
         }
         let styled_rows = cw.grid.raw.rows().filter(|r| r.has_styles()).count();
         assert_eq!(styled_rows, 0);
@@ -9778,9 +9778,9 @@ mod tests {
                 fresh_line: false,
             });
             cw.set_semantic_mark(SemanticMark::CommandEnd);
-            cw.linefeed();
-            cw.linefeed();
-            cw.linefeed();
+            cw.index();
+            cw.index();
+            cw.index();
         }
         assert_eq!(cw.grid.history_size(), 6);
         assert_eq!(
@@ -9818,7 +9818,7 @@ mod tests {
 
         let mut cw = make_crosswords();
         for _ in 0..6 {
-            cw.linefeed();
+            cw.index();
         }
         // A two-row prompt: continuation directly below the start.
         cw.grid
@@ -9873,7 +9873,7 @@ mod tests {
     fn grid_iterator_survives_stale_positions() {
         let mut cw = make_crosswords();
         for _ in 0..6 {
-            cw.linefeed();
+            cw.index();
         }
         // Every row has the grid's width (the storage's pages have one),
         // so a walk reaches the end of the history.
@@ -10802,7 +10802,7 @@ mod tests {
         );
         assert_eq!(cw.grid.total_lines(), 1);
 
-        cw.linefeed();
+        cw.index();
         assert_eq!(cw.grid.total_lines(), 2);
     }
 
@@ -10824,14 +10824,14 @@ mod tests {
         assert_eq!(cursor.pos.col, 0);
         assert_eq!(cursor.pos.row, 0);
 
-        cw.linefeed();
+        cw.index();
         let cursor = cw.cursor();
         assert_eq!(cursor.pos.col, 0);
         assert_eq!(cursor.pos.row, 1);
 
         // Keep adding lines but keep cursor at max row
         for _ in 0..20 {
-            cw.linefeed();
+            cw.index();
         }
         let cursor = cw.cursor();
         assert_eq!(cursor.pos.col, 0);
@@ -11224,9 +11224,9 @@ mod tests {
 
         // Write text on multiple lines
         cw.input('A');
-        cw.linefeed();
+        cw.index();
         cw.input('B');
-        cw.linefeed();
+        cw.index();
         cw.input('C');
 
         // Reset damage
@@ -11497,7 +11497,7 @@ mod tests {
         cw.input_str("abcdefghijkl");
         for word in ["ooo", "ppp", "qqq"] {
             cw.carriage_return();
-            cw.linefeed();
+            cw.index();
             cw.input_str(word);
         }
         // History: abcdef. Screen: ghijkl, ooo, ppp, qqq.
@@ -11749,7 +11749,7 @@ mod tests {
         for (i, word) in rows.iter().enumerate() {
             if i > 0 {
                 cw.carriage_return();
-                cw.linefeed();
+                cw.index();
             }
             cw.input_str(word);
         }
@@ -11797,7 +11797,7 @@ mod tests {
         for (i, word) in ["aaa", "bbb", "ccc", "ddd", "eee"].iter().enumerate() {
             if i > 0 {
                 cw.carriage_return();
-                cw.linefeed();
+                cw.index();
             }
             cw.input_str(word);
         }
@@ -13877,7 +13877,7 @@ mod tests {
         // Overfill scrollback so history sits at its cap.
         for i in 0..300 {
             cw.input((b'a' + (i % 26) as u8) as char);
-            cw.linefeed();
+            cw.index();
             cw.carriage_return();
         }
         cw.scroll_display(Scroll::Top);
@@ -13919,7 +13919,7 @@ mod tests {
         let mut cw = new_term(10, 6);
         for i in 0..20 {
             cw.input((b'a' + i as u8) as char);
-            cw.linefeed();
+            cw.index();
             cw.carriage_return();
         }
         cw.scroll_display(crate::crosswords::grid::Scroll::Delta(5));
@@ -13933,7 +13933,7 @@ mod tests {
         // copy.
         cw.set_scrolling_region(1, Some(5));
         cw.grid.cursor.pos = Pos::new(Line(4), Column(0));
-        cw.linefeed();
+        cw.index();
         assert_eq!(cw.display_offset(), 6, "pin did not absorb the scroll");
         assert!(cw.display_offset() <= cw.history_size());
         let still = ScrollDamage {
@@ -13963,7 +13963,7 @@ mod tests {
 
         cw.set_scrolling_region(1, Some(5));
         cw.grid.cursor.pos = Pos::new(Line(4), Column(0));
-        cw.linefeed();
+        cw.index();
         assert_eq!(cw.history_size(), cap, "history can no longer grow");
         assert_eq!(cw.display_offset(), cap, "offset must clamp at the cap");
         let slid = ScrollDamage {
@@ -13980,7 +13980,7 @@ mod tests {
         snapshot_matches_fresh(&mut cw, &mut rows);
         cw.set_scrolling_region(1, Some(3));
         cw.grid.cursor.pos = Pos::new(Line(2), Column(0));
-        cw.linefeed();
+        cw.index();
         assert_eq!(cw.peek_damage_event(), Some(TerminalDamage::Full));
         snapshot_matches_fresh(&mut cw, &mut rows);
     }

@@ -168,8 +168,10 @@ pub trait Handler {
     /// Carriage return.
     fn carriage_return(&mut self) {}
 
-    /// Linefeed.
-    fn linefeed(&mut self) {}
+    /// IND, and the move every line feed starts with: the cursor one row
+    /// down, scrolling at the bottom of the scroll region, and a pending
+    /// wrap dropped.
+    fn index(&mut self) {}
 
     /// Ring the bell.
     ///
@@ -182,11 +184,9 @@ pub trait Handler {
     /// Substitute char under cursor.
     fn substitute(&mut self) {}
 
-    /// LF, VT or FF: a line feed, and a carriage return too in LNM (mode
-    /// 20). IND is [`Handler::linefeed`] alone.
-    fn newline(&mut self) {
-        self.linefeed();
-    }
+    /// LF, VT or FF: [`Handler::index`], and a carriage return too in LNM
+    /// (mode 20). IND is `index` alone.
+    fn linefeed(&mut self) {}
 
     /// Set current position as a tabstop.
     fn set_horizontal_tabstop(&mut self) {}
@@ -1093,7 +1093,7 @@ impl<U: Handler> Perform for Performer<'_, U> {
             C0::BS => self.handler.backspace(),
             C0::CR => self.handler.carriage_return(),
             // A line feed that returns the carriage too in LNM (mode 20).
-            C0::LF | C0::VT | C0::FF => self.handler.newline(),
+            C0::LF | C0::VT | C0::FF => self.handler.linefeed(),
             C0::BEL => self.handler.bell(),
             C0::SUB => self.handler.substitute(),
             C0::SI => self.handler.set_active_charset(CharsetIndex::G0),
@@ -1717,9 +1717,9 @@ impl<U: Handler> Perform for Performer<'_, U> {
             (b'B', intermediates) => {
                 configure_charset!(StandardCharset::Ascii, intermediates)
             }
-            (b'D', []) => self.handler.linefeed(),
+            (b'D', []) => self.handler.index(),
             (b'E', []) => {
-                self.handler.linefeed();
+                self.handler.index();
                 self.handler.carriage_return();
             }
             (b'H', []) => self.handler.set_horizontal_tabstop(),
@@ -2456,55 +2456,51 @@ mod tests {
         }
     }
 
-    /// Counts what the control characters ask of a handler.
+    /// A line feed call the control characters make.
+    #[derive(Debug, PartialEq)]
+    enum Call {
+        Index,
+        Linefeed,
+        CarriageReturn,
+    }
+
+    /// Records which of the line feed calls the control characters make.
     #[derive(Default)]
     struct LineFeedHandler {
-        linefeeds: usize,
-        newlines: usize,
+        calls: Vec<Call>,
     }
 
     impl Handler for LineFeedHandler {
+        fn index(&mut self) {
+            self.calls.push(Call::Index);
+        }
+
         fn linefeed(&mut self) {
-            self.linefeeds += 1;
+            self.calls.push(Call::Linefeed);
+        }
+
+        fn carriage_return(&mut self) {
+            self.calls.push(Call::CarriageReturn);
         }
     }
 
-    /// The same, for one that tells a newline from IND.
-    #[derive(Default)]
-    struct NewlineHandler {
-        linefeeds: usize,
-        newlines: usize,
-    }
-
-    impl Handler for NewlineHandler {
-        fn linefeed(&mut self) {
-            self.linefeeds += 1;
-        }
-
-        fn newline(&mut self) {
-            self.newlines += 1;
-        }
-    }
-
-    // LF, VT and FF are `newline` (a line feed, and a carriage return in
-    // LNM); IND is `linefeed` alone. A handler that only knows `linefeed`
-    // gets all four as before, through the default `newline`.
+    // LF, VT and FF are `linefeed` (an `index`, and a carriage return in
+    // LNM); IND is `index` alone, and NEL an `index` and a carriage return.
     #[test]
-    fn lf_vt_and_ff_are_a_newline_and_ind_a_linefeed() {
-        let mut processor = Processor::default();
-        let mut only_linefeed = LineFeedHandler::default();
-        processor.advance(&mut only_linefeed, b"\n\x0b\x0c\x1bD");
-        assert_eq!(only_linefeed.linefeeds, 4);
-        assert_eq!(only_linefeed.newlines, 0);
-
-        let mut both = NewlineHandler::default();
-        processor.advance(&mut both, b"\n\x0b\x0c\x1bD");
-        assert_eq!(both.newlines, 3);
-        assert_eq!(both.linefeeds, 1);
-        // NEL is IND and a carriage return: a linefeed, not a newline.
-        processor.advance(&mut both, b"\x1bE");
-        assert_eq!(both.newlines, 3);
-        assert_eq!(both.linefeeds, 2);
+    fn lf_vt_and_ff_are_a_linefeed_and_ind_an_index() {
+        let mut handler = LineFeedHandler::default();
+        Processor::default().advance(&mut handler, b"\n\x0b\x0c\x1bD\x1bE");
+        assert_eq!(
+            handler.calls,
+            [
+                Call::Linefeed,
+                Call::Linefeed,
+                Call::Linefeed,
+                Call::Index,
+                Call::Index,
+                Call::CarriageReturn
+            ]
+        );
     }
 
     /// Captures Glyph Protocol replies, to observe `APC 2` dispatch.
