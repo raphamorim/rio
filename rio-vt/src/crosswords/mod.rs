@@ -1197,7 +1197,7 @@ impl<U: EventListener> Crosswords<U> {
 
         // Reset scrolling region and margins.
         self.scroll_region = Line(0)..Line(self.grid.screen_lines() as i32);
-        self.horizontal_margins = 0..self.grid.columns();
+        self.reset_horizontal_margins();
 
         // Resize damage information.
         self.damage.resize(num_lines);
@@ -1890,14 +1890,17 @@ impl<U: EventListener> Crosswords<U> {
             self.split_wide_seam(Line(row), right, blank);
         }
 
+        // The span of one row, held while it's written over another:
+        // one buffer for every row moved.
+        let mut span = Vec::with_capacity(right - left);
         let n = lines as i32;
         if up {
             for dst in region.start.0..region.end.0 - n {
-                self.copy_row_span(Line(dst + n), Line(dst), left, right);
+                self.copy_row_span(Line(dst + n), Line(dst), left, right, &mut span);
             }
         } else {
             for dst in (region.start.0 + n..region.end.0).rev() {
-                self.copy_row_span(Line(dst - n), Line(dst), left, right);
+                self.copy_row_span(Line(dst - n), Line(dst), left, right, &mut span);
             }
         }
         let vacated = if up {
@@ -1936,13 +1939,25 @@ impl<U: EventListener> Crosswords<U> {
     }
 
     /// Copy the cells `left..right` of row `src` over the same cells of
-    /// row `dst`, keeping the WRAPLINE bit of `dst`'s last cell.
-    fn copy_row_span(&mut self, src: Line, dst: Line, left: usize, right: usize) {
+    /// row `dst`, keeping the WRAPLINE bit of `dst`'s last cell. `span`
+    /// holds the cells in between; its contents are the caller's to
+    /// ignore.
+    fn copy_row_span(
+        &mut self,
+        src: Line,
+        dst: Line,
+        left: usize,
+        right: usize,
+        span: &mut Vec<Square>,
+    ) {
         use crate::crosswords::grid::marks::MarkList;
         use crate::crosswords::grid::row::RowFlags;
         let columns = self.grid.columns();
         let src_row = self.grid.row(src);
-        let cells: Vec<Square> = src_row.cells()[left..right].to_vec();
+        span.clear();
+        span.extend_from_slice(&src_row.cells()[left..right]);
+        // (Collecting nothing doesn't allocate: a row without marks costs
+        // no heap.)
         let marks: Vec<(usize, MarkList)> = src_row
             .marks()
             .iter()
@@ -1959,7 +1974,7 @@ impl<U: EventListener> Crosswords<U> {
         {
             let (header, row_cells) = row.header_and_cells();
             let wrapline = row_cells[columns - 1].wrapline();
-            row_cells[left..right].copy_from_slice(&cells);
+            row_cells[left..right].copy_from_slice(span);
             if right == columns {
                 row_cells[columns - 1].set_wrapline(wrapline);
                 header.set_fill_tail(true);
@@ -2505,6 +2520,12 @@ impl<U: EventListener> Crosswords<U> {
         row.or_has_styles(blank.carries_style());
         row.delete_cells(col, right, count, blank);
         self.reset_row_wrap(line);
+    }
+
+    /// The left and right margins back at the screen's edges.
+    #[inline]
+    fn reset_horizontal_margins(&mut self) {
+        self.horizontal_margins = 0..self.grid.columns();
     }
 
     /// Whether the left and right margins (DECSLRM) are narrower than
@@ -3472,7 +3493,7 @@ impl<U: EventListener> Crosswords<U> {
         // Setting 132 column font makes no sense, but run the other side effects.
         // Reset DECLRMM and the margins, then clear the scrolling region.
         self.mode.remove(Mode::LEFT_RIGHT_MARGIN);
-        self.horizontal_margins = 0..self.columns();
+        self.reset_horizontal_margins();
         self.set_scrolling_region(1, None);
 
         // Clear grid.
@@ -4265,7 +4286,7 @@ impl<U: EventListener> Handler for Crosswords<U> {
             NamedPrivateMode::LeftRightMarginMode => {
                 // The margins go back to the screen edges with the mode.
                 self.mode.remove(Mode::LEFT_RIGHT_MARGIN);
-                self.horizontal_margins = 0..self.columns();
+                self.reset_horizontal_margins();
             }
             NamedPrivateMode::ColumnMode => self.deccolm(),
             NamedPrivateMode::BlinkingCursor if !self.ignore_blink_mode => {
@@ -4471,7 +4492,7 @@ impl<U: EventListener> Handler for Crosswords<U> {
         // Reset the margins, origin mode and the cursor first, as xterm
         // does.
         self.scroll_region = Line(0)..Line(self.grid.screen_lines() as i32);
-        self.horizontal_margins = 0..self.grid.columns();
+        self.reset_horizontal_margins();
         self.mode.remove(Mode::ORIGIN);
         self.cursor_set(Some(Line(0)), Some(Column(0)));
 
@@ -4705,7 +4726,7 @@ impl<U: EventListener> Handler for Crosswords<U> {
         self.grid.reset();
         self.inactive_grid.reset();
         self.scroll_region = Line(0)..Line(self.grid.screen_lines() as i32);
-        self.horizontal_margins = 0..self.grid.columns();
+        self.reset_horizontal_margins();
         self.tabs = TabStops::new(self.grid.columns());
         self.title_stack = Vec::new();
         self.modify_other_keys = 0;
