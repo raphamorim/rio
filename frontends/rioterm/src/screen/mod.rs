@@ -281,6 +281,7 @@ impl Screen<'_> {
             title: config.title.clone(),
             keyboard: config.keyboard.clone(),
             scrollback_history_limit: config.scrollback_history_limit,
+            scrollback_compression: config.scrollback_compression,
             grapheme_clustering: config.grapheme_clustering,
             colors: rio_backend::config::colors::term::List::from(&config.colors),
             cursor_shape: config.cursor.shape,
@@ -574,9 +575,16 @@ impl Screen<'_> {
         // them the new one.
         let colors = rio_backend::config::colors::term::List::from(&config.colors);
         self.context_manager.config.colors = colors;
+        self.context_manager.config.scrollback_compression =
+            config.scrollback_compression;
         for grid in self.context_manager.contexts_mut() {
             for item in grid.contexts_mut().values_mut() {
-                item.val.terminal.lock().set_default_colors(colors);
+                let mut terminal = item.val.terminal.lock();
+                terminal.set_default_colors(colors);
+                // On or off: the reader looks at the flag the next time it's
+                // quiet (turning it on is noticed after the next output or
+                // resize).
+                terminal.set_compress_when_quiet(config.scrollback_compression);
             }
         }
         if let Some(mut island) = old_island {

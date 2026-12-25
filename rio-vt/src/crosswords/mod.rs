@@ -60,6 +60,7 @@ use std::mem;
 use std::ops::{Index, IndexMut, Range};
 use std::option::Option;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use vi_mode::{ViModeCursor, ViMotion};
 
@@ -585,6 +586,10 @@ where
     /// moment it is produced, when the PTY has a writer thread; see
     /// [`Self::set_reply_sink`]. Without one, replies are events.
     reply_sink: Option<ReplySink>,
+    /// Whether the PTY's reader compresses the history once the output
+    /// has paused; see [`Self::set_compress_when_quiet`]. Shared with the
+    /// reader, which looks at it without the terminal's lock.
+    compress_when_quiet: Arc<AtomicBool>,
     /// The configured palette, so a color query is answered here with
     /// the program's override or the configured color, without a trip
     /// to the owner of the terminal. Unset for an embedder that keeps
@@ -724,6 +729,7 @@ impl<U: EventListener> Crosswords<U> {
             active_charset: CharsetIndex::default(),
             scroll_region,
             reply_sink: None,
+            compress_when_quiet: Arc::new(AtomicBool::new(false)),
             default_colors: None,
             ui_queries_pending: 0,
             event_proxy,
@@ -1501,6 +1507,29 @@ impl<U: EventListener> Crosswords<U> {
         } else {
             self.grid.history_memory()
         }
+    }
+
+    /// How many blocks of history reads decoded, ever (both screens): what
+    /// to look at to see whether a read (a scroll back, a search) left
+    /// decoded copies, which [`compress_history`](Self::compress_history)
+    /// drops.
+    pub fn history_decodes(&self) -> u64 {
+        self.grid.history_decodes() + self.inactive_grid.history_decodes()
+    }
+
+    /// Have the PTY's reader compress the history, outside the viewport, a
+    /// block at a time, once nothing has woken it for a second (output, a
+    /// resize). Off by default. It works while no one else has the
+    /// terminal, so a frame or a flood is never waited for.
+    pub fn set_compress_when_quiet(&mut self, on: bool) {
+        self.compress_when_quiet.store(on, Ordering::Relaxed);
+    }
+
+    /// The flag behind [`set_compress_when_quiet`](Self::set_compress_when_quiet),
+    /// for the reader.
+    #[cfg(feature = "pty")]
+    pub(crate) fn compress_when_quiet_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.compress_when_quiet)
     }
 
     /// Route parser replies to the PTY's writer thread instead of the

@@ -49,6 +49,9 @@ pub(crate) struct Page<T> {
     pub(crate) state: PageState<T>,
     /// Slots in use.
     pub(crate) live: u16,
+    /// When the page was made: later pages hold newer rows, mostly (a page
+    /// taking recycled slots, or one a reflow kept, may not).
+    pub(crate) seq: u64,
 }
 
 /// The pages of one storage, all of one width.
@@ -74,6 +77,8 @@ pub(crate) struct Pages<T> {
     /// How many of `inherited` are held back from the next new page: 0
     /// when nothing is inherited.
     inherit_depth: usize,
+    /// The next page's `seq`.
+    next_seq: u64,
 }
 
 /// How many pages a big reflow holds back before writing into the oldest
@@ -103,6 +108,7 @@ impl<T> Pages<T> {
             pool,
             inherited: VecDeque::new(),
             inherit_depth: 0,
+            next_seq: 0,
         }
     }
 
@@ -275,6 +281,7 @@ impl<T: Default> Pages<T> {
                 let p = self.insert_page(Page {
                     state: PageState::Live(buf),
                     live: 0,
+                    seq: 0,
                 });
                 self.unsealed = Some((p, 0));
                 (p, 0)
@@ -320,7 +327,9 @@ impl<T: Default> Pages<T> {
         }
     }
 
-    fn insert_page(&mut self, page: Page<T>) -> u32 {
+    fn insert_page(&mut self, mut page: Page<T>) -> u32 {
+        page.seq = self.next_seq;
+        self.next_seq += 1;
         match self.free.pop() {
             Some(p) => {
                 self.pages[p as usize] = page;
@@ -339,6 +348,7 @@ impl<T: Default> Pages<T> {
         self.insert_page(Page {
             state: PageState::Live(buf),
             live: 0,
+            seq: 0,
         })
     }
 
@@ -454,10 +464,12 @@ impl<T> Clone for Pages<T> {
                         PageState::Packed(block) => PageState::Packed(block.clone()),
                     },
                     live: page.live,
+                    seq: page.seq,
                 })
                 .collect(),
             inherited: VecDeque::new(),
             inherit_depth: 0,
+            next_seq: self.next_seq,
             free: self.free.clone(),
             width: self.width,
             stride: self.stride,

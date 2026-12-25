@@ -739,22 +739,27 @@ use crate::crosswords::style::{Style, StyleId, DEFAULT_STYLE_ID};
 const _: () = assert!(std::mem::size_of::<RowHeader>() == 8);
 
 impl Grid<Square> {
-    /// Compress cold history (see `grid::compress`): the history rows
-    /// above the viewport, and the rows the ring keeps past the history
-    /// for a later grow, a block of rows at a time, at most `max_blocks`
+    /// Compress cold history (see `grid::compress`): the history rows not
+    /// in the viewport (above it and, scrolled back, below it), and the
+    /// rows the ring keeps past the history for a later grow, a block of
+    /// rows at a time, oldest first, at most `max_blocks`
     /// new blocks (`None`: all of it). Also drops the decoded copies reads
     /// left. Returns whether there is more to do (`max_blocks` was hit).
     pub fn compress_history(&mut self, max_blocks: Option<usize>) -> bool {
-        // (The ring's shape is the resume cursor's key; the viewport
-        // moving changes `newest`.)
-        let newest = self.screen_lines() + self.display_offset;
-        self.raw.compress_from(newest, max_blocks)
+        self.raw
+            .compress_from(self.screen_lines(), self.display_offset, max_blocks)
     }
 
     /// How much of the history (and the rows the ring keeps past it) is
     /// compressed, and its memory.
     pub fn history_memory(&self) -> compress::HistoryMemory {
         self.raw.memory_from(self.screen_lines())
+    }
+
+    /// How many blocks of the history reads decoded, ever. It changes when a
+    /// read leaves decoded copies for [`Self::compress_history`] to drop.
+    pub fn history_decodes(&self) -> u64 {
+        self.raw.decodes()
     }
 
     /// The full text of the cell at `pos`: its base character followed by any

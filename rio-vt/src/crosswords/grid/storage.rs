@@ -1871,49 +1871,47 @@ impl Storage<Square> {
         (self.zero + positive) % self.headers.len()
     }
 
-    /// Compress the pages whose rows are all in the history from `newest`
-    /// rows up from the bottom line to the top of the ring (the oldest
-    /// history, then the spare rows), oldest first, at most `max_blocks`
-    /// new blocks (`None`: no limit); a page decoded by reads is encoded
-    /// again, dropping its copy. The page rows are still being added to
+    /// Compress the pages whose rows are all history: not on the screen
+    /// (the `screen_lines` rows at the bottom) nor in the viewport (that
+    /// many rows, `offset` up from the bottom), oldest first, at most
+    /// `max_blocks` new blocks (`None`: no limit). The spare rows the ring
+    /// keeps past the history count. A page decoded by reads is encoded
+    /// again, dropping its copy; the page rows are still being added to
     /// waits until it's full. Returns whether pages were left plain for
     /// the limit.
     pub(crate) fn compress_from(
         &mut self,
-        newest: usize,
+        screen_lines: usize,
+        offset: usize,
         max_blocks: Option<usize>,
     ) -> bool {
         self.forget();
-        let more = self.compress_pages(newest, max_blocks);
+        let more = self.compress_pages(screen_lines, offset, max_blocks);
         // Idle (this is the embedder's pass): nothing decoded for a read is
         // kept resident for the next one.
         self.pages.pool().settle();
         more
     }
 
-    fn compress_pages(&mut self, newest: usize, max_blocks: Option<usize>) -> bool {
+    fn compress_pages(
+        &mut self,
+        screen_lines: usize,
+        offset: usize,
+        max_blocks: Option<usize>,
+    ) -> bool {
         let top = self.headers.len();
-        if newest >= top {
+        if screen_lines >= top {
             return false;
         }
-        // The history, oldest first: the k-th row's raw index.
-        let count = top - newest;
-        let order = |k: usize| (self.zero + top - 1 - k) % top;
-
-        // Rows of the history in each page, and the pages as the oldest
-        // row of each comes.
-        let mut hist = vec![0u16; self.pages.pages().len()];
-        let mut pages = Vec::new();
-        for k in 0..count {
-            let loc = self.headers[order(k)].loc();
-            if loc == NO_LOC {
-                continue;
+        // The row `b` rows up from the bottom.
+        let loc_at = |b: usize| self.headers[(self.zero + b) % top].loc();
+        // The pages with a row on screen or in the viewport stay as they
+        // are; every other page holds history only, and is a candidate.
+        let mut taken = vec![false; self.pages.pages().len()];
+        for b in (0..screen_lines).chain(offset..offset + screen_lines) {
+            if b < top && loc_at(b) != NO_LOC {
+                taken[Pages::<Square>::page_of(loc_at(b))] = true;
             }
-            let p = Pages::<Square>::page_of(loc);
-            if hist[p] == 0 {
-                pages.push(p);
-            }
-            hist[p] += 1;
         }
         // A pass in steps (while someone may be looking) keeps the decoded
         // pages of the history just above the viewport: what's drawn reads
@@ -1922,39 +1920,53 @@ impl Storage<Square> {
         // again.
         let mut protect = Vec::new();
         if max_blocks.is_some() {
-            for k in count.saturating_sub(BLOCK_ROWS)..count {
-                let loc = self.headers[order(k)].loc();
-                if loc != NO_LOC {
-                    protect.push(Pages::<Square>::page_of(loc));
+            let above = offset + screen_lines;
+            for b in above..(above + BLOCK_ROWS).min(top) {
+                if loc_at(b) != NO_LOC {
+                    protect.push(Pages::<Square>::page_of(loc_at(b)));
                 }
             }
         }
+        // Oldest first: the history is packed in the order it was written,
+        // and an embedder that waits for the output to pause finds it quiet.
+        let mut pages: Vec<usize> = (0..taken.len())
+            .filter(|&p| !taken[p] && self.pages.pages()[p].live > 0)
+            .collect();
+        pages.sort_unstable_by_key(|&p| self.pages.pages()[p].seq);
 
         let filling = self.pages.filling();
         let mut made = 0;
         let mut scratch = compress::Scratch::default();
         for p in pages {
             let page = &self.pages.pages()[p];
-            // Only pages the history owns whole, and not the one still
-            // being filled.
-            if page.live != hist[p] || Some(p) == filling {
+            // Not the page still being filled.
+            if Some(p) == filling {
                 continue;
+            }
+            // A plain page, or one a read decoded (and that's not just above
+            // the viewport).
+            let eligible = match &page.state {
+                PageState::Live(_) => true,
+                PageState::Packed(block) => block.is_decoded() && !protect.contains(&p),
+                PageState::Free => false,
+            };
+            if !eligible {
+                continue;
+            }
+            // Before encoding: a block made and left would be work thrown away.
+            if max_blocks.is_some_and(|max| made >= max) {
+                return true;
             }
             let pool = self.pages.pool();
             let block = match &page.state {
                 PageState::Live(buf) => {
                     compress::encode(buf.as_slice(), pool, &mut scratch)
                 }
-                PageState::Packed(block)
-                    if block.is_decoded() && !protect.contains(&p) =>
-                {
+                PageState::Packed(block) => {
                     compress::encode(block.cells(), pool, &mut scratch)
                 }
-                _ => continue,
+                PageState::Free => unreachable!("not eligible"),
             };
-            if max_blocks.is_some_and(|max| made >= max) {
-                return true;
-            }
             self.pages.page_mut(p).state = PageState::Packed(Arc::new(block));
             made += 1;
         }
@@ -1986,6 +1998,11 @@ impl Storage<Square> {
             }
         }
         m
+    }
+
+    /// Blocks decoded by reads, ever.
+    pub(crate) fn decodes(&self) -> u64 {
+        self.pages.pool().decodes()
     }
 
     /// Whether any page is compressed.
@@ -2656,11 +2673,11 @@ mod tests {
 
         // A page compressed under the memo.
         *s.cell_mut(at(history), Column(2)) = tag(7);
-        s.compress_from(2, None);
+        s.compress_from(2, 0, None);
         assert!(s.is_compressed(at(history)));
         check(&mut s, history, tag(history));
         *s.cell_mut(at(history), Column(2)) = tag(8);
-        s.compress_from(2, None);
+        s.compress_from(2, 0, None);
         check(&mut s, history + 1, tag(history + 1));
         check(&mut s, history, tag(history));
 
@@ -2729,7 +2746,7 @@ mod tests {
         for n in 0..storage.len {
             *storage.cell_mut(at(n), Column(0)) = tag(n);
         }
-        storage.compress_from(2, None);
+        storage.compress_from(2, 0, None);
         let packed = |s: &Storage<Square>| {
             s.pages
                 .pages()
