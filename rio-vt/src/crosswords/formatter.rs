@@ -1892,18 +1892,24 @@ fn wrap_onto(out: &mut Out, grid: &Grid<Square>, line: i32) -> usize {
     columns
 }
 
+/// Whether the cell at `at` (row clamped to the screen) is the first
+/// column of a wide character, or a narrow cell holding one that is wide
+/// by default (text presentation, VS15, narrowed it): writing either again
+/// prints it wide first, which no right margin just after it leaves room
+/// for.
+fn on_wide_lead(grid: &Grid<Square>, (row, col): (i32, usize)) -> bool {
+    let row = row.clamp(0, grid.screen_lines() as i32 - 1);
+    let cell = grid[Line(row)][Column(col)];
+    cell.is_wide()
+        || (!cell.is_spacer()
+            && crate::codepoint_width::codepoint_width(cell.c() as u32) == Some(2))
+}
+
 /// With the client waiting to wrap at the end of `grid`'s row `row`, which
 /// wraps, write the next row's first cell over itself: that sets the
 /// row's soft wrap, which writing its last cell again cleared. Where that
 /// cell is its own row's last too (one column, a wide character in two),
 /// it cleared that row's: on down the rows that wrap.
-/// Whether the cell at `at` (row clamped to the screen) is the first
-/// column of a wide character.
-fn on_wide_lead(grid: &Grid<Square>, (row, col): (i32, usize)) -> bool {
-    let row = row.clamp(0, grid.screen_lines() as i32 - 1);
-    grid[Line(row)][Column(col)].is_wide()
-}
-
 fn rewrap(out: &mut Out, grid: &Grid<Square>, mut row: i32) {
     let cols = grid.columns();
     while row >= 0
@@ -4459,6 +4465,21 @@ mod snapshot_tests {
             for (x, y) in sa.0.iter().zip(sb.0.iter_mut()) {
                 y.2 = x.2;
             }
+            // The row the copy's cursor is on instead: its `C` takes the
+            // mark off a row with no prompt cells.
+            let region = &a.term.scroll_region;
+            let row = a.term.grid.cursor.pos.row;
+            let near = Line(
+                row.0
+                    .clamp(region.start.0, (region.end.0 - 1).max(region.start.0)),
+            );
+            let top = -(a.term.grid.history_size() as i32);
+            if let Some(at) = usize::try_from(near.0 - top)
+                .ok()
+                .filter(|&i| i < sa.0.len())
+            {
+                sb.0[at].1 = sa.0[at].1;
+            }
             sa.3 = None;
             sb.3 = None;
         }
@@ -4773,6 +4794,20 @@ mod snapshot_tests {
         assert_eq!(a.term.grid.cursor.pos.row, Line(0));
         let b = a.copy();
         assert_eq!(a.marks(), b.marks());
+    }
+
+    /// A narrowed `U+231A` (text presentation) under a saved cursor that
+    /// waits to wrap at a right margin: writing it again prints it wide
+    /// first, which wraps before the margin, so the cell is left alone.
+    #[test]
+    fn a_text_presentation_cell_under_a_pending_wrap_stays_where_it_is() {
+        let mut a = T::new(20, 8);
+        a.feed(
+            "\x1b[?69h\x1b[;5s\x1b[?6h\x1b[5G\x1bqk\x1b7\x1b[3s\x1b3$ \u{231a}\u{fe0e}"
+                .as_bytes(),
+        );
+        let b = a.copy();
+        assert_eq!(cells(&a), cells(&b));
     }
 
     #[test]
