@@ -28,7 +28,7 @@
 //! The style and extras ids a block's cells carry are kept beside it, so
 //! the tables' mark-and-sweep keeps them without decoding anything.
 
-use super::pages::{PageBuf, Pool};
+use super::buffer::{PageBuf, Pool};
 use crate::crosswords::square::Square;
 use std::sync::OnceLock;
 
@@ -381,7 +381,7 @@ mod tests {
 
     /// Pages of the grids still mapped (live buffers, decoded caches).
     fn mapped() -> usize {
-        crate::crosswords::grid::pages::live_pages()
+        crate::crosswords::grid::buffer::live_pages()
     }
 
     #[test]

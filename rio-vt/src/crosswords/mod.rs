@@ -10243,7 +10243,7 @@ mod tests {
     #[test]
     fn a_long_history_survives_a_reflow_there_and_back_and_frees_its_pages() {
         use crate::performer::handler::Processor;
-        let before = crate::crosswords::grid::pages::live_pages();
+        let before = crate::crosswords::grid::buffer::live_pages();
         {
             let mut cw = Crosswords::new(
                 CrosswordsSize::new(20, 5),
@@ -10279,7 +10279,7 @@ mod tests {
             assert_eq!(text(&cw), original);
         }
         assert_eq!(
-            crate::crosswords::grid::pages::live_pages(),
+            crate::crosswords::grid::buffer::live_pages(),
             before,
             "every page of the reflow is dropped with the terminal"
         );
@@ -10296,7 +10296,7 @@ mod tests {
         fn run(copying: bool) -> (Vec<Vec<String>>, usize) {
             FORCE_COPYING_REFLOW.with(|f| f.set(copying));
             IN_PLACE_REFLOWS.with(|n| n.set(0));
-            let before = crate::crosswords::grid::pages::live_pages();
+            let before = crate::crosswords::grid::buffer::live_pages();
             let mut cw = Crosswords::new(
                 CrosswordsSize::new(40, 10),
                 CursorShape::Block,
@@ -10375,7 +10375,7 @@ mod tests {
             FORCE_COPYING_REFLOW.with(|f| f.set(false));
             drop(cw);
             assert_eq!(
-                crate::crosswords::grid::pages::live_pages(),
+                crate::crosswords::grid::buffer::live_pages(),
                 before,
                 "the pages a reflow in place leaves are all given back"
             );
@@ -10418,10 +10418,10 @@ mod tests {
             parser.advance(cw, buf.as_bytes());
         };
         feed(&mut cw, &mut parser, 0, 2000);
-        let pages = crate::crosswords::grid::pages::live_pages();
+        let pages = crate::crosswords::grid::buffer::live_pages();
         feed(&mut cw, &mut parser, 2000, 20_000);
         assert!(
-            crate::crosswords::grid::pages::live_pages() <= pages + 1,
+            crate::crosswords::grid::buffer::live_pages() <= pages + 1,
             "pages of evicted rows are given back as the new ones fill"
         );
         // The oldest history rows are the latest ones that fit, in order.

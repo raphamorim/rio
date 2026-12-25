@@ -9,9 +9,10 @@ use std::ptr;
 use std::slice;
 use std::sync::Arc;
 
+use super::buffer::Pool;
 use super::compress::{self, Block, HistoryMemory, BLOCK_ROWS};
 use super::marks::{Marks, MarksTable, NO_MARKS};
-use super::pages::{PageState, Pages, Pool, INHERIT_DEPTH, INHERIT_MIN_PAGES, NO_LOC};
+use super::pages::{PageState, Pages, INHERIT_DEPTH, INHERIT_MIN_PAGES, NO_LOC};
 use super::row::RowHeader;
 use super::view::{MarksMut, RowCells, RowMut, RowRef};
 use super::{GridSquare, Row};
@@ -1920,7 +1921,8 @@ impl Storage<Square> {
 
 #[cfg(test)]
 mod tests {
-    use crate::crosswords::grid::pages::{live_pages, PageState, NO_LOC, PAGE_ROWS};
+    use crate::crosswords::grid::buffer::live_pages;
+    use crate::crosswords::grid::pages::{PageState, NO_LOC, PAGE_ROWS};
     use crate::crosswords::grid::row::Row;
     use crate::crosswords::grid::storage::{Storage, MAX_CACHE_SIZE};
     use crate::crosswords::{Column, Line};
