@@ -60,6 +60,12 @@ pub struct Grid<T> {
     /// like the saved cursor; off when nothing was saved.
     pub(crate) saved_origin: bool,
 
+    /// The kind of character protection selected last on this screen
+    /// (SPA, DECSCA). Per screen and kept when the pen stops protecting:
+    /// after SPA, plain erases keep sparing protected cells until DECSCA
+    /// or a reset.
+    pub(crate) protected_mode: crate::ansi::ProtectedMode,
+
     /// Lines in the grid. Each row holds a list of cells corresponding to the
     /// columns in that row.
     pub raw: Storage<T>,
@@ -354,6 +360,7 @@ impl<T: GridSquare + Default + PartialEq + Clone> Grid<T> {
             display_offset: 0,
             saved_cursor: Cursor::default(),
             saved_origin: false,
+            protected_mode: Default::default(),
             cursor: Cursor::default(),
             lines,
             columns,
@@ -609,6 +616,7 @@ impl<T: GridSquare + Default + PartialEq + Clone> Grid<T> {
 
         self.saved_cursor = Cursor::default();
         self.saved_origin = false;
+        self.protected_mode = Default::default();
         self.cursor = Cursor::default();
         self.semantic = Default::default();
         self.display_offset = 0;
