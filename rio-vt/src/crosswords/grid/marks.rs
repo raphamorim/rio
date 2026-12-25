@@ -44,15 +44,27 @@ impl MarksTable {
     #[inline]
     pub(crate) fn entry(&mut self, loc: u32) -> &mut Marks {
         let (p, slot) = Self::split(loc);
+        if !self.0.get(p).is_some_and(Option::is_some) {
+            self.make_table(p);
+        }
+        match &mut self.0[p] {
+            Some(table) => &mut table[slot],
+            None => unreachable!("the table was just made"),
+        }
+    }
+
+    /// The table of page `p`, made (the rows of one page share it).
+    #[cold]
+    #[inline(never)]
+    fn make_table(&mut self, p: usize) {
         if p >= self.0.len() {
             self.0.resize_with(p + 1, || None);
         }
-        let table = self.0[p].get_or_insert_with(|| {
+        self.0[p].get_or_insert_with(|| {
             (0..super::pages::PAGE_ROWS)
                 .map(|_| Marks::default())
                 .collect()
         });
-        &mut table[slot]
     }
 
     /// Take the row's marks (none left behind).

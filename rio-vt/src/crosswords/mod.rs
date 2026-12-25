@@ -2247,10 +2247,12 @@ impl<U: EventListener> Crosswords<U> {
         }
 
         let row = self.grid.cursor.pos.row;
-        let mut cell = self.grid[row][column];
+        // One walk to the row for the read and the write.
+        let mut line = self.grid.row_mut(row);
+        let mut cell = line[column];
         if matches!(cell.wide(), Wide::Spacer) {
             column.0 = column.saturating_sub(1);
-            cell = self.grid[row][column];
+            cell = line[column];
         }
 
         // A bg-only cell has no base character to attach to.
@@ -2261,7 +2263,6 @@ impl<U: EventListener> Crosswords<U> {
             return false;
         }
         let fresh = !cell.has_grapheme();
-        let mut line = self.grid.row_mut(row);
         // One lookup of the row's marks for the cap and the push.
         let marks = line.marks();
         if !fresh && marks.get(column.0).len() >= MAX_ZEROWIDTH_PER_CELL {
@@ -2731,10 +2732,10 @@ impl<U: EventListener> Crosswords<U> {
             return;
         }
         let row = self.grid.cursor.pos.row;
-        let Some(base_col) = self.prev_cell_col() else {
+        let Some((base_col, base)) = self.prev_cell() else {
             return;
         };
-        if !matches!(self.grid[row][Column(base_col)].wide(), Wide::Narrow) {
+        if !matches!(base.wide(), Wide::Narrow) {
             return;
         }
 
@@ -2797,7 +2798,9 @@ impl<U: EventListener> Crosswords<U> {
             return;
         }
 
-        self.grid[row][Column(base_col)].set_wide(Wide::Wide);
+        self.grid
+            .cell_mut(row, Column(base_col))
+            .set_wide(Wide::Wide);
 
         self.grid.cursor.pos.col = Column(spacer_col);
         self.grid.cursor.should_wrap = false;
@@ -2840,8 +2843,10 @@ impl<U: EventListener> Crosswords<U> {
             return;
         }
 
-        self.grid[row][Column(base_col)].set_wide(Wide::Narrow);
-        self.grid[row][Column(spacer_col)] = Square::default();
+        self.grid
+            .cell_mut(row, Column(base_col))
+            .set_wide(Wide::Narrow);
+        *self.grid.cell_mut(row, Column(spacer_col)) = Square::default();
 
         self.grid.cursor.pos.col = Column(spacer_col);
         self.grid.cursor.should_wrap = false;

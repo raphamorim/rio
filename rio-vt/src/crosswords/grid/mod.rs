@@ -480,8 +480,8 @@ impl<T: GridSquare + Default + PartialEq + Clone> Grid<T> {
     }
 
     pub fn cursor_square(&mut self) -> &mut T {
-        let pos = &self.cursor.pos;
-        &mut self.raw[pos.row][pos.col]
+        let pos = self.cursor.pos;
+        self.raw.cell_mut(pos.row, pos.col)
     }
 
     /// Move lines at the bottom toward the top.
@@ -725,7 +725,7 @@ impl<T: Default> Grid<T> {
         T: Clone,
     {
         let point = self.cursor.pos;
-        &mut self[point.row][point.col]
+        self.raw.cell_mut(point.row, point.col)
     }
 }
 
