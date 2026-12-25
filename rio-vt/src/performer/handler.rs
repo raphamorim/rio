@@ -859,9 +859,8 @@ impl<'a, H: Handler + 'a> Performer<'a, H> {
             debug!("[process_apc_buffer] Kitty graphics APC detected");
 
             // Parse like WezTerm: split on semicolon to get control and payload
-            let mut parts = data.splitn(2, |&b| b == b';');
-            let control_data = parts.next().unwrap_or(b"");
-            let payload_data = parts.next().unwrap_or(b"");
+            let (control_data, payload_data) =
+                data.split_once(|&b| b == b';').unwrap_or((data, &[]));
 
             // Skip 'G' at the beginning of control data
             let control = if control_data.first() == Some(&b'G') {
@@ -1410,8 +1409,8 @@ impl<U: Handler> Perform for Performer<'_, U> {
                 } else {
                     let payload = params.get(1).copied().unwrap_or(b"");
                     let head = &payload[..payload.len().min(32)];
-                    let key = &head
-                        [..head.iter().position(|&b| b == b'=').unwrap_or(head.len())];
+                    let key =
+                        head.split_once(|&b| b == b'=').map_or(head, |(key, _)| key);
                     if key != b"File" {
                         debug!(
                             "unimplemented OSC 1337 command: {}",
