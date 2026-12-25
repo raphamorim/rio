@@ -9698,7 +9698,9 @@ mod tests {
                 24 => rng
                     .pick(&["\x1b[4h", "\x1b[4l", "\x1b[?6h", "\x1b[?6l"])
                     .into(),
-                25 => rng.pick(&["\x1b[1\"q", "\x1b[0\"q"]).into(),
+                25 => rng
+                    .pick(&["\x1b[1\"q", "\x1b[0\"q", "\x1bV", "\x1bW"])
+                    .into(),
                 26 => rng
                     .pick(&[
                         "\x1b[?K", "\x1b[?1K", "\x1b[?2K", "\x1b[?J", "\x1b[?1J",
@@ -9811,6 +9813,23 @@ mod tests {
         let (mut cw, mut parser) = small_term(5);
         parser.advance(&mut cw, input.as_bytes());
         row_text(&cw, 0)
+    }
+
+    #[test]
+    fn protection_survives_compressed_scrollback() {
+        let (mut cw, mut parser) = small_term(5);
+        parser.advance(&mut cw, b"ab\x1b[1\"qc\x1b[0\"qde\r\n\n\n\n\n");
+        assert!(cw.grid.history_size() > 0);
+        let history_row = Line(-(cw.grid.history_size() as i32));
+        let before: Vec<bool> = (0..5)
+            .map(|x| cw.grid[history_row][Column(x)].is_protected())
+            .collect();
+        assert_eq!(before, [false, false, true, false, false]);
+        cw.compress_history(None);
+        let after: Vec<bool> = (0..5)
+            .map(|x| cw.grid[history_row][Column(x)].is_protected())
+            .collect();
+        assert_eq!(after, before);
     }
 
     #[test]
