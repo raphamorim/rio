@@ -1503,6 +1503,14 @@ impl<U: EventListener> Crosswords<U> {
         }
     }
 
+    /// How many blocks of history reads decoded, ever (both screens). An
+    /// embedder that compresses when idle looks at it to see whether a read
+    /// left decoded copies behind (a scroll back), which
+    /// [`compress_history`](Self::compress_history) drops.
+    pub fn history_decodes(&self) -> u64 {
+        self.grid.history_decodes() + self.inactive_grid.history_decodes()
+    }
+
     /// Route parser replies to the PTY's writer thread instead of the
     /// event loop: each reply is handed to `sink` the moment the parser
     /// produces it, so it keeps its place among everything else bound

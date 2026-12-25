@@ -113,7 +113,10 @@ impl<T> Block<T> {
     #[cold]
     #[inline(never)]
     fn decode_slow(&self) -> &[T] {
-        let buf = self.cache.get_or_init(|| (self.decode)(self));
+        let buf = self.cache.get_or_init(|| {
+            self.pool.note_decode();
+            (self.decode)(self)
+        });
         // Decoded for good: its encoding goes (the next compression pass
         // encodes the cells again, as they are by then).
         *self.body() = None;
@@ -405,6 +408,42 @@ mod tests {
         a.term.compress_history(None);
         assert!(mapped() - base <= kept + 1);
         assert_eq!(a.read(), read);
+    }
+
+    #[test]
+    fn reads_that_decode_blocks_are_counted_and_a_limited_pass_keeps_its_limit() {
+        let mut a = T::new(30, 5, 2_000);
+        a.feed(&output(1_200));
+        assert_eq!(a.term.history_decodes(), 0);
+        // A pass of one block at a time: each makes exactly one, and says
+        // so while there's more.
+        let mut passes = 0;
+        let mut blocks = 0;
+        loop {
+            let before = a.term.history_memory().compressed_rows;
+            let more = a.term.compress_history(Some(1));
+            let made = a.term.history_memory().compressed_rows - before;
+            assert!(made <= super::BLOCK_ROWS, "{made}");
+            blocks += made / super::BLOCK_ROWS;
+            passes += 1;
+            if !more {
+                break;
+            }
+            assert_eq!(made, super::BLOCK_ROWS, "a block a pass while more is left");
+        }
+        assert!(passes >= 2, "{passes}");
+        assert!(blocks >= 1_000 / super::BLOCK_ROWS, "{blocks}");
+        assert_eq!(a.term.history_decodes(), 0, "compressing reads nothing");
+        // Reading decodes each block once; reading again decodes none.
+        a.read_rows();
+        let once = a.term.history_decodes();
+        assert!(once >= blocks as u64, "{once} of {blocks}");
+        a.read_rows();
+        assert_eq!(a.term.history_decodes(), once);
+        // Compressed again, read again: decoded again.
+        a.term.compress_history(None);
+        a.read_rows();
+        assert!(a.term.history_decodes() > once);
     }
 
     #[test]

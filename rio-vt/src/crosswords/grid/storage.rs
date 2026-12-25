@@ -1940,21 +1940,30 @@ impl Storage<Square> {
             if page.live != hist[p] || Some(p) == filling {
                 continue;
             }
+            // A plain page, or one a read decoded (and that's not just above
+            // the viewport).
+            let eligible = match &page.state {
+                PageState::Live(_) => true,
+                PageState::Packed(block) => block.is_decoded() && !protect.contains(&p),
+                PageState::Free => false,
+            };
+            if !eligible {
+                continue;
+            }
+            // Before encoding: a block made and left would be work thrown away.
+            if max_blocks.is_some_and(|max| made >= max) {
+                return true;
+            }
             let pool = self.pages.pool();
             let block = match &page.state {
                 PageState::Live(buf) => {
                     compress::encode(buf.as_slice(), pool, &mut scratch)
                 }
-                PageState::Packed(block)
-                    if block.is_decoded() && !protect.contains(&p) =>
-                {
+                PageState::Packed(block) => {
                     compress::encode(block.cells(), pool, &mut scratch)
                 }
-                _ => continue,
+                PageState::Free => unreachable!("not eligible"),
             };
-            if max_blocks.is_some_and(|max| made >= max) {
-                return true;
-            }
             self.pages.page_mut(p).state = PageState::Packed(Arc::new(block));
             made += 1;
         }
@@ -1986,6 +1995,11 @@ impl Storage<Square> {
             }
         }
         m
+    }
+
+    /// Blocks decoded by reads, ever.
+    pub(crate) fn decodes(&self) -> u64 {
+        self.pages.pool().decodes()
     }
 
     /// Whether any page is compressed.

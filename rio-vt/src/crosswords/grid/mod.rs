@@ -757,6 +757,12 @@ impl Grid<Square> {
         self.raw.memory_from(self.screen_lines())
     }
 
+    /// How many blocks of the history reads decoded, ever. It changes when a
+    /// read leaves decoded copies for [`Self::compress_history`] to drop.
+    pub fn history_decodes(&self) -> u64 {
+        self.raw.decodes()
+    }
+
     /// The full text of the cell at `pos`: its base character followed by any
     /// zero-width marks (combining accents, ZWJ joiners, variation selectors).
     ///

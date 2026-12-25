@@ -59,6 +59,8 @@ struct MappingPool {
     kept: Vec<Mapping>,
     max_count: usize,
     max_bytes: usize,
+    /// Blocks decoded by reads, ever (see [`Pool::decodes`]).
+    decodes: u64,
 }
 
 impl Default for MappingPool {
@@ -73,6 +75,7 @@ impl Default for MappingPool {
             kept: Vec::new(),
             max_count,
             max_bytes,
+            decodes: 0,
         }
     }
 }
@@ -135,6 +138,19 @@ impl MappingPool {
 pub(crate) struct Pool(Arc<std::sync::Mutex<MappingPool>>);
 
 impl Pool {
+    /// A block was decoded for a read.
+    pub(crate) fn note_decode(&self) {
+        if let Ok(mut pool) = self.0.lock() {
+            pool.decodes += 1;
+        }
+    }
+
+    /// How many blocks reads decoded, ever: what changes when a read
+    /// leaves decoded copies for the next compression pass to drop.
+    pub(crate) fn decodes(&self) -> u64 {
+        self.0.lock().map_or(0, |pool| pool.decodes)
+    }
+
     /// Take the hot mapping off the footprint (see `MappingPool::hot`):
     /// the storage is idle.
     pub(crate) fn settle(&self) {
