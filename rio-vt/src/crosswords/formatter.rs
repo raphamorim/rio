@@ -933,7 +933,7 @@ impl<U: EventListener> Crosswords<U> {
         // Its semantic state, and a command's clock, before the alt
         // screen (whose own starts afresh) is entered.
         let running = self.command_started_at.is_some();
-        finish_semantic(out, primary, running);
+        finish_semantic(out, primary, primary.cursor.pos.row, running);
         // Its pen too (what leaving the alt screen goes back to writing
         // with). Entering the alt screen clears it with that pen, so clear
         // it again with none.
@@ -1367,7 +1367,20 @@ impl<U: EventListener> Crosswords<U> {
         // What the cells written next hold, and a command still running
         // (OSC 133 `C`, whose `D` the client then reports as finished; its
         // clock starts now).
-        finish_semantic(out, grid, self.command_started_at.is_some());
+        // (The row the client's cursor is on: origin mode puts one the
+        // region doesn't hold at its nearest row.)
+        let client_row = if origin {
+            Line(
+                cursor
+                    .pos
+                    .row
+                    .0
+                    .clamp(region.start.0, (region.end.0 - 1).max(region.start.0)),
+            )
+        } else {
+            cursor.pos.row
+        };
+        finish_semantic(out, grid, client_row, self.command_started_at.is_some());
 
         // Modes (after the cursor: insert mode would shift the rewrite
         // above, and autowrap must still be on for it).
@@ -1528,12 +1541,12 @@ fn seen(out: &mut Out, grid: &Grid<Square>) {
 /// Leave the client's semantic state as `grid`'s: what the cells written
 /// next hold, with the client's cursor in place; and with `running`, a
 /// command's clock running.
-fn finish_semantic(out: &mut Out, grid: &Grid<Square>, running: bool) {
+fn finish_semantic(out: &mut Out, grid: &Grid<Square>, row: Line, running: bool) {
     if !out.semantic {
         return;
     }
     let want = grid.semantic;
-    out.p_kind = grid.header(grid.cursor.pos.row).semantic_prompt();
+    out.p_kind = grid.header(row).semantic_prompt();
     if want.content == SemanticContent::Output {
         if running {
             if !out.clock || out.content != SemanticContent::Output {
@@ -4306,12 +4319,15 @@ mod snapshot_tests {
         let diff = ca.iter().zip(&cb).find(|(x, y)| x != y);
         if diff.is_some() || ca.len() != cb.len() {
             panic!(
-                "seed {seed}{when} ({}x{}): {diff:?}\ninput: {input:?}\nsnapshot: {:?}\nhistory {} vs {}\na: {:?}\nb: {:?}",
+                "seed {seed}{when} ({}x{}): {diff:?}\ninput: {input:?}\nsnapshot: {:?}\nhistory {} vs {}\nmargins {:?} vs {:?}, modes {:?}\na: {:?}\nb: {:?}",
                 a.term.columns(),
                 a.term.screen_lines(),
                 String::from_utf8_lossy(&a.term.snapshot_formatted()),
                 a.term.grid.history_size(),
                 b.term.grid.history_size(),
+                a.term.horizontal_margins,
+                b.term.horizontal_margins,
+                a.term.mode(),
                 a.text(),
                 b.text()
             );
@@ -4421,7 +4437,31 @@ mod snapshot_tests {
     }
 
     fn shell_difference(a: &T, b: &T, seed: usize, when: &str, input: &str) {
-        let (sa, sb) = (a.shell(), b.shell());
+        shell_difference_at(a, b, seed, when, input, true);
+    }
+
+    /// `placed`: the copy's cursor is where the original's is. What
+    /// follows the cursor, the row a running command's `C` flags and the
+    /// last command's output (found from the cursor) aren't compared where
+    /// a cursor can't be placed: the copy's marks go on the row its
+    /// cursor is on.
+    fn shell_difference_at(
+        a: &T,
+        b: &T,
+        seed: usize,
+        when: &str,
+        input: &str,
+        placed: bool,
+    ) {
+        let (mut sa, mut sb) = (a.shell(), b.shell());
+        if !placed {
+            sb.1 = sa.1;
+            for (x, y) in sa.0.iter().zip(sb.0.iter_mut()) {
+                y.2 = x.2;
+            }
+            sa.3 = None;
+            sb.3 = None;
+        }
         if sa == sb {
             return;
         }
@@ -4688,7 +4728,7 @@ mod snapshot_tests {
             // (After split characters: a copy's blank holds no output.)
             let shell_carried = !beyond_shell_integration(&a);
             if shell_carried {
-                shell_difference(&a, &b, seed, "", &input);
+                shell_difference_at(&a, &b, seed, "", &input, !outside);
             }
             if cursor_lost {
                 continue;
@@ -4717,6 +4757,22 @@ mod snapshot_tests {
                 shell_difference(&a, &b, seed, " after the tail", &input);
             }
         }
+    }
+
+    /// DECRC of a cursor saved in origin mode, after a region was set,
+    /// leaves it outside the region; the copy's cursor lands on the
+    /// region's nearest row, and the prompt mark that restates the state
+    /// must go on that row without changing its kind.
+    #[test]
+    fn a_cursor_outside_the_origin_region_changes_no_prompt_mark() {
+        let mut a = T::new(10, 6);
+        a.feed(
+            b"\x1b[4;1Hxyz\x1b[2;1H\x1b]133;P\x07\x1b[1;1H\x1b]133;P;k=s\x07\
+              \x1b[?6h\x1b7\x1b[2;4r\x1b8",
+        );
+        assert_eq!(a.term.grid.cursor.pos.row, Line(0));
+        let b = a.copy();
+        assert_eq!(a.marks(), b.marks());
     }
 
     #[test]

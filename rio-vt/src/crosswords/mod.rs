@@ -14138,6 +14138,51 @@ mod tests {
     }
 
     #[test]
+    fn a_tab_right_of_the_right_margin_stays_put() {
+        let mut cw = new_term(20, 3);
+        let mut parser = crate::performer::handler::Processor::default();
+        parser.advance(&mut cw, b"\x1b[?69h\x1b[3;6s\x1b[1;10H\t");
+        assert_eq!(cw.grid.cursor.pos, Pos::new(Line(0), Column(9)));
+        // Inside the margins it stops at the right one.
+        parser.advance(&mut cw, b"\x1b[1;4H\t\t");
+        assert_eq!(cw.grid.cursor.pos, Pos::new(Line(0), Column(5)));
+    }
+
+    #[test]
+    fn decaln_resets_the_margins_origin_mode_and_the_cursor() {
+        let mut cw = new_term(10, 4);
+        let mut parser = crate::performer::handler::Processor::default();
+        parser.advance(
+            &mut cw,
+            b"\x1b[?69h\x1b[3;6s\x1b[2;3r\x1b[?6h\x1b[2;2H\x1b#8",
+        );
+        assert_eq!(cw.horizontal_margins, 0..10);
+        assert_eq!(cw.scroll_region, Line(0)..Line(4));
+        assert!(!cw.mode.contains(Mode::ORIGIN));
+        assert_eq!(cw.grid.cursor.pos, Pos::new(Line(0), Column(0)));
+        // (The mode itself stays set.)
+        assert!(cw.mode.contains(Mode::LEFT_RIGHT_MARGIN));
+    }
+
+    #[test]
+    fn a_rectangular_move_combines_the_prompt_marks_of_both_rows() {
+        use crate::crosswords::grid::row::SemanticPrompt;
+        let mut cw = new_term(6, 4);
+        let mut parser = crate::performer::handler::Processor::default();
+        parser.advance(
+            &mut cw,
+            b"\x1b[4;1H\x1b]133;A\x07$ \x1b[?69h\x1b[3;6s\x1b[S",
+        );
+        let mark = |cw: &Crosswords<VoidListener>, line: i32| {
+            cw.grid.header(Line(line)).semantic_prompt()
+        };
+        // Row 2 took the cells of row 3 and its mark; row 3 kept its own.
+        assert_eq!(mark(&cw, 2), SemanticPrompt::Prompt);
+        assert_eq!(mark(&cw, 3), SemanticPrompt::Prompt);
+        assert_eq!(mark(&cw, 1), SemanticPrompt::None);
+    }
+
+    #[test]
     fn insert_mode_clears_a_wide_char_it_cuts_at_the_right_margin() {
         // The pair at columns 3-4 shifts across the right margin (5).
         let mut cw = new_term(8, 1);
