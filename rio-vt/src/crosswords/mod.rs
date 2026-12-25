@@ -1509,7 +1509,15 @@ impl<U: EventListener> Crosswords<U> {
         }
     }
 
-    /// Have the PTY's reader compress the history, above the viewport, a
+    /// How many blocks of history reads decoded, ever (both screens): what
+    /// to look at to see whether a read (a scroll back, a search) left
+    /// decoded copies, which [`compress_history`](Self::compress_history)
+    /// drops.
+    pub fn history_decodes(&self) -> u64 {
+        self.grid.history_decodes() + self.inactive_grid.history_decodes()
+    }
+
+    /// Have the PTY's reader compress the history, outside the viewport, a
     /// block at a time, once nothing has woken it for a second (output, a
     /// resize). Off by default. It works while no one else has the
     /// terminal, so a frame or a flood is never waited for.

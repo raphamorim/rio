@@ -11,6 +11,7 @@ use std::fmt;
 use std::mem;
 use std::ptr::{self, NonNull};
 use std::slice;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// A mapping the OS gave us: where, how big, and the alignment it was
@@ -132,13 +133,31 @@ impl MappingPool {
 /// row a reader still holds, and gives its mapping back here: the last to
 /// let go unmaps what's kept). Terminals don't share mappings, or a lock.
 #[derive(Clone, Default)]
-pub(crate) struct Pool(Arc<std::sync::Mutex<MappingPool>>);
+pub(crate) struct Pool(Arc<Shared>);
+
+#[derive(Default)]
+struct Shared {
+    mappings: std::sync::Mutex<MappingPool>,
+    /// Blocks decoded by reads, ever (see [`Pool::decodes`]).
+    decodes: AtomicU64,
+}
 
 impl Pool {
+    /// A block was decoded for a read.
+    pub(crate) fn note_decode(&self) {
+        self.0.decodes.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// How many blocks reads decoded, ever: what changes when a read
+    /// leaves decoded copies for the next compression pass to drop.
+    pub(crate) fn decodes(&self) -> u64 {
+        self.0.decodes.load(Ordering::Relaxed)
+    }
+
     /// Take the hot mapping off the footprint (see `MappingPool::hot`):
     /// the storage is idle.
     pub(crate) fn settle(&self) {
-        if let Ok(mut pool) = self.0.lock() {
+        if let Ok(mut pool) = self.0.mappings.lock() {
             pool.settle();
         }
     }
@@ -146,7 +165,7 @@ impl Pool {
     /// A mapping of `bytes`: one kept, or a new one. The flag says it's
     /// new, so the OS zeroed it (a kept one holds what it held).
     fn take(&self, bytes: usize, align: usize) -> Option<(*mut u8, bool)> {
-        if let Ok(mut pool) = self.0.lock() {
+        if let Ok(mut pool) = self.0.mappings.lock() {
             if let Some(m) = pool.take(bytes, align) {
                 return Some((m.into_ptr(), false));
             }
@@ -156,7 +175,7 @@ impl Pool {
 
     /// Keep the mapping for `take`, or unmap it (when it drops).
     fn put(&self, m: Mapping) {
-        if let Ok(mut pool) = self.0.lock() {
+        if let Ok(mut pool) = self.0.mappings.lock() {
             pool.put(m);
         }
     }

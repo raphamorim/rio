@@ -113,7 +113,10 @@ impl<T> Block<T> {
     #[cold]
     #[inline(never)]
     fn decode_slow(&self) -> &[T] {
-        let buf = self.cache.get_or_init(|| (self.decode)(self));
+        let buf = self.cache.get_or_init(|| {
+            self.pool.note_decode();
+            (self.decode)(self)
+        });
         // Decoded for good: its encoding goes (the next compression pass
         // encodes the cells again, as they are by then).
         *self.body() = None;
@@ -408,6 +411,42 @@ mod tests {
     }
 
     #[test]
+    fn reads_that_decode_blocks_are_counted_and_a_limited_pass_keeps_its_limit() {
+        let mut a = T::new(30, 5, 2_000);
+        a.feed(&output(1_200));
+        assert_eq!(a.term.history_decodes(), 0);
+        // A pass of one block at a time: each makes exactly one, and says
+        // so while there's more.
+        let mut passes = 0;
+        let mut blocks = 0;
+        loop {
+            let before = a.term.history_memory().compressed_rows;
+            let more = a.term.compress_history(Some(1));
+            let made = a.term.history_memory().compressed_rows - before;
+            assert!(made <= super::BLOCK_ROWS, "{made}");
+            blocks += made / super::BLOCK_ROWS;
+            passes += 1;
+            if !more {
+                break;
+            }
+            assert_eq!(made, super::BLOCK_ROWS, "a block a pass while more is left");
+        }
+        assert!(passes >= 2, "{passes}");
+        assert!(blocks >= 1_000 / super::BLOCK_ROWS, "{blocks}");
+        assert_eq!(a.term.history_decodes(), 0, "compressing reads nothing");
+        // Reading decodes each block once; reading again decodes none.
+        a.read_rows();
+        let once = a.term.history_decodes();
+        assert!(once >= blocks as u64, "{once} of {blocks}");
+        a.read_rows();
+        assert_eq!(a.term.history_decodes(), once);
+        // Compressed again, read again: decoded again.
+        a.term.compress_history(None);
+        a.read_rows();
+        assert!(a.term.history_decodes() > once);
+    }
+
+    #[test]
     fn a_column_resize_does_not_leak_pages() {
         // (That it reads the same: `a_column_resize_decompresses_then_
         // reflows_the_same`.)
@@ -596,12 +635,39 @@ mod tests {
         assert!(calls >= 5, "{calls}");
         let g = &a.term.grid;
         let offset = g.display_offset() as i32;
-        for line in -offset..0 {
-            let idx_row = &g[Line(line)];
-            assert!(!idx_row.is_empty(), "line {line} on screen");
+        // What's in the viewport is plain; the history below it (the lines
+        // between it and the screen) is compressed too.
+        for line in -offset..-offset + 5 {
+            assert!(
+                !g.raw.is_compressed(Line(line)),
+                "line {line} in the viewport"
+            );
         }
+        assert!(
+            g.raw.is_compressed(Line(-offset + 5 + 16)),
+            "below the viewport"
+        );
+        assert!(
+            g.raw.is_compressed(Line(-offset - 16)),
+            "above the viewport"
+        );
         let m = a.term.history_memory();
-        assert!(m.plain_rows >= 40, "{m:?}");
+        assert!(m.plain_rows >= 5, "{m:?}");
+    }
+
+    #[test]
+    fn a_limited_pass_compresses_the_oldest_pages_first() {
+        let mut a = T::new(30, 5, 2_000);
+        a.feed(&output(1_200));
+        assert!(a.term.compress_history(Some(1)));
+        let top = -(a.term.history_size() as i32);
+        let g = &a.term.grid;
+        // The history is packed in the order it was written: the oldest
+        // page made the block.
+        assert!(g.raw.is_compressed(Line(top)), "the oldest row");
+        let compressed = (top..-5).filter(|&l| g.raw.is_compressed(Line(l))).count();
+        assert_eq!(compressed, super::BLOCK_ROWS);
+        assert!(!g.raw.is_compressed(Line(-6)), "the newest history row");
     }
 
     #[test]

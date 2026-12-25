@@ -88,18 +88,13 @@ const READ_BUFFER_SIZE: usize = 0x10_0000;
 const QUIET_BEFORE_COMPRESSING: Duration = Duration::from_secs(1);
 #[cfg(all(feature = "pty", test))]
 const QUIET_BEFORE_COMPRESSING: Duration = Duration::from_millis(50);
-/// How long a step of compression runs before it lets go of the terminal.
+/// How long the reader waits between two steps of compression, which make
+/// one block each and let go of the terminal in between.
 #[cfg(feature = "pty")]
-const COMPRESS_STEP: Duration = Duration::from_millis(1);
-/// Blocks of 256 rows one `compress_history` call makes: two share the scan
-/// of the history a call starts with (a 120k-line history takes 122 ms in
-/// all, 184 ms a block at a time) and stay under a millisecond a call.
+const COMPRESS_STEP_INTERVAL: Duration = Duration::from_millis(1);
+/// How long it waits to try again when someone else has the terminal.
 #[cfg(feature = "pty")]
-const COMPRESS_BLOCKS: usize = 2;
-/// How long the reader leaves the terminal alone between two steps, or
-/// after finding it in use, so frames and output get the lock.
-#[cfg(feature = "pty")]
-const COMPRESS_PAUSE: Duration = Duration::from_millis(10);
+const COMPRESS_RETRY: Duration = Duration::from_millis(10);
 
 /// Max bytes per read(2). Draining the whole tty queue in one giant
 /// read and then parking in poll serializes against the writer;
@@ -638,27 +633,23 @@ where
         }
     }
 
-    /// The wait for quiet is over: compress the terminal's history, a step
-    /// of at most a millisecond, above the viewport. Only
-    /// while no one else has the terminal (the next try is a few
-    /// milliseconds on), and the pause between steps lets a frame or a
-    /// burst of output take it. Done when there's nothing left, until the
-    /// next wakeup; anything that wakes the reader starts the wait over.
+    /// The wait for quiet is over: a step of compression, one block of the
+    /// history outside the viewport, then the terminal is let go for a
+    /// millisecond, so a frame or a burst of output takes it between steps.
+    /// Only while no one else has it (the next try is a few milliseconds on).
+    /// Steps go on until `compress_history` has nothing left; anything that
+    /// wakes the reader starts the wait over.
     fn compress_quietly(&mut self, state: &mut State) {
         state.quiet_deadline = None;
         if !self.compress_when_quiet.load(Ordering::Relaxed) {
             return;
         }
         let Some(mut terminal) = self.terminal.try_lock_reader() else {
-            state.quiet_deadline = Some(Instant::now() + COMPRESS_PAUSE);
+            state.quiet_deadline = Some(Instant::now() + COMPRESS_RETRY);
             return;
         };
-        let until = Instant::now() + COMPRESS_STEP;
-        while terminal.compress_history(Some(COMPRESS_BLOCKS)) {
-            if Instant::now() >= until {
-                state.quiet_deadline = Some(Instant::now() + COMPRESS_PAUSE);
-                break;
-            }
+        if terminal.compress_history(Some(1)) {
+            state.quiet_deadline = Some(Instant::now() + COMPRESS_STEP_INTERVAL);
         }
     }
 
