@@ -65,7 +65,20 @@ int main(void) {
   rio_surface_text(surface, cmd, strlen(cmd));
 
   rio_render_state_t *state = rio_render_state_new(surface);
+  rio_render_state_set_scroll_rotation(state, true);
   int found = wait_for(state, "librio-cgate");
+  uint16_t scroll_start = 0, scroll_end = 0;
+  int32_t scroll_delta = 0;
+  if (rio_render_state_scroll(state, &scroll_start, &scroll_end,
+                              &scroll_delta) &&
+      (scroll_end <= scroll_start ||
+       scroll_end > rio_render_state_lines(state) || scroll_delta == 0)) {
+    fprintf(stderr, "bad scroll %u..%u by %d\n", scroll_start, scroll_end,
+            scroll_delta);
+    found = 0;
+  }
+  rio_render_state_reset_dirty(state);
+  rio_render_state_set_scroll_rotation(state, false);
 
   /* Paste into a cat child: no line editor in the way, so the check does
    * not depend on the host's shell. The tty's own echo puts it on screen. */

@@ -121,6 +121,12 @@ pub enum ClickState {
 /// - `Partial`: at least one row's content changed, or the cursor
 ///   moved (its row and the row it left shape differently, so both
 ///   are marked); the snapshot's per-row dirty bits identify which rows
+/// - `Scroll`: rows of one scroll region moved by a whole number of
+///   lines and nothing else changed globally. The snapshot rotates the
+///   rows it holds the same way, and copies only the rows the scroll
+///   exposed plus rows with their dirty bit set; a renderer that keeps
+///   per-row output can rotate it too and rebuild the same rows, or
+///   treat this as `Full`
 /// - `CursorOnly`: the cursor blinked or the window focus changed;
 ///   set by the UI, never by the terminal, and no row is rebuilt
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -132,8 +138,49 @@ pub enum TerminalDamage {
     Full,
     /// At least one row changed; consult per-row dirty bits
     Partial,
+    /// Visible rows `start..end` moved up by `delta` lines (down when
+    /// negative); consult per-row dirty bits for the rest
+    Scroll(ScrollDamage),
     /// Only the cursor's visibility changed: a blink, a focus change
     CursorOnly,
+}
+
+/// Visible rows `start..end` moved up by `delta` lines, down when
+/// `delta` is negative. `|delta| < end - start`; zero when scrolls in
+/// both directions cancelled out, or when output scrolled under a
+/// viewport in history that kept showing the same rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScrollDamage {
+    pub start: usize,
+    pub end: usize,
+    pub delta: i32,
+}
+
+impl ScrollDamage {
+    /// The rows a rotation by `delta` leaves holding content that was
+    /// never in that position: the bottom `delta` rows of the region
+    /// when scrolling up, the top ones when scrolling down.
+    #[inline]
+    pub fn exposed(&self) -> std::ops::Range<usize> {
+        let n = self.delta.unsigned_abs() as usize;
+        if self.delta >= 0 {
+            self.end - n..self.end
+        } else {
+            self.start..self.start + n
+        }
+    }
+
+    /// Rotate `rows[start..end]` the way the region's content moved.
+    #[inline]
+    pub fn rotate<T>(&self, rows: &mut [T]) {
+        let region = &mut rows[self.start..self.end];
+        let n = self.delta.unsigned_abs() as usize;
+        if self.delta >= 0 {
+            region.rotate_left(n);
+        } else {
+            region.rotate_right(n);
+        }
+    }
 }
 
 #[derive(Clone)]

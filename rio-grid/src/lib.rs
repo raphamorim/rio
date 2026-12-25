@@ -1724,22 +1724,8 @@ fn span_style_for_flags(style_flags: u8) -> rio_backend::sugarloaf::SpanStyle {
 /// VS-16) only steer presentation form, not glyph identity, so they're
 /// skipped to keep the cache key stable across presentation toggles.
 #[inline]
-fn hash_combining(
-    rasterizer: &mut GridGlyphRasterizer,
-    extras_table: &ExtrasMap,
-    sq: Square,
-    cluster: u32,
-) {
-    if !sq.has_grapheme() {
-        return;
-    }
-    let Some(id) = sq.extras_id() else {
-        return;
-    };
-    let Some(extras) = extras_table.get(&id) else {
-        return;
-    };
-    for &cp in &extras.zerowidth {
+fn hash_combining(rasterizer: &mut GridGlyphRasterizer, marks: &[char], cluster: u32) {
+    for &cp in marks {
         if cp == '\u{FE0E}' || cp == '\u{FE0F}' {
             continue;
         }
@@ -1754,21 +1740,18 @@ fn hash_combining(
 /// [`hash_combining`]: VS15/VS16 are skipped — presentation is
 /// already resolved into `font_id`, and feeding a selector to a text
 /// font's shaper can only produce a notdef.
-fn push_cluster_text(
-    rasterizer: &mut GridGlyphRasterizer,
-    extras_table: &ExtrasMap,
-    sq: Square,
-) {
-    if !sq.has_grapheme() {
-        return;
+fn push_cluster_text(rasterizer: &mut GridGlyphRasterizer, marks: &[char]) {
+    push_cluster_chars(rasterizer, marks);
+}
+
+/// The zero-width marks attached to the cell at `col` of `row`.
+#[inline]
+pub fn cell_marks(row: &Row<Square>, col: usize, sq: Square) -> &[char] {
+    if sq.has_grapheme() {
+        row.marks().get(col)
+    } else {
+        &[]
     }
-    let Some(id) = sq.extras_id() else {
-        return;
-    };
-    let Some(extras) = extras_table.get(&id) else {
-        return;
-    };
-    push_cluster_chars(rasterizer, &extras.zerowidth);
 }
 
 /// Platform-specific tail of [`push_cluster_text`], split out so the
@@ -2366,9 +2349,10 @@ pub fn build_row_fg<P: GridPalette>(
         }
         // Attached combining marks shape together with their base so
         // `e` + U+0301 composes; kitty placeholder cells are excluded —
-        // their `zerowidth` encodes image-slice coordinates, not text.
+        // their marks encode image-slice coordinates, not text.
+        let marks = cell_marks(row, x, sq);
         if ch != rio_backend::ansi::kitty_virtual::PLACEHOLDER {
-            push_cluster_text(rasterizer, extras_table, sq);
+            push_cluster_text(rasterizer, marks);
         }
         rasterizer.run_cell_columns.clear();
         rasterizer.run_cell_columns.push(x as u16);
@@ -2382,7 +2366,7 @@ pub fn build_row_fg<P: GridPalette>(
         // this, `(e, U+0301)` and `(e, U+0302)` would alias in the run
         // cache. Variation Selectors (VS-15 / VS-16) don't change the
         // glyph identity, so skip them.
-        hash_combining(rasterizer, extras_table, sq, 0);
+        hash_combining(rasterizer, marks, 0);
 
         // Extend the run while (font_id, style_flags) match.
         let mut end = x + 1;
@@ -2504,8 +2488,9 @@ pub fn build_row_fg<P: GridPalette>(
                     .push(rasterizer.run_str_scratch.len() as u32);
                 rasterizer.run_str_scratch.push(shape_ch2);
             }
+            let marks2 = cell_marks(row, end, sq2);
             if ch2 != rio_backend::ansi::kitty_virtual::PLACEHOLDER {
-                push_cluster_text(rasterizer, extras_table, sq2);
+                push_cluster_text(rasterizer, marks2);
             }
             // Stamp the cell into the per-run hasher with its relative
             // cluster offset (`end - run_start`, captured *before* the
@@ -2513,7 +2498,7 @@ pub fn build_row_fg<P: GridPalette>(
             let cluster = (end - run_start) as u32;
             rasterizer.run_hasher.write_u32(shape_ch2 as u32);
             rasterizer.run_hasher.write_u32(cluster);
-            hash_combining(rasterizer, extras_table, sq2, cluster);
+            hash_combining(rasterizer, marks2, cluster);
             rasterizer.run_cell_columns.push(end as u16);
             end += 1;
         }

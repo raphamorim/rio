@@ -2057,13 +2057,13 @@ pub mod test {
             let mut terminal = ctx.terminal.lock();
             assert!(terminal.screen_lines() >= 4);
             for line in 0..terminal.screen_lines() as i32 {
-                terminal.grid[Line(line)].dirty = false;
+                terminal.grid.header_mut(Line(line)).set_dirty(false);
             }
         }
         fn dirty_rows(ctx: &Context<VoidListener>) -> Vec<i32> {
             let terminal = ctx.terminal.lock();
             (0..terminal.screen_lines() as i32)
-                .filter(|&line| terminal.grid[Line(line)].dirty)
+                .filter(|&line| terminal.grid.header(Line(line)).dirty())
                 .collect()
         }
         clear_rows(ctx);

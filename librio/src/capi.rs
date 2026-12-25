@@ -1318,6 +1318,48 @@ pub unsafe extern "C" fn rio_render_state_reset_dirty(state: *mut RenderState) {
     }));
 }
 
+#[no_mangle]
+pub unsafe extern "C" fn rio_render_state_set_scroll_rotation(
+    state: *mut RenderState,
+    enabled: bool,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !state.is_null() {
+            unsafe { &mut *state }.set_scroll_rotation(enabled);
+        }
+    }));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rio_render_state_scroll(
+    state: *const RenderState,
+    start: *mut u16,
+    end: *mut u16,
+    delta: *mut i32,
+) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        if state.is_null() {
+            return false;
+        }
+        let Some(scroll) = unsafe { &*state }.scroll() else {
+            return false;
+        };
+        unsafe {
+            if !start.is_null() {
+                *start = scroll.start as u16;
+            }
+            if !end.is_null() {
+                *end = scroll.end as u16;
+            }
+            if !delta.is_null() {
+                *delta = scroll.delta;
+            }
+        }
+        true
+    }))
+    .unwrap_or(false)
+}
+
 /// The no-color value: kind [`RIO_COLOR_NONE`], everything else zero.
 fn none_color() -> rio_color_s {
     rio_color_s {
@@ -1353,7 +1395,7 @@ pub unsafe extern "C" fn rio_render_state_cell(
             return empty_cell();
         };
         let mut markers = 0;
-        if state.cluster_of(square).is_some() {
+        if state.cluster_of(line as usize, column as usize).is_some() {
             markers |= RIO_CELL_HAS_CLUSTER;
         }
         if style.underline_color.is_some() {
@@ -1557,7 +1599,7 @@ pub unsafe extern "C" fn rio_render_state_cell_cluster(
         let Some(square) = state.square(line as usize, column as usize) else {
             return 0;
         };
-        let Some(cluster) = state.cluster_of(square) else {
+        let Some(cluster) = state.cluster_of(line as usize, column as usize) else {
             return 0;
         };
         let total = 1 + cluster.len();
