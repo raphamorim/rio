@@ -1070,6 +1070,13 @@ impl EventListener for OnTitle {
                 Arc::clone(self.terminal.get().expect("set after construction"));
             let action = Arc::clone(&self.action);
             std::thread::spawn(move || action(terminal));
+            // The reader is inside this chunk, parsing it: give the thread
+            // time to start and ask for the terminal before the chunk ends.
+            // A chunk parses faster than a thread starts on a loaded or slow
+            // machine (Windows runners), so without the wait the thread asks
+            // after the pile and the tests that need it to ask during a
+            // chunk repeat until they give up.
+            std::thread::sleep(std::time::Duration::from_millis(20));
         }
     }
 }
