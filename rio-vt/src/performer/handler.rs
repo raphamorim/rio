@@ -577,10 +577,11 @@ struct ApcState {
     overflowed: bool,
     /// What the body turned out to be, once its first bytes are in.
     kind: ApcKind,
-    /// Bytes of an unclaimed body kept at most (`apc_max_bytes`, plus
-    /// room for the terminator the parser may leave on).
-    unclaimed_keep: usize,
-    /// Bytes of an unclaimed body were dropped past `unclaimed_keep`.
+    /// `Handler::apc_max_bytes`, read once when the body turned out to be
+    /// unclaimed. The buffer keeps two bytes more, for a terminator the
+    /// parser may leave on.
+    unclaimed_max: usize,
+    /// Bytes of an unclaimed body were dropped past `unclaimed_max + 2`.
     cut: bool,
 }
 
@@ -596,6 +597,25 @@ enum ApcKind {
     Unclaimed,
     /// Unclaimed and the handler keeps none: the bytes are not stored.
     Ignored,
+}
+
+impl ApcKind {
+    /// The protocol a body starting with `head` belongs to: `G` is kitty
+    /// graphics, `25a1;` is Glyph Protocol, anything else is unclaimed.
+    /// `None` while `head` could still become `25a1;`, unless the body
+    /// `ended`.
+    fn of(head: &[u8], ended: bool) -> Option<ApcKind> {
+        // The identifier `glyph_protocol::is_glyph_protocol` accepts.
+        const GLYPH_ID: &[u8] = b"25a1;";
+        let head = &head[..head.len().min(GLYPH_ID.len())];
+        if head.first() == Some(&b'G') || head == GLYPH_ID {
+            Some(ApcKind::Claimed)
+        } else if !ended && head.len() < GLYPH_ID.len() && GLYPH_ID.starts_with(head) {
+            None
+        } else {
+            Some(ApcKind::Unclaimed)
+        }
+    }
 }
 
 /// Longest APC sequence the terminal accumulates. The kitty protocol
@@ -741,51 +761,40 @@ impl<'a, H: Handler + 'a> Performer<'a, H> {
         Performer { state, handler }
     }
 
-    /// Read which protocol the APC is from the bytes so far: `G` is
-    /// kitty graphics, `25a1;` is Glyph Protocol, anything else is
-    /// unclaimed. Waits while the bytes could still become `25a1;`.
-    fn classify_apc(&mut self) {
-        // The identifier `glyph_protocol::is_glyph_protocol` accepts.
-        const GLYPH_ID: &[u8] = b"25a1;";
-        let buffer = &self.state.apc_state.buffer;
-        let head = &buffer[..buffer.len().min(GLYPH_ID.len())];
-        let kind = if head.first() == Some(&b'G') || head == GLYPH_ID {
-            ApcKind::Claimed
-        } else if head.len() < GLYPH_ID.len() && GLYPH_ID.starts_with(head) {
-            return;
-        } else {
-            ApcKind::Unclaimed
-        };
+    /// Settle which protocol the APC is from the bytes so far (`ended`:
+    /// there are no more). An unclaimed body asks the handler how much to
+    /// keep, once.
+    fn classify_apc(&mut self, ended: bool) {
         let apc = &mut self.state.apc_state;
+        let Some(kind) = ApcKind::of(&apc.buffer, ended) else {
+            return;
+        };
         apc.kind = kind;
-        if kind == ApcKind::Unclaimed {
-            let max = self.handler.apc_max_bytes().min(MAX_APC_BYTES);
-            if max == 0 {
-                apc.kind = ApcKind::Ignored;
-                apc.buffer = Vec::new();
-            } else {
-                // Room for the terminator, which is stripped later.
-                apc.unclaimed_keep = max + 2;
-                if apc.buffer.len() > apc.unclaimed_keep {
-                    apc.buffer.truncate(apc.unclaimed_keep);
-                    apc.cut = true;
-                }
-            }
+        if kind != ApcKind::Unclaimed {
+            return;
+        }
+        apc.unclaimed_max = self.handler.apc_max_bytes().min(MAX_APC_BYTES);
+        if apc.unclaimed_max == 0 {
+            apc.kind = ApcKind::Ignored;
+            apc.buffer = Vec::new();
+        } else if apc.buffer.len() > apc.unclaimed_max + 2 {
+            apc.buffer.truncate(apc.unclaimed_max + 2);
+            apc.cut = true;
         }
     }
 
-    /// Hand an unclaimed body to the handler, cut to `apc_max_bytes`.
-    /// `data` borrows the state's buffer, so this takes the handler and
-    /// the `cut` flag apart from `self`.
-    fn dispatch_unclaimed_apc(handler: &mut H, cut: bool, data: &[u8]) {
-        let max = handler.apc_max_bytes().min(MAX_APC_BYTES);
+    /// Hand an unclaimed body to the handler, cut to the limit it set.
+    /// `data` borrows the state's buffer, so the handler comes in apart
+    /// from `self`.
+    fn dispatch_unclaimed_apc(handler: &mut H, apc: &ApcState, data: &[u8]) {
+        let max = apc.unclaimed_max;
         if max == 0 {
             return;
         }
         if data.len() > max {
             handler.apc(&data[..max], true);
         } else {
-            handler.apc(data, cut);
+            handler.apc(data, apc.cut);
         }
     }
 
@@ -840,11 +849,7 @@ impl<'a, H: Handler + 'a> Performer<'a, H> {
                     "[process_apc_buffer] Unclaimed APC 2 sequence: {}",
                     String::from_utf8_lossy(&data[..data.len().min(20)])
                 );
-                Self::dispatch_unclaimed_apc(
-                    self.handler,
-                    self.state.apc_state.cut,
-                    data,
-                );
+                Self::dispatch_unclaimed_apc(self.handler, &self.state.apc_state, data);
             }
             return;
         }
@@ -953,7 +958,7 @@ impl<'a, H: Handler + 'a> Performer<'a, H> {
                 "[process_apc_buffer] Unclaimed APC sequence: {}",
                 String::from_utf8_lossy(&data[..data.len().min(20)])
             );
-            Self::dispatch_unclaimed_apc(self.handler, self.state.apc_state.cut, data);
+            Self::dispatch_unclaimed_apc(self.handler, &self.state.apc_state, data);
         }
     }
 
@@ -1746,6 +1751,7 @@ impl<U: Handler> Perform for Performer<'_, U> {
         super::clear_or_release(&mut apc.buffer, APC_RETAIN_BYTES);
         apc.overflowed = false;
         apc.kind = ApcKind::Undecided;
+        apc.unclaimed_max = 0;
         apc.cut = false;
         // Pre-allocate reasonable size for Kitty graphics chunks (typically 4KB)
         apc.buffer.reserve(4096);
@@ -1765,7 +1771,7 @@ impl<U: Handler> Perform for Performer<'_, U> {
             return;
         }
         if apc.kind == ApcKind::Unclaimed {
-            let room = apc.unclaimed_keep.saturating_sub(apc.buffer.len());
+            let room = (apc.unclaimed_max + 2).saturating_sub(apc.buffer.len());
             let keep = room.min(bytes.len());
             apc.buffer.extend_from_slice(&bytes[..keep]);
             apc.cut |= keep < bytes.len();
@@ -1784,7 +1790,7 @@ impl<U: Handler> Perform for Performer<'_, U> {
         }
         apc.buffer.extend_from_slice(bytes);
         if apc.kind == ApcKind::Undecided {
-            self.classify_apc();
+            self.classify_apc(false);
         }
     }
 
@@ -1802,6 +1808,11 @@ impl<U: Handler> Perform for Performer<'_, U> {
             "[apc_end] APC complete, accumulated {} bytes",
             self.state.apc_state.buffer.len()
         );
+
+        // A body that ended inside `25a1;` is unclaimed.
+        if self.state.apc_state.kind == ApcKind::Undecided {
+            self.classify_apc(true);
+        }
 
         // Process the accumulated buffer
         self.process_apc_buffer();
@@ -2595,6 +2606,13 @@ mod tests {
             ]
         );
         assert!(processor.state.apc_state.buffer.len() <= 10);
+
+        // A body that ends inside `25a1;` is unclaimed and cut like any.
+        processor.advance(&mut handler, b"\x1b_25a1\x1b\\");
+        assert_eq!(apc_bodies(&handler).last(), Some(&(&b"25a1"[..], false)));
+        handler.max = 2;
+        processor.advance(&mut handler, b"\x1b_25a1\x1b\\");
+        assert_eq!(apc_bodies(&handler).last(), Some(&(&b"25"[..], true)));
 
         // The next APC starts clean.
         processor.advance(&mut handler, b"\x1b_ok\x1b\\");
