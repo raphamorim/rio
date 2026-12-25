@@ -2420,6 +2420,26 @@ impl<U: EventListener> Crosswords<U> {
         }
     }
 
+    /// The row no longer soft-wraps into the one below it. An edit of
+    /// its cells (ICH, DCH, and DECIC and DECDC per row) leaves the text
+    /// it wrapped with something else, and a reflow would otherwise join
+    /// lines that were never one. Inside the margins the edit doesn't
+    /// reach the last cell, where the flag lives, so it's cleared here.
+    /// A leading spacer only exists for a wide character that wrapped, so
+    /// it goes with the flag.
+    fn reset_row_wrap(&mut self, line: Line) {
+        use crate::crosswords::square::Wide;
+        if !self.grid.row(line).last().is_some_and(|c| c.wrapline()) {
+            return;
+        }
+        if let Some(cell) = self.grid.row_mut(line).last_mut() {
+            cell.set_wrapline(false);
+            if matches!(cell.wide(), Wide::LeadingSpacer) {
+                cell.set_wide(Wide::Narrow);
+            }
+        }
+    }
+
     /// ICH on one row: insert `count` blanks at `col`, shifting the
     /// cells before `right` (the right margin, exclusive) right and
     /// dropping what passes it. Blanks take the current background
@@ -2457,6 +2477,7 @@ impl<U: EventListener> Crosswords<U> {
         let mut row = self.grid.row_mut(line);
         row.or_has_styles(blank.carries_style());
         row.insert_cells(col, right, count, blank);
+        self.reset_row_wrap(line);
     }
 
     /// DCH on one row: delete `count` cells at `col`, shifting the
@@ -2483,6 +2504,7 @@ impl<U: EventListener> Crosswords<U> {
         let mut row = self.grid.row_mut(line);
         row.or_has_styles(blank.carries_style());
         row.delete_cells(col, right, count, blank);
+        self.reset_row_wrap(line);
     }
 
     /// Whether the left and right margins (DECSLRM) are narrower than
@@ -9645,6 +9667,18 @@ mod tests {
         assert!(GridSquare::is_fill(&fill) && fill != Square::default());
         assert_eq!(cw.grid[Line(1)][Column(11)], fill);
         assert_eq!(cw.grid[Line(0)][Column(11)], cw.grid[Line(0)][Column(9)]);
+    }
+
+    #[test]
+    fn editing_a_row_inside_the_margins_ends_its_soft_wrap() {
+        for edit in ["\x1b[@", "\x1b[P", "\x1b['}", "\x1b['~"] {
+            let (mut cw, mut parser) = small_term(10);
+            parser.advance(&mut cw, b"abcdefghijkl");
+            assert!(cw.grid[Line(0)][Column(9)].wrapline());
+            parser.advance(&mut cw, b"\x1b[?69h\x1b[2;5s\x1b[1;3H");
+            parser.advance(&mut cw, edit.as_bytes());
+            assert!(!cw.grid[Line(0)][Column(9)].wrapline(), "{edit:?}");
+        }
     }
 
     #[test]
