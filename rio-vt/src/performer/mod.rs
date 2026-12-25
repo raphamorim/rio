@@ -88,9 +88,14 @@ const READ_BUFFER_SIZE: usize = 0x10_0000;
 const QUIET_BEFORE_COMPRESSING: Duration = Duration::from_secs(1);
 #[cfg(all(feature = "pty", test))]
 const QUIET_BEFORE_COMPRESSING: Duration = Duration::from_millis(50);
-/// The most one step of compression takes, a block at a time.
+/// How long a step of compression runs before it lets go of the terminal.
 #[cfg(feature = "pty")]
 const COMPRESS_STEP: Duration = Duration::from_millis(1);
+/// Blocks of 256 rows one `compress_history` call makes: two share the scan
+/// of the history a call starts with (a 120k-line history takes 122 ms in
+/// all, 184 ms a block at a time) and stay under a millisecond a call.
+#[cfg(feature = "pty")]
+const COMPRESS_BLOCKS: usize = 2;
 /// How long the reader leaves the terminal alone between two steps, or
 /// after finding it in use, so frames and output get the lock.
 #[cfg(feature = "pty")]
@@ -649,13 +654,10 @@ where
             return;
         };
         let until = Instant::now() + COMPRESS_STEP;
-        loop {
-            if !terminal.compress_history(Some(1)) {
-                return;
-            }
+        while terminal.compress_history(Some(COMPRESS_BLOCKS)) {
             if Instant::now() >= until {
                 state.quiet_deadline = Some(Instant::now() + COMPRESS_PAUSE);
-                return;
+                break;
             }
         }
     }
