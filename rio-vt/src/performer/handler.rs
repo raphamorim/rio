@@ -496,16 +496,31 @@ pub trait Handler {
         None
     }
 
-    /// An APC body no built-in protocol claimed, without the `ESC _`
-    /// introducer or the terminator.
+    /// The most bytes of an unclaimed APC body to keep for [`Handler::apc`].
+    /// Zero, the default, drops unclaimed APCs without buffering them.
     ///
-    /// Calls that speak another APC protocol (tmux passthrough, iTerm2
-    /// inline images, ...) can pick it up here. Kitty graphics (`G`) and
-    /// Glyph Protocol (`25a1;`) keep precedence, so their bodies never
-    /// reach this. The body arrives whole, however it was chunked on
-    /// the wire; a protocol that expects a reply writes it to the pty
-    /// itself.
-    fn apc(&mut self, _data: &[u8]) {}
+    /// Read once per APC, when the body turns out to be unclaimed. A
+    /// larger body is cut at this length and reaches `apc` with
+    /// `truncated` set. The value is also capped at the terminal's own
+    /// limit for one APC (64 MiB).
+    fn apc_max_bytes(&self) -> usize {
+        0
+    }
+
+    /// An APC body no built-in protocol claimed, without the `ESC _`
+    /// introducer or the terminator. Only called when
+    /// [`Handler::apc_max_bytes`] is above zero.
+    ///
+    /// Programs that speak another APC protocol (tmux passthrough, iTerm2
+    /// inline images, ...) can pick it up here. Kitty graphics (a body
+    /// starting with `G`) and Glyph Protocol (`25a1;`) keep precedence, so
+    /// their bodies never reach this; any other body does, including one
+    /// that starts with `2` but not with `25a1;`. The body arrives whole,
+    /// however it was chunked on the wire, and an empty body is not
+    /// delivered. `truncated` says the body was longer than
+    /// `apc_max_bytes` and `data` is its first `apc_max_bytes` bytes. A
+    /// protocol that expects a reply writes it to the pty itself.
+    fn apc(&mut self, _data: &[u8], _truncated: bool) {}
 
     // Set SCP control.
     fn set_scp(&mut self, _char_path: ScpCharPath, _update_mode: ScpUpdateMode) {}
@@ -560,6 +575,27 @@ struct ApcState {
     /// The sequence outgrew [`MAX_APC_BYTES`]: the rest is discarded
     /// and `apc_end` dispatches nothing.
     overflowed: bool,
+    /// What the body turned out to be, once its first bytes are in.
+    kind: ApcKind,
+    /// Bytes of an unclaimed body kept at most (`apc_max_bytes`, plus
+    /// room for the terminator the parser may leave on).
+    unclaimed_keep: usize,
+    /// Bytes of an unclaimed body were dropped past `unclaimed_keep`.
+    cut: bool,
+}
+
+/// Which protocol an APC body belongs to, read off its first bytes.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum ApcKind {
+    /// Too few bytes yet to tell.
+    #[default]
+    Undecided,
+    /// Kitty graphics or Glyph Protocol: kept whole, up to `MAX_APC_BYTES`.
+    Claimed,
+    /// Neither: kept up to `Handler::apc_max_bytes`.
+    Unclaimed,
+    /// Unclaimed and the handler keeps none: the bytes are not stored.
+    Ignored,
 }
 
 /// Longest APC sequence the terminal accumulates. The kitty protocol
@@ -705,10 +741,59 @@ impl<'a, H: Handler + 'a> Performer<'a, H> {
         Performer { state, handler }
     }
 
+    /// Read which protocol the APC is from the bytes so far: `G` is
+    /// kitty graphics, `25a1;` is Glyph Protocol, anything else is
+    /// unclaimed. Waits while the bytes could still become `25a1;`.
+    fn classify_apc(&mut self) {
+        // The identifier `glyph_protocol::is_glyph_protocol` accepts.
+        const GLYPH_ID: &[u8] = b"25a1;";
+        let buffer = &self.state.apc_state.buffer;
+        let head = &buffer[..buffer.len().min(GLYPH_ID.len())];
+        let kind = if head.first() == Some(&b'G') || head == GLYPH_ID {
+            ApcKind::Claimed
+        } else if head.len() < GLYPH_ID.len() && GLYPH_ID.starts_with(head) {
+            return;
+        } else {
+            ApcKind::Unclaimed
+        };
+        let apc = &mut self.state.apc_state;
+        apc.kind = kind;
+        if kind == ApcKind::Unclaimed {
+            let max = self.handler.apc_max_bytes().min(MAX_APC_BYTES);
+            if max == 0 {
+                apc.kind = ApcKind::Ignored;
+                apc.buffer = Vec::new();
+            } else {
+                // Room for the terminator, which is stripped later.
+                apc.unclaimed_keep = max + 2;
+                if apc.buffer.len() > apc.unclaimed_keep {
+                    apc.buffer.truncate(apc.unclaimed_keep);
+                    apc.cut = true;
+                }
+            }
+        }
+    }
+
+    /// Hand an unclaimed body to the handler, cut to `apc_max_bytes`.
+    /// `data` borrows the state's buffer, so this takes the handler and
+    /// the `cut` flag apart from `self`.
+    fn dispatch_unclaimed_apc(handler: &mut H, cut: bool, data: &[u8]) {
+        let max = handler.apc_max_bytes().min(MAX_APC_BYTES);
+        if max == 0 {
+            return;
+        }
+        if data.len() > max {
+            handler.apc(&data[..max], true);
+        } else {
+            handler.apc(data, cut);
+        }
+    }
+
     /// Process the accumulated APC buffer.
     ///
     /// This is called from apc_end() after we've accumulated all bytes of the APC sequence.
-    /// Currently handles Kitty graphics protocol APC sequences.
+    /// Kitty graphics and Glyph Protocol are handled here; the rest goes to
+    /// `Handler::apc`.
     fn process_apc_buffer(&mut self) {
         let buffer = &self.state.apc_state.buffer;
 
@@ -751,11 +836,15 @@ impl<'a, H: Handler + 'a> Performer<'a, H> {
                 let body = data.to_vec();
                 self.dispatch_glyph_protocol(&body);
             } else {
-                warn!(
-                    "[process_apc_buffer] Unknown APC 2 sequence: {}",
+                debug!(
+                    "[process_apc_buffer] Unclaimed APC 2 sequence: {}",
                     String::from_utf8_lossy(&data[..data.len().min(20)])
                 );
-                self.handler.apc(data);
+                Self::dispatch_unclaimed_apc(
+                    self.handler,
+                    self.state.apc_state.cut,
+                    data,
+                );
             }
             return;
         }
@@ -859,12 +948,12 @@ impl<'a, H: Handler + 'a> Performer<'a, H> {
                 warn!("[process_apc_buffer] Failed to parse kitty graphics protocol");
             }
         } else {
-            // Unknown APC sequence
-            warn!(
-                "[process_apc_buffer] Unknown APC sequence: {}",
-                String::from_utf8_lossy(&buffer[..buffer.len().min(20)])
+            // Unclaimed APC sequence
+            debug!(
+                "[process_apc_buffer] Unclaimed APC sequence: {}",
+                String::from_utf8_lossy(&data[..data.len().min(20)])
             );
-            self.handler.apc(data);
+            Self::dispatch_unclaimed_apc(self.handler, self.state.apc_state.cut, data);
         }
     }
 
@@ -1656,6 +1745,8 @@ impl<U: Handler> Perform for Performer<'_, U> {
         let apc = &mut self.state.apc_state;
         super::clear_or_release(&mut apc.buffer, APC_RETAIN_BYTES);
         apc.overflowed = false;
+        apc.kind = ApcKind::Undecided;
+        apc.cut = false;
         // Pre-allocate reasonable size for Kitty graphics chunks (typically 4KB)
         apc.buffer.reserve(4096);
     }
@@ -1670,7 +1761,14 @@ impl<U: Handler> Perform for Performer<'_, U> {
 
     fn apc_put_slice(&mut self, bytes: &[u8]) {
         let apc = &mut self.state.apc_state;
-        if apc.overflowed {
+        if apc.overflowed || apc.kind == ApcKind::Ignored {
+            return;
+        }
+        if apc.kind == ApcKind::Unclaimed {
+            let room = apc.unclaimed_keep.saturating_sub(apc.buffer.len());
+            let keep = room.min(bytes.len());
+            apc.buffer.extend_from_slice(&bytes[..keep]);
+            apc.cut |= keep < bytes.len();
             return;
         }
         if apc.buffer.len() + bytes.len() > MAX_APC_BYTES {
@@ -1685,6 +1783,9 @@ impl<U: Handler> Perform for Performer<'_, U> {
             return;
         }
         apc.buffer.extend_from_slice(bytes);
+        if apc.kind == ApcKind::Undecided {
+            self.classify_apc();
+        }
     }
 
     /// Called when the APC sequence ends. Processes the accumulated APC data.
@@ -2372,44 +2473,69 @@ mod tests {
     /// Records the bodies of the APCs no built-in protocol claimed.
     #[derive(Default)]
     struct ApcHandler {
-        bodies: Vec<Vec<u8>>,
+        max: usize,
+        bodies: Vec<(Vec<u8>, bool)>,
     }
 
     impl Handler for ApcHandler {
-        fn apc(&mut self, data: &[u8]) {
-            self.bodies.push(data.to_vec());
+        fn apc_max_bytes(&self) -> usize {
+            self.max
         }
+
+        fn apc(&mut self, data: &[u8], truncated: bool) {
+            self.bodies.push((data.to_vec(), truncated));
+        }
+    }
+
+    fn apc_bodies(handler: &ApcHandler) -> Vec<(&[u8], bool)> {
+        handler
+            .bodies
+            .iter()
+            .map(|(body, truncated)| (body.as_slice(), *truncated))
+            .collect()
     }
 
     #[test]
     fn unclaimed_apc_reaches_handler() {
-        let mut handler = ApcHandler::default();
+        let mut handler = ApcHandler {
+            max: 1024,
+            ..Default::default()
+        };
         let mut processor = Processor::default();
 
         // No built-in protocol claims these bodies.
         processor.advance(&mut handler, b"\x1b_99;payload\x1b\\");
         // `APC 2` without the Glyph Protocol identifier is unclaimed too.
         processor.advance(&mut handler, b"\x1b_25a2;s\x1b\\");
+        processor.advance(&mut handler, b"\x1b_2\x1b\\");
         // A BEL terminator is not part of the body.
         processor.advance(&mut handler, b"\x1b_tmux;data\x07");
-        // The body arrives whole when the input is split across writes.
+        // The body arrives whole when the input is split across writes,
+        // including inside the Glyph Protocol identifier.
         processor.advance(&mut handler, b"\x1b_iTerm");
         processor.advance(&mut handler, b"2;AAAA\x1b\\");
+        processor.advance(&mut handler, b"\x1b_25");
+        processor.advance(&mut handler, b"a1x;s\x1b\\");
 
         assert_eq!(
-            handler.bodies,
+            apc_bodies(&handler),
             vec![
-                b"99;payload".to_vec(),
-                b"25a2;s".to_vec(),
-                b"tmux;data".to_vec(),
-                b"iTerm2;AAAA".to_vec(),
+                (&b"99;payload"[..], false),
+                (&b"25a2;s"[..], false),
+                (&b"2"[..], false),
+                (&b"tmux;data"[..], false),
+                (&b"iTerm2;AAAA"[..], false),
+                (&b"25a1x;s"[..], false),
             ]
         );
     }
 
     #[test]
     fn claimed_or_empty_apc_bodies_do_not_reach_handler() {
-        let mut handler = ApcHandler::default();
+        let mut handler = ApcHandler {
+            max: 1024,
+            ..Default::default()
+        };
         let mut processor = Processor::default();
 
         // Glyph Protocol and kitty graphics keep precedence.
@@ -2418,6 +2544,61 @@ mod tests {
         // An APC without a body is dropped before dispatch.
         processor.advance(&mut handler, b"\x1b_\x1b\\");
         assert!(handler.bodies.is_empty());
+    }
+
+    #[test]
+    fn unclaimed_apc_is_dropped_unless_the_handler_keeps_some() {
+        let mut handler = ApcHandler::default();
+        let mut processor = Processor::default();
+
+        processor.advance(&mut handler, b"\x1b_99;payload\x1b\\");
+        assert!(handler.bodies.is_empty());
+        // Nothing was buffered for it.
+        assert!(processor.state.apc_state.buffer.is_empty());
+        // A body too short to tell from Glyph Protocol is dropped at its end.
+        processor.advance(&mut handler, b"\x1b_2\x1b\\");
+        assert!(handler.bodies.is_empty());
+
+        // A large one is not stored either.
+        let mut big = b"\x1b_99;".to_vec();
+        big.resize(big.len() + 1024 * 1024, b'x');
+        big.extend_from_slice(b"\x1b\\");
+        processor.advance(&mut handler, &big);
+        assert!(handler.bodies.is_empty());
+        assert!(processor.state.apc_state.buffer.is_empty());
+    }
+
+    #[test]
+    fn unclaimed_apc_is_cut_at_the_handlers_limit() {
+        let mut handler = ApcHandler {
+            max: 8,
+            ..Default::default()
+        };
+        let mut processor = Processor::default();
+
+        // Exactly the limit is whole, with either terminator.
+        processor.advance(&mut handler, b"\x1b_12345678\x1b\\");
+        processor.advance(&mut handler, b"\x1b_12345678\x07");
+        // One byte over is cut and says so, whole or across writes.
+        processor.advance(&mut handler, b"\x1b_123456789\x1b\\");
+        processor.advance(&mut handler, b"\x1b_1234");
+        processor.advance(&mut handler, &[b'x'; 4096]);
+        processor.advance(&mut handler, b"\x1b\\");
+
+        assert_eq!(
+            apc_bodies(&handler),
+            vec![
+                (&b"12345678"[..], false),
+                (&b"12345678"[..], false),
+                (&b"12345678"[..], true),
+                (&b"1234xxxx"[..], true),
+            ]
+        );
+        assert!(processor.state.apc_state.buffer.len() <= 10);
+
+        // The next APC starts clean.
+        processor.advance(&mut handler, b"\x1b_ok\x1b\\");
+        assert_eq!(apc_bodies(&handler).last(), Some(&(&b"ok"[..], false)));
     }
 
     /// Captures kitty graphics replies and simulates an image store, so
