@@ -15,7 +15,7 @@ use crate::crosswords::attr::Attr;
 use crate::ansi::control::C0;
 use crate::ansi::{
     mode::{Mode, NamedPrivateMode, PrivateMode},
-    ClearMode, LineClearMode, TabulationClearMode,
+    ClearMode, LineClearMode, ProtectedMode, TabulationClearMode,
 };
 use std::fmt::Write;
 
@@ -248,6 +248,16 @@ pub trait Handler {
 
     /// Clear screen.
     fn clear_screen(&mut self, _mode: ClearMode) {}
+
+    /// DECSCA, SPA and EPA: whether characters written from now on are
+    /// protected from erasing, and from which erases.
+    fn set_protected_mode(&mut self, _mode: ProtectedMode) {}
+
+    /// DECSEL: clear the unprotected cells of the current line.
+    fn selective_clear_line(&mut self, _mode: LineClearMode) {}
+
+    /// DECSED: clear the unprotected cells of the screen.
+    fn selective_clear_screen(&mut self, _mode: ClearMode) {}
 
     /// Set tab stops at every `interval`.
     fn set_tabs(&mut self, _interval: u16) {}
@@ -1558,6 +1568,21 @@ impl<U: Handler> Perform for Performer<'_, U> {
 
                 handler.clear_screen(mode);
             }
+            ('J', [b'?']) => {
+                // DECSED (CSI ? Ps J) -- Selective Erase in Display.
+                let mode = match next_param_or(0) {
+                    0 => ClearMode::Below,
+                    1 => ClearMode::Above,
+                    2 => ClearMode::All,
+                    3 => ClearMode::Saved,
+                    _ => {
+                        csi_unhandled!();
+                        return;
+                    }
+                };
+
+                handler.selective_clear_screen(mode);
+            }
             ('K', []) => {
                 let mode = match next_param_or(0) {
                     0 => LineClearMode::Right,
@@ -1570,6 +1595,20 @@ impl<U: Handler> Perform for Performer<'_, U> {
                 };
 
                 handler.clear_line(mode);
+            }
+            ('K', [b'?']) => {
+                // DECSEL (CSI ? Ps K) -- Selective Erase in Line.
+                let mode = match next_param_or(0) {
+                    0 => LineClearMode::Right,
+                    1 => LineClearMode::Left,
+                    2 => LineClearMode::All,
+                    _ => {
+                        csi_unhandled!();
+                        return;
+                    }
+                };
+
+                handler.selective_clear_line(mode);
             }
             ('k', [b' ']) => {
                 // SCP control.
@@ -1650,6 +1689,20 @@ impl<U: Handler> Perform for Performer<'_, U> {
                 };
 
                 handler.set_cursor_style(shape, cursor_style_id % 2 == 1);
+            }
+            ('q', [b'"']) => {
+                // DECSCA (CSI Ps " q) -- Select Character Protection
+                // Attribute.
+                let mode = match next_param_or(0) {
+                    0 | 2 => ProtectedMode::Off,
+                    1 => ProtectedMode::Dec,
+                    _ => {
+                        csi_unhandled!();
+                        return;
+                    }
+                };
+
+                handler.set_protected_mode(mode);
             }
             ('r', []) => {
                 let top = next_param_or(1) as usize;
@@ -1762,6 +1815,9 @@ impl<U: Handler> Perform for Performer<'_, U> {
             }
             (b'H', []) => self.handler.set_horizontal_tabstop(),
             (b'M', []) => self.handler.reverse_index(),
+            // SPA and EPA: start and end of a protected area.
+            (b'V', []) => self.handler.set_protected_mode(ProtectedMode::Iso),
+            (b'W', []) => self.handler.set_protected_mode(ProtectedMode::Off),
             (b'Z', []) => self.handler.identify_terminal(None),
             (b'c', []) => self.handler.reset_state(),
             (b'0', intermediates) => {
@@ -2591,6 +2647,77 @@ mod tests {
                 Call::Index,
                 Call::Index,
                 Call::CarriageReturn
+            ]
+        );
+    }
+
+    /// One call the selective erase sequences make.
+    #[derive(Debug, PartialEq)]
+    enum EraseCall {
+        Protect(ProtectedMode),
+        Decsel(LineClearMode),
+        Decsed(ClearMode),
+        El(LineClearMode),
+        Ed(ClearMode),
+    }
+
+    /// Records the selective erase sequences (DECSCA, DECSED, DECSEL).
+    #[derive(Default)]
+    struct SelectiveEraseHandler {
+        calls: Vec<EraseCall>,
+    }
+
+    impl Handler for SelectiveEraseHandler {
+        fn set_protected_mode(&mut self, mode: ProtectedMode) {
+            self.calls.push(EraseCall::Protect(mode));
+        }
+
+        fn selective_clear_line(&mut self, mode: LineClearMode) {
+            self.calls.push(EraseCall::Decsel(mode));
+        }
+
+        fn selective_clear_screen(&mut self, mode: ClearMode) {
+            self.calls.push(EraseCall::Decsed(mode));
+        }
+
+        fn clear_line(&mut self, mode: LineClearMode) {
+            self.calls.push(EraseCall::El(mode));
+        }
+
+        fn clear_screen(&mut self, mode: ClearMode) {
+            self.calls.push(EraseCall::Ed(mode));
+        }
+    }
+
+    #[test]
+    fn selective_erase_sequences_dispatch() {
+        let mut handler = SelectiveEraseHandler::default();
+        let mut processor = Processor::default();
+        processor.advance(
+            &mut handler,
+            b"\x1b[\"q\x1b[0\"q\x1b[1\"q\x1b[2\"q\x1b[3\"q\x1bV\x1bW\
+              \x1b[?J\x1b[?1J\x1b[?2J\x1b[?3J\x1b[?4J\
+              \x1b[?K\x1b[?1K\x1b[?2K\x1b[?3K\
+              \x1b[2J\x1b[2K",
+        );
+        assert_eq!(
+            handler.calls,
+            [
+                EraseCall::Protect(ProtectedMode::Off),
+                EraseCall::Protect(ProtectedMode::Off),
+                EraseCall::Protect(ProtectedMode::Dec),
+                EraseCall::Protect(ProtectedMode::Off),
+                EraseCall::Protect(ProtectedMode::Iso),
+                EraseCall::Protect(ProtectedMode::Off),
+                EraseCall::Decsed(ClearMode::Below),
+                EraseCall::Decsed(ClearMode::Above),
+                EraseCall::Decsed(ClearMode::All),
+                EraseCall::Decsed(ClearMode::Saved),
+                EraseCall::Decsel(LineClearMode::Right),
+                EraseCall::Decsel(LineClearMode::Left),
+                EraseCall::Decsel(LineClearMode::All),
+                EraseCall::Ed(ClearMode::All),
+                EraseCall::El(LineClearMode::All),
             ]
         );
     }

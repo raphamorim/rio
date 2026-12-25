@@ -44,6 +44,7 @@
 
 - Added left and right margins (DECLRMM and DECSLRM) for wrapping, cursor movement, editing and scrolling. Snapshots preserve both margins. ([#2199](https://github.com/raphamorim/rio/pull/2199))
 - Added horizontal scrolling and column editing with DECIC, DECDC, DECBI and DECFI. ([#2197](https://github.com/raphamorim/rio/pull/2197))
+- Added selective erase: DECSCA protects the characters written after it, and DECSED and DECSEL erase around them. SPA and EPA protect cells from every erase, and that lasts until DECSCA or a reset. Protection is part of the cursor's pen, is saved with it, and snapshots preserve it. ([#2198](https://github.com/raphamorim/rio/pull/2198))
 - Line feeds clear pending wraps. In newline mode (LNM), LF, VT and FF also return the cursor to the start of the line, and the PTY writer expands lone CR to CRLF.
 - **Breaking change for embedders.** Rename `Handler::linefeed` to `index` for plain downward movement and `Handler::newline` to `linefeed` for LF, VT and FF.
 - Inserting or deleting lines clears pending wraps and moves the cursor to the first column or left margin. CHA and HPA now stay on the same row in origin mode.

@@ -61,7 +61,7 @@
 //! sends no `D`).
 
 use super::Crosswords;
-use crate::ansi::CursorShape;
+use crate::ansi::{CursorShape, ProtectedMode};
 use crate::config::colors::AnsiColor;
 use crate::crosswords::grid::row::SemanticPrompt;
 use crate::crosswords::grid::{Dimensions, Grid, GridSquare};
@@ -261,6 +261,12 @@ struct Out<'w> {
     style_id: Option<StyleId>,
     /// The same for `link`: the extras id it came from.
     link_id: Option<u16>,
+    /// The client's pen protects what it writes.
+    protected: bool,
+    /// The protection last selected on the screen being written: with
+    /// ISO (SPA) its pen is set with SPA and EPA, as DECSCA would make
+    /// it DEC.
+    protected_mode: ProtectedMode,
     /// OSC 8 is written ([`FormatOptions::hyperlinks`]); without it every
     /// link is none.
     hyperlinks: bool,
@@ -293,6 +299,8 @@ impl<'w> Out<'w> {
             link: None,
             style_id: None,
             link_id: None,
+            protected: false,
+            protected_mode: ProtectedMode::Off,
             hyperlinks: true,
             clustering: true,
             semantic: false,
@@ -408,6 +416,7 @@ impl<'w> Out<'w> {
     fn cell(&mut self, grid: &Grid<Square>, pos: Pos) -> usize {
         let square = grid[pos];
         self.content(square.semantic_content());
+        self.protect(square.is_protected());
         if self.hyperlinks {
             if square.has_hyperlink() {
                 let id = square.extras_id();
@@ -500,10 +509,13 @@ impl<'w> Out<'w> {
     }
 
     /// The ids of the style and link the client has, for a run of output
-    /// cells in them. None where they aren't known, or its content is
-    /// a prompt's.
+    /// cells in them. None where they aren't known, its content is a
+    /// prompt's, or its pen protects what it writes.
     #[inline]
     fn pen(&self) -> Option<(StyleId, Option<ExtrasId>)> {
+        if self.protected {
+            return None;
+        }
         let link = match &self.link {
             Some(_) => Some(self.link_id?),
             None => None,
@@ -541,6 +553,32 @@ impl<'w> Out<'w> {
         self.link = link;
     }
 
+    /// The client's pen protects what it writes, or not: DECSCA, or SPA
+    /// and EPA where the screen has ISO protection selected.
+    fn protect(&mut self, on: bool) {
+        if on != self.protected {
+            self.s
+                .push_str(match (self.protected_mode == ProtectedMode::Iso, on) {
+                    (true, true) => "\x1bV",
+                    (true, false) => "\x1bW",
+                    (false, true) => "\x1b[1\"q",
+                    (false, false) => "\x1b[0\"q",
+                });
+            self.protected = on;
+        }
+    }
+
+    /// Start writing `grid`'s screen: with ISO protection selected there,
+    /// it's selected in the client (SPA, then EPA to leave its pen off),
+    /// and the pen is set with SPA and EPA from here on.
+    fn enter(&mut self, grid: &Grid<Square>) {
+        self.protected_mode = grid.protected_mode;
+        if self.protected_mode == ProtectedMode::Iso {
+            self.s.push_str("\x1bV\x1bW");
+            self.protected = false;
+        }
+    }
+
     /// Back to no link and the default style.
     fn plain(&mut self) {
         self.link(None);
@@ -552,6 +590,7 @@ impl<'w> Out<'w> {
     /// again, a link made up an id for would get a new one, and be a
     /// link of its own.
     fn unstyled(&mut self) {
+        self.protect(false);
         self.style_id = None;
         if self.style != Style::default() {
             self.s.push_str("\x1b[0m");
@@ -882,6 +921,7 @@ impl<U: EventListener> Crosswords<U> {
             if opts.state {
                 self.write_alt_state(out);
             }
+            out.enter(&self.grid);
             self.write_rows(out, &self.grid, opts);
             if opts.state {
                 out.unstyled();
@@ -897,6 +937,7 @@ impl<U: EventListener> Crosswords<U> {
         // cursor where the program found it (where leaving the alt screen
         // puts it back), then the alt screen over it.
         let primary = &self.inactive_grid;
+        out.enter(primary);
         self.write_rows(out, primary, opts);
         out.plain();
         write_keyboard_stack(
@@ -923,11 +964,11 @@ impl<U: EventListener> Crosswords<U> {
         // anew, so borrowing it costs nothing).
         if waits {
             // (Restoring brings back the link open when saved.)
-            let link = out.link.clone();
+            let (link, protected) = (out.link.clone(), out.protected);
             out.s.push_str("\x1b7");
             rewrap(out, primary, at.row.0);
             out.s.push_str("\x1b8");
-            out.link = link;
+            (out.link, out.protected) = (link, protected);
             out.link_id = None;
         }
         // Its semantic state, and a command's clock, before the alt
@@ -941,6 +982,7 @@ impl<U: EventListener> Crosswords<U> {
         // so its own go back to ASCII until its rows are written.
         out.style(primary.cursor.pending_style);
         out.link(cell_link(primary, &primary.cursor.template));
+        out.protect(primary.cursor.template.is_protected());
         for (_, intro) in line_drawing(&primary.cursor.charsets) {
             let _ = write!(out.s, "\x1b{intro}0");
         }
@@ -956,6 +998,7 @@ impl<U: EventListener> Crosswords<U> {
         out.clear_eol = false;
         seen(out, &self.grid);
         out.s.push_str("\x1b[H\x1b[2J");
+        out.enter(&self.grid);
         self.write_rows(out, &self.grid, opts.with_scrollback(false));
         out.unstyled();
         self.write_state(out);
@@ -978,7 +1021,7 @@ impl<U: EventListener> Crosswords<U> {
         // with its contents on the next.)
         let semantic = std::mem::replace(&mut out.semantic, false);
         // Leaving restores the pen (its link too) that entering saved.
-        let (style, link) = (out.style, out.link.clone());
+        let (style, link, protected) = (out.style, out.link.clone(), out.protected);
         out.s.push_str("\x1b[?1049h");
         write_keyboard_stack(
             &mut out.s,
@@ -991,6 +1034,7 @@ impl<U: EventListener> Crosswords<U> {
         out.s.push_str("\x1b[?1049l");
         (out.style, out.style_id) = (style, None);
         (out.link, out.link_id) = (link, None);
+        out.protected = protected;
         out.semantic = semantic;
     }
 
@@ -1359,6 +1403,7 @@ impl<U: EventListener> Crosswords<U> {
             out.style_id = None;
             out.link = saved_link;
             out.link_id = None;
+            out.protected = saved.template.is_protected();
             for (_, intro) in line_drawing(&saved.charsets) {
                 let _ = write!(out.s, "\x1b{intro}B");
             }
@@ -1427,6 +1472,7 @@ impl<U: EventListener> Crosswords<U> {
         let template = &cursor.template;
         out.style(cursor.pending_style);
         out.link(cell_link(grid, template));
+        out.protect(template.is_protected());
 
         // The cursor's style, if a program chose one, and its visibility.
         if !self.cursor_is_default {
@@ -1502,6 +1548,7 @@ fn has_saved_cursor(grid: &Grid<Square>) -> bool {
     saved.pos != Pos::default()
         || saved.pending_style != Style::default()
         || cell_link(grid, &saved.template).is_some()
+        || saved.template.is_protected()
         || line_drawing(&saved.charsets).next().is_some()
         || saved.should_wrap
         || grid.saved_origin
@@ -1513,6 +1560,7 @@ fn save_cursor(out: &mut Out, grid: &Grid<Square>) {
     let saved = &grid.saved_cursor;
     out.style(saved.pending_style);
     out.link(cell_link(grid, &saved.template));
+    out.protect(saved.template.is_protected());
     for (_, intro) in line_drawing(&saved.charsets) {
         let _ = write!(out.s, "\x1b{intro}0");
     }
@@ -1853,6 +1901,9 @@ fn step_over(out: &mut Out, n: usize, wraps: bool, filled: bool) {
         if out.style.renders_on_blank() {
             out.unstyled();
         }
+        // (A protecting pen leaves protected blanks, which an erase under
+        // ISO protection keeps.)
+        out.protect(false);
         if wraps {
             // (Under prompt content the wrap would mark this row.)
             out.content(SemanticContent::Output);
@@ -4244,9 +4295,9 @@ mod snapshot_tests {
     }
 
     /// Every cell of the history and both screens: text, style, link,
-    /// soft wrap.
+    /// soft wrap, protection from selective erase.
     #[allow(clippy::type_complexity)]
-    fn cells(t: &T) -> Vec<(String, String, Style, Option<String>, bool)> {
+    fn cells(t: &T) -> Vec<(String, String, Style, Option<String>, bool, bool)> {
         let mut out = Vec::new();
         let mut grids = vec![&t.term.grid];
         if t.term.mode().contains(Mode::ALT_SCREEN) {
@@ -4313,7 +4364,29 @@ mod snapshot_tests {
                     let wrap = col + 1 == grid.columns()
                         && line + 1 < grid.screen_lines() as i32
                         && square.wrapline();
-                    out.push((format!("{line},{col}"), text, style, link, wrap));
+                    // A wide character's second half is erased or kept
+                    // with its first, whatever its own protection. A
+                    // first half a shift made narrow gets its pair back in
+                    // a copy, which has the first half's protection.
+                    let protected = if square.is_spacer()
+                        && col > 0
+                        && (row[col - 1].is_wide()
+                            || crate::codepoint_width::codepoint_width(
+                                row[col - 1].c() as u32
+                            ) == Some(2))
+                    {
+                        row[col - 1].is_protected()
+                    } else {
+                        square.is_protected()
+                    };
+                    out.push((
+                        format!("{line},{col}"),
+                        text,
+                        style,
+                        link,
+                        wrap,
+                        protected,
+                    ));
                 }
             }
         }
@@ -4536,6 +4609,13 @@ mod snapshot_tests {
             "\x1b[7m",
             "\x1b[4:3;58;5;9m",
             "\x1b[0m",
+            "\x1b[1\"q",
+            "\x1b[0\"q",
+            "\x1bV",
+            "\x1bW",
+            "\x1b[?K",
+            "\x1b[?1K",
+            "\x1b[?2J",
             "\x1b[K",
             "\x1b[1K",
             "\x1b[J",
@@ -5318,8 +5398,12 @@ mod snapshot_tests {
         let pen = |g: &Grid<Square>, c: &Cursor<Square>| {
             let link = cell_link(g, &c.template).map(|l| l.uri().to_owned());
             format!(
-                "{:?} wrap {} {:?} {:?} {link:?}",
-                c.pos, c.should_wrap, c.pending_style, c.charsets
+                "{:?} wrap {} {:?} {:?} {link:?} protected {}",
+                c.pos,
+                c.should_wrap,
+                c.pending_style,
+                c.charsets,
+                c.template.is_protected()
             )
         };
         let (g, ig) = (&term.grid, &term.inactive_grid);
@@ -5331,8 +5415,12 @@ mod snapshot_tests {
             pen(g, &g.saved_cursor),
             g.saved_origin
         );
+        // (Only ISO protection acts differently from none or DEC's, and the
+        // inactive screen's goes when the alt screen is entered.)
+        let iso = |g: &Grid<Square>| g.protected_mode == ProtectedMode::Iso;
+        let _ = writeln!(s, "iso {}", iso(g));
         if term.mode().contains(Mode::ALT_SCREEN) {
-            let _ = writeln!(s, "primary cursor {}", pen(ig, &ig.cursor));
+            let _ = writeln!(s, "primary cursor {} iso {}", pen(ig, &ig.cursor), iso(ig));
         }
         let _ = writeln!(
             s,
@@ -5405,6 +5493,121 @@ mod snapshot_tests {
         // wouldn't wrap off the row above.
         resumes(1, 4, "x\u{1f1fa}\u{1f1f8}", "y");
         resumes(1, 4, "x\u{263a}\u{fe0f}", "y");
+    }
+
+    #[test]
+    fn padding_before_a_widened_cluster_is_never_protected() {
+        // DECSCA changes between a narrow base and the continuation that
+        // widens it, which wraps it and pads the row it leaves. The
+        // padding is no one's content: unprotected in either order, so
+        // a copy's (written under whatever pen the replay has) is too.
+        let paint = "\x1b[1;5H\x1b[41m\x1b[?K";
+        for input in [
+            "\x1b[?2027habcd\x1b[1\"q\u{263a}\x1b[0\"q\u{fe0f}",
+            "\x1b[?2027habcd\u{263a}\x1b[1\"q\u{fe0f}\x1b[0\"q",
+        ] {
+            resumes(5, 3, input, paint);
+            let mut a = T::new(5, 3);
+            a.feed(input.as_bytes());
+            let b = rebuilt(&a);
+            for t in [&a, &b] {
+                let pad = t.term.grid[Line(0)][Column(4)];
+                assert!(pad.is_leading_spacer() && !pad.is_protected(), "{input:?}");
+            }
+            let (mut a, mut b) = (a, b);
+            a.feed(paint.as_bytes());
+            b.feed(paint.as_bytes());
+            for t in [&a, &b] {
+                let pad = t.term.grid[Line(0)][Column(4)];
+                assert_eq!(
+                    t.term.grid.style_of(&pad).bg,
+                    crate::config::colors::AnsiColor::Indexed(1)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn iso_protection_resumes_as_it_was() {
+        // Selected and still protecting, selected and ended (plain erases
+        // keep sparing what was protected), and DEC after ISO (they
+        // don't).
+        let plain = "\x1b[1;1H\x1b[2K\x1b[5X\x1b[J";
+        resumes(8, 3, "ab\x1bVPROT", plain);
+        resumes(8, 3, "ab\x1bVPROT\x1bWcd", plain);
+        resumes(8, 3, "ab\x1bVPROT\x1bW\x1b[1\"qcd\x1b[0\"q", plain);
+        // Nothing protected yet: the selection alone is carried.
+        resumes(8, 3, "ab\x1bV\x1bWcd", "\x1bVx\x1bW\x1b[1;1H\x1b[2K");
+        // Saved cursors, the pen and the wrap among it.
+        resumes(5, 3, "\x1bVabcde\x1b7\x1bWf", "\x1b8g\x1b[2K");
+        resumes(5, 3, "\x1bV\u{4e2d}\x1bW\u{4e2d}\u{4e2d}", plain);
+    }
+
+    #[test]
+    fn iso_protection_resumes_on_each_screen() {
+        // The primary screen's under an alt-screen program, and the alt
+        // screen's own (which leaving doesn't carry back).
+        resumes(
+            8,
+            3,
+            "ab\x1bVPROT\x1bW\x1b[?1049h\x1b[1;1H\x1b[1\"qxy\x1b[0\"q",
+            "\x1b[2K\x1b[?1049l\x1b[1;1H\x1b[2K",
+        );
+        resumes(
+            8,
+            3,
+            "ab\x1bVPROT\x1bW\x1b[?1049h\x1b[1;1H\x1bVxy\x1bW",
+            "\x1b[2K\x1b[?1049l\x1b[1;1H\x1b[2K",
+        );
+        // On the primary screen with an alt one waiting: its saved cursor
+        // may hold a pen, which entering it again starts from.
+        resumes(
+            8,
+            3,
+            "\x1b[?1049h\x1b[1\"q\x1b7\x1b[?1049lab\x1bVcd\x1bW",
+            "\x1b[1;1H\x1b[2K",
+        );
+    }
+
+    #[test]
+    fn blanks_the_snapshot_writes_and_erases_are_never_protected() {
+        // A protecting pen wrote a row that wraps onto cells never written
+        // (here in the scrollback), and ISO protection is selected after:
+        // the blanks the snapshot writes to wrap, and erases again, must
+        // go unprotected, or that erase would spare them.
+        resumes(
+            10,
+            2,
+            "\x1b[1\"q\x1bD1234567890123\x1b[?1K\n\x1bMe\u{301}\x1b[H\x1b[2@\x1b[2M\t\x1bV",
+            "",
+        );
+        resumes(
+            10,
+            3,
+            "\x1b[1\"q1234567890123\x1b[?1K\n\n\n\x1bV",
+            "\x1b[2K",
+        );
+    }
+
+    #[test]
+    fn protected_cells_and_pens_resume_as_they_were() {
+        // Protected cells among others, the pen protecting, and a saved
+        // cursor protecting while the pen doesn't.
+        resumes(8, 3, "ab\x1b[1\"qPROT\x1b[0\"qcd", "\x1b[1G\x1b[?2Kx");
+        resumes(
+            8,
+            3,
+            "\x1b[1\"q\x1b7\x1b[0\"qx\x1b[2;1H\x1b[1\"q",
+            "y\x1b8z\x1b[?J",
+        );
+        // The saved cursor waiting to wrap where the cursor does, which
+        // restoring brings back with its pen after the row's rewrite.
+        resumes(
+            5,
+            3,
+            "\x1b[1\"qabcdefghij\x1b7\x1b[0\"qk\x1b8\x1b[0\"q",
+            "l\x1b[H\x1b[?J",
+        );
     }
 
     #[test]
@@ -5533,6 +5736,13 @@ mod snapshot_tests {
             "\x1b[48;5;33m",
             "\x1b[7m",
             "\x1b[0m",
+            "\x1b[1\"q",
+            "\x1b[\"q",
+            "\x1bV",
+            "\x1bW",
+            "\x1b[?2K",
+            "\x1b[?J",
+            "\x1b[?1J",
             "\x1b[K",
             "\x1b[1K",
             "\x1b[J",
