@@ -1932,6 +1932,7 @@ impl Storage<Square> {
 
         let filling = self.pages.filling();
         let mut made = 0;
+        let mut scratch = compress::Scratch::default();
         for p in pages {
             let page = &self.pages.pages()[p];
             // Only pages the history owns whole, and not the one still
@@ -1941,11 +1942,13 @@ impl Storage<Square> {
             }
             let pool = self.pages.pool();
             let block = match &page.state {
-                PageState::Live(buf) => compress::encode(buf.as_slice(), pool),
+                PageState::Live(buf) => {
+                    compress::encode(buf.as_slice(), pool, &mut scratch)
+                }
                 PageState::Packed(block)
                     if block.is_decoded() && !protect.contains(&p) =>
                 {
-                    compress::encode(block.cells(), pool)
+                    compress::encode(block.cells(), pool, &mut scratch)
                 }
                 _ => continue,
             };

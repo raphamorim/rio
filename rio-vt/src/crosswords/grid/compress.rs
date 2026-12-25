@@ -139,11 +139,11 @@ impl<T> Block<T> {
     }
 }
 
-/// Buffers the encoder and decoder work in, kept per thread: freed after
-/// each block, they would be allocated again for the next (a block is
-/// encoded or decoded in well under a millisecond).
+/// Buffers the encoder works in, kept across the blocks of a pass: freed
+/// after each block, they would be allocated again for the next (a block is
+/// encoded in well under a millisecond).
 #[derive(Default)]
-struct Scratch {
+pub(crate) struct Scratch {
     /// One byte plane of the cells.
     plane: Vec<u8>,
     /// What LZ4 makes of it.
@@ -154,16 +154,12 @@ struct Scratch {
     extras: Vec<u16>,
 }
 
-thread_local! {
-    static SCRATCH: std::cell::RefCell<Scratch> = std::cell::RefCell::new(Scratch::default());
-}
-
 /// Compress one page's `cells` into a block.
-pub(crate) fn encode(cells: &[Square], pool: &Pool) -> Block<Square> {
-    SCRATCH.with(|scratch| encode_with(cells, pool, &mut scratch.borrow_mut()))
-}
-
-fn encode_with(squares: &[Square], pool: &Pool, scratch: &mut Scratch) -> Block<Square> {
+pub(crate) fn encode(
+    squares: &[Square],
+    pool: &Pool,
+    scratch: &mut Scratch,
+) -> Block<Square> {
     let cells = squares.len();
     let Scratch {
         plane,
@@ -242,7 +238,7 @@ thread_local! {
 fn decode_squares(block: &Block<Square>) -> PageBuf<Square> {
     #[cfg(test)]
     DECODES.with(|d| d.set(d.get() + 1));
-    SCRATCH.with(|scratch| decode_with(block, &mut scratch.borrow_mut().plane))
+    decode_with(block, &mut Vec::new())
 }
 
 /// The block's cells, decoded straight into a mapping of their own (unmapped
