@@ -1743,6 +1743,35 @@ impl Screen<'_> {
         self.mark_dirty();
     }
 
+    pub fn create_tab_with_working_dir(&mut self, working_dir: String) {
+        let redirect = true;
+        let num_tabs = self.ctx().len();
+        let old_index = self.context_manager.current_index();
+        self.resize_top_or_bottom_line(num_tabs + 1);
+
+        #[cfg(not(target_os = "macos"))]
+        self.context_manager.contexts_mut()[old_index].update_dimensions(&self.sugarloaf);
+
+        let _ = self.context_manager.current_grid().scaled_margin.left;
+        let _ = self.renderer.margin.top
+            + self.renderer.island.as_ref().map_or(0.0, |i| i.height());
+        let rich_text_id = next_rich_text_id();
+        self.context_manager.add_context_with_working_dir(
+            redirect,
+            rich_text_id,
+            Some(working_dir),
+        );
+        let new_index = self.context_manager.current_index();
+        self.context_manager.switch_context_visibility(
+            &mut self.sugarloaf,
+            old_index,
+            new_index,
+        );
+
+        self.clear_selection();
+        self.mark_dirty();
+    }
+
     pub fn close_split_or_tab(&mut self, clipboard: &mut Clipboard) {
         if self.context_manager.current_grid_len() > 1 {
             self.clear_selection();

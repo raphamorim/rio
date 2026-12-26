@@ -1602,6 +1602,19 @@ impl<T: EventListener + Clone + std::marker::Send + 'static> ContextManager<T> {
             }
         }
 
+        self.add_context_with_working_dir(redirect, rich_text_id, working_dir);
+    }
+
+    /// Adds a tab in `working_dir` (or the configured directory when `None`),
+    /// bypassing `cwd` discovery. Used by services that open a tab in a chosen
+    /// folder.
+    #[inline]
+    pub fn add_context_with_working_dir(
+        &mut self,
+        redirect: bool,
+        rich_text_id: usize,
+        working_dir: Option<String>,
+    ) {
         if self.config.is_native {
             self.event_proxy
                 .send_event(RioEvent::CreateNativeTab(working_dir), self.window_id);

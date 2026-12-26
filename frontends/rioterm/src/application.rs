@@ -48,6 +48,11 @@ pub struct Application<'a> {
     /// when it hides so focus returns where the user was.
     #[cfg(target_os = "macos")]
     quake_previous_app: Option<i32>,
+    /// macOS non-default launches can be Service requests that arrive
+    /// just after `Init`. If no request creates a window before this
+    /// deadline, `about_to_wait` creates the default window.
+    #[cfg(target_os = "macos")]
+    deferred_initial_window_deadline: Option<Instant>,
 }
 
 /// A command's running time for a notification: rounded to the
@@ -127,6 +132,8 @@ impl Application<'_> {
             global_hotkey: None,
             #[cfg(target_os = "macos")]
             quake_previous_app: None,
+            #[cfg(target_os = "macos")]
+            deferred_initial_window_deadline: None,
         }
     }
 
@@ -264,6 +271,49 @@ impl Application<'_> {
                 ),
             };
             self.handle_desktop_notification(title, &body);
+        }
+    }
+
+    fn open_service_tab(&mut self, event_loop: &ActiveEventLoop, directory: String) {
+        #[cfg(target_os = "macos")]
+        if self.config.navigation.is_native() {
+            let mut tab_id = None;
+            for route in self.router.routes.values() {
+                if tab_id.is_none() {
+                    tab_id = Some(route.window.winit_window.tabbing_identifier());
+                }
+                if route.window.is_focused {
+                    tab_id = Some(route.window.winit_window.tabbing_identifier());
+                    break;
+                }
+            }
+
+            let config = rio_backend::config::Config {
+                working_dir: Some(directory),
+                ..self.config.clone()
+            };
+            self.router.create_native_tab(
+                event_loop,
+                self.event_proxy.clone(),
+                &config,
+                tab_id.as_deref(),
+                None,
+            );
+            return;
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        let _ = event_loop;
+
+        let route_id = self
+            .router
+            .get_focused_route()
+            .or_else(|| self.router.routes.keys().next().copied());
+        if let Some(route_id) = route_id {
+            if let Some(route) = self.router.routes.get_mut(&route_id) {
+                route.window.screen.create_tab_with_working_dir(directory);
+                route.window.winit_window.focus_window();
+            }
         }
     }
 
@@ -474,13 +524,38 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
             .or_else(|| event_loop.system_theme());
         update_colors_based_on_theme(&mut self.config, theme);
 
-        self.router.create_window(
-            event_loop,
-            self.event_proxy.clone(),
-            &self.config,
-            None,
-            self.app_id.as_deref(),
-        );
+        // A service or file-open launch handles window creation itself; do
+        // not leave an extra window in the home directory behind it.
+        // On macOS, `is_default_launch()` is also false when saved state is
+        // restored or AppKit classifies the launch as non-default for some
+        // other reason. In that case no service request will arrive, so
+        // defer the window and create it if no request is handled soon.
+        #[cfg(target_os = "macos")]
+        let non_default_launch =
+            cause == StartCause::Init && !event_loop.is_default_launch();
+        #[cfg(target_os = "macos")]
+        if non_default_launch {
+            self.deferred_initial_window_deadline =
+                Some(Instant::now() + Duration::from_millis(200));
+        }
+        #[cfg(target_os = "macos")]
+        let create_initial_window = !non_default_launch;
+        #[cfg(not(target_os = "macos"))]
+        let create_initial_window = true;
+
+        if create_initial_window {
+            self.router.create_window(
+                event_loop,
+                self.event_proxy.clone(),
+                &self.config,
+                None,
+                self.app_id.as_deref(),
+            );
+            #[cfg(target_os = "macos")]
+            {
+                self.deferred_initial_window_deadline = None;
+            }
+        }
 
         if cause == StartCause::Init {
             self.setup_quake_hotkey();
@@ -1352,6 +1427,31 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn open_service(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        new_window: bool,
+        directories: Vec<String>,
+    ) {
+        for directory in directories {
+            if new_window || self.router.routes.is_empty() {
+                let config = rio_backend::config::Config {
+                    working_dir: Some(directory),
+                    ..self.config.clone()
+                };
+                self.router.create_window(
+                    event_loop,
+                    self.event_proxy.clone(),
+                    &config,
+                    None,
+                    self.app_id.as_deref(),
+                );
+            } else {
+                self.open_service_tab(event_loop, directory);
+            }
         }
     }
 
@@ -2536,7 +2636,30 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
             event_loop.exit();
             return;
         }
-        let control_flow = match self.scheduler.update() {
+        let mut next_wake = self.scheduler.update();
+
+        // Fallback for a non-default launch that received no service
+        // request: create the initial window after the short startup wait.
+        #[cfg(target_os = "macos")]
+        if let Some(deadline) = self.deferred_initial_window_deadline.take() {
+            if self.router.routes.is_empty() {
+                if Instant::now() >= deadline {
+                    self.router.create_window(
+                        event_loop,
+                        self.event_proxy.clone(),
+                        &self.config,
+                        None,
+                        self.app_id.as_deref(),
+                    );
+                } else {
+                    self.deferred_initial_window_deadline = Some(deadline);
+                    next_wake =
+                        Some(next_wake.map_or(deadline, |wake| wake.min(deadline)));
+                }
+            }
+        }
+
+        let control_flow = match next_wake {
             Some(instant) => ControlFlow::WaitUntil(instant),
             None => ControlFlow::Wait,
         };
