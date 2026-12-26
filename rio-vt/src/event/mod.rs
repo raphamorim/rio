@@ -238,6 +238,16 @@ pub enum RioEvent {
         cps: Vec<char>,
         one_cell: bool,
     },
+    /// An APC body no built-in protocol claimed, on `route_id`. Only sent
+    /// when the session opted in with `set_apc_max_bytes`. The owner answers
+    /// or declines it through the same path as the other owner queries, which
+    /// lowers the fence raised for replies behind it. `truncated` says the
+    /// body was cut at the configured limit.
+    UnclaimedApc {
+        route_id: usize,
+        data: Vec<u8>,
+        truncated: bool,
+    },
     Paste,
     Copy(String),
     UpdateFontSize(u8),
@@ -461,6 +471,17 @@ impl Debug for RioEvent {
                 write!(
                     f,
                     "GlyphProtocolGraphemeQuery route {route_id} cps {cps:?} one_cell {one_cell}"
+                )
+            }
+            RioEvent::UnclaimedApc {
+                route_id,
+                data,
+                truncated,
+            } => {
+                write!(
+                    f,
+                    "UnclaimedApc route {route_id} bytes {} truncated {truncated}",
+                    data.len()
                 )
             }
             RioEvent::Scroll(scroll) => write!(f, "Scroll {scroll:?}"),
