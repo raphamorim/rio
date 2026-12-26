@@ -12,7 +12,78 @@ pub type MarkList = SmallVec<[char; 4]>;
 #[allow(clippy::box_collection)]
 pub struct Marks(Option<Box<Vec<(u16, MarkList)>>>);
 
+/// The marks of the rows that have some, by cells location (`loc`): a
+/// table per page, found by the page's index, then the slot in it: no
+/// hashing, and a page without marks has no table.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct MarksTable(Vec<Option<Box<[Marks]>>>);
+
+impl MarksTable {
+    #[inline]
+    fn split(loc: u32) -> (usize, usize) {
+        (
+            loc as usize / super::pages::PAGE_ROWS,
+            loc as usize % super::pages::PAGE_ROWS,
+        )
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, loc: u32) -> Option<&Marks> {
+        let (p, slot) = Self::split(loc);
+        self.0.get(p)?.as_ref().map(|t| &t[slot])
+    }
+
+    #[inline]
+    pub(crate) fn get_mut(&mut self, loc: u32) -> Option<&mut Marks> {
+        let (p, slot) = Self::split(loc);
+        self.0.get_mut(p)?.as_mut().map(|t| &mut t[slot])
+    }
+
+    /// The row's marks to change: its table is made if it had none.
+    #[inline]
+    pub(crate) fn entry(&mut self, loc: u32) -> &mut Marks {
+        let (p, slot) = Self::split(loc);
+        if !self.0.get(p).is_some_and(Option::is_some) {
+            self.make_table(p);
+        }
+        match &mut self.0[p] {
+            Some(table) => &mut table[slot],
+            None => unreachable!("the table was just made"),
+        }
+    }
+
+    /// The table of page `p`, made (the rows of one page share it).
+    #[cold]
+    #[inline(never)]
+    fn make_table(&mut self, p: usize) {
+        if p >= self.0.len() {
+            self.0.resize_with(p + 1, || None);
+        }
+        self.0[p].get_or_insert_with(|| {
+            (0..super::pages::PAGE_ROWS)
+                .map(|_| Marks::default())
+                .collect()
+        });
+    }
+
+    /// Take the row's marks (none left behind).
+    #[inline]
+    pub(crate) fn remove(&mut self, loc: u32) -> Option<Marks> {
+        self.get_mut(loc).map(std::mem::take)
+    }
+
+    pub(crate) fn insert(&mut self, loc: u32, marks: Marks) {
+        *self.entry(loc) = marks;
+    }
+}
+
+/// What a row without marks reads as.
+pub(crate) static NO_MARKS: Marks = Marks::EMPTY;
+
 impl Marks {
+    /// No marks, usable in a `static`.
+    const EMPTY: Marks = Marks(None);
+
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.0.as_ref().is_none_or(|v| v.is_empty())
@@ -106,15 +177,16 @@ impl Marks {
         self.clear_range(len, usize::MAX);
     }
 
-    /// Cells `start..start + count` were deleted and the rest shifted left.
-    pub fn delete(&mut self, start: usize, count: usize) {
+    /// Cells `start..start + count` were deleted and the rest before
+    /// `end` shifted left. Entries from `end` on stay.
+    pub fn delete(&mut self, start: usize, count: usize, end: usize) {
         let Some(v) = &mut self.0 else { return };
         if v.is_empty() || count == 0 {
             return;
         }
         v.retain_mut(|(c, _)| {
             let col = *c as usize;
-            if col < start {
+            if col < start || col >= end {
                 true
             } else if col < start + count {
                 false
@@ -125,18 +197,19 @@ impl Marks {
         });
     }
 
-    /// `count` cells were inserted at `start`, shifting the rest right
-    /// and dropping cells pushed past `len`.
-    pub fn insert(&mut self, start: usize, count: usize, len: usize) {
+    /// `count` cells were inserted at `start`, shifting the rest before
+    /// `end` right and dropping cells pushed to `end` or past it.
+    /// Entries from `end` on stay.
+    pub fn insert(&mut self, start: usize, count: usize, end: usize) {
         let Some(v) = &mut self.0 else { return };
         if v.is_empty() || count == 0 {
             return;
         }
         v.retain_mut(|(c, _)| {
             let col = *c as usize;
-            if col < start {
+            if col < start || col >= end {
                 true
-            } else if col + count < len {
+            } else if col + count < end {
                 *c = (col + count) as u16;
                 true
             } else {
@@ -271,11 +344,28 @@ mod tests {
     #[test]
     fn delete_insert_shift() {
         let mut m = build(&[(1, "a"), (3, "b"), (4, "c"), (8, "d")]);
-        m.delete(3, 2);
+        m.delete(3, 2, usize::MAX);
         assert_eq!(cols(&m), vec![(1, "a".into()), (6, "d".into())]);
         let mut m = build(&[(1, "a"), (3, "b"), (8, "d")]);
         m.insert(2, 2, 10);
         assert_eq!(cols(&m), vec![(1, "a".into()), (5, "b".into())]);
+    }
+
+    #[test]
+    fn delete_insert_stop_at_end() {
+        // Entries from `end` on (past a right margin) don't move.
+        let mut m = build(&[(1, "a"), (2, "b"), (5, "c"), (6, "d")]);
+        m.delete(1, 1, 6);
+        assert_eq!(
+            cols(&m),
+            vec![(1, "b".into()), (4, "c".into()), (6, "d".into())]
+        );
+        let mut m = build(&[(1, "a"), (4, "b"), (5, "c"), (6, "d")]);
+        m.insert(1, 1, 6);
+        assert_eq!(
+            cols(&m),
+            vec![(2, "a".into()), (5, "b".into()), (6, "d".into())]
+        );
     }
 
     #[test]

@@ -1545,7 +1545,7 @@ impl Surface {
                 let c = square.c();
                 out.push(if c == '\0' { ' ' } else { c });
                 if square.has_grapheme() {
-                    out.extend(row.marks.get(col));
+                    out.extend(grid.row(Line(line)).marks().get(col));
                 }
             }
 

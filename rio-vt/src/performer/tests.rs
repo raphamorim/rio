@@ -311,7 +311,7 @@ fn machine_with(pty: TestPty) -> Machine<TestPty, VoidListener> {
         VoidListener,
         WindowId::from(0),
         0,
-        0,
+        2_000,
     );
     Machine::new(
         Arc::new(TerminalLock::new(terminal)),
@@ -977,7 +977,7 @@ fn a_parser_reply_is_written_without_the_event_loop() {
 
     readiness.set_readiness(Ready::readable()).unwrap();
     let reply = written.recv_timeout(Duration::from_secs(5)).unwrap();
-    assert_eq!(reply, b"\x1b[?62;4;6;22;52c".to_vec());
+    assert_eq!(reply, b"\x1b[?62;4;6;21;22;52c".to_vec());
 
     channel.send(Msg::Shutdown).unwrap();
     let (machine, _) = handle.join().unwrap();
@@ -1260,7 +1260,7 @@ fn a_waiting_thread_gets_the_terminal_within_a_chunk_of_asking() {
         let waiter = waiter_against_a_pile(4);
         assert_eq!(
             waiter.written,
-            b"\x1b[?62;4;6;22;52c".to_vec(),
+            b"\x1b[?62;4;6;21;22;52c".to_vec(),
             "the reply was written without the event loop"
         );
         assert_eq!(waiter.first_line, "4", "the rest of the pile followed");
@@ -1430,7 +1430,7 @@ fn an_injected_reply_during_a_handoff_keeps_its_place() {
         let timeout = Duration::from_secs(5);
 
         reader.readiness.set_readiness(Ready::readable()).unwrap();
-        let da = b"\x1b[?62;4;6;22;52c".to_vec();
+        let da = b"\x1b[?62;4;6;21;22;52c".to_vec();
         let dsr = b"\x1b[1;2R".to_vec();
         let mut got = Vec::new();
         while got.len() < 2 * da.len() + dsr.len() {
@@ -1551,7 +1551,7 @@ fn replies_keep_their_place_before_an_owner_answer_in_the_same_read() {
     let timeout = Duration::from_secs(5);
 
     readiness.set_readiness(Ready::readable()).unwrap();
-    let expected = b"\x1b[1;1R\x1b[4;480;640t\x1b[?62;4;6;22;52c".to_vec();
+    let expected = b"\x1b[1;1R\x1b[4;480;640t\x1b[?62;4;6;21;22;52c".to_vec();
     let mut got = Vec::new();
     while got.len() < expected.len() {
         got.extend(written.recv_timeout(timeout).unwrap());
@@ -1865,7 +1865,7 @@ fn a_fence_in_a_later_write_waits_for_the_owners_answer() {
     );
 
     // The owner passes both back, in order, and the fence lifts.
-    let da = b"\x1b[?62;4;6;22;52c".to_vec();
+    let da = b"\x1b[?62;4;6;21;22;52c".to_vec();
     channel
         .send(Msg::Reply(std::borrow::Cow::Owned(da.clone())))
         .unwrap();
@@ -1970,14 +1970,14 @@ fn a_declined_query_lifts_the_fence_without_writing() {
     readiness.set_readiness(Ready::readable()).unwrap();
     assert_eq!(
         written.recv_timeout(timeout).unwrap(),
-        b"\x1b[?62;4;6;22;52c".to_vec()
+        b"\x1b[?62;4;6;21;22;52c".to_vec()
     );
 
     channel.send(Msg::Shutdown).unwrap();
     let (machine, _) = handle.join().unwrap();
     assert_eq!(
         machine.pty.writer.recorded(),
-        b"m\x1b[?62;4;6;22;52c".to_vec()
+        b"m\x1b[?62;4;6;21;22;52c".to_vec()
     );
 }
 
@@ -2104,4 +2104,234 @@ fn sync_hold_times_out_and_wakes_the_renderer() {
         "woken after {elapsed:?}, before the deadline"
     );
     assert!(!terminal.lock().synchronized_output());
+}
+
+/// `lines` lines of output, fed to `terminal`.
+fn feed_history(terminal: &mut Crosswords<VoidListener>, lines: usize) {
+    let mut processor = handler::Processor::default();
+    let mut text = String::new();
+    for line in 0..lines {
+        text.push_str(&format!("\x1b[3{}mline {line} of the output\r\n", line % 8));
+    }
+    processor.advance(terminal, text.as_bytes());
+}
+
+fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !ready() {
+        assert!(Instant::now() < deadline, "{what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn a_quiet_terminal_has_its_history_compressed_by_the_reader() {
+    let machine = machine(Vec::new(), None);
+    let terminal = Arc::clone(&machine.terminal);
+    feed_history(&mut terminal.lock(), 1_500);
+    terminal.lock().set_compress_when_quiet(true);
+    assert_eq!(terminal.lock().history_memory().compressed_rows, 0);
+    let channel = machine.channel();
+    let worker = machine.spawn();
+
+    // A resize wakes the reader: the wait for quiet starts, and ends with
+    // the history compressed.
+    channel
+        .send(Msg::Resize(crate::event::WindowSize {
+            rows: 10,
+            cols: 40,
+            width: 1,
+            height: 1,
+        }))
+        .unwrap();
+    wait_for("the history is compressed", || {
+        terminal.lock().history_memory().compressed_rows > 1_000
+    });
+    // All of it but the screen and the rows a page shares with it.
+    wait_for("nothing is left plain but the edges", || {
+        terminal.lock().history_memory().plain_rows < 512
+    });
+
+    channel.send(Msg::Shutdown).unwrap();
+    worker.join().unwrap();
+}
+
+#[test]
+fn a_terminal_that_did_not_ask_is_left_plain() {
+    let machine = machine(Vec::new(), None);
+    let terminal = Arc::clone(&machine.terminal);
+    feed_history(&mut terminal.lock(), 1_500);
+    let channel = machine.channel();
+    let worker = machine.spawn();
+
+    channel
+        .send(Msg::Resize(crate::event::WindowSize {
+            rows: 10,
+            cols: 40,
+            width: 1,
+            height: 1,
+        }))
+        .unwrap();
+    std::thread::sleep(QUIET_BEFORE_COMPRESSING * 4);
+    assert_eq!(terminal.lock().history_memory().compressed_rows, 0);
+
+    channel.send(Msg::Shutdown).unwrap();
+    worker.join().unwrap();
+}
+
+/// Types `input` at a terminal that was fed `output` first, and returns
+/// what reached the PTY.
+fn typed_after(output: &[u8], input: &'static [u8]) -> Vec<u8> {
+    let (sender, written) = mpsc::channel();
+    let mut pty = test_pty(Vec::new(), None);
+    pty.writer.written = Some(sender);
+    let machine = machine_with(pty);
+    let terminal = Arc::clone(&machine.terminal);
+    handler::Processor::default().advance(&mut *terminal.lock(), output);
+    let channel = machine.channel();
+    let handle = machine.spawn();
+    channel
+        .send(Msg::Input(std::borrow::Cow::Borrowed(input)))
+        .unwrap();
+    let mut got = written.recv_timeout(Duration::from_secs(5)).unwrap();
+    while got.len() < input.len() {
+        got.extend(written.recv_timeout(Duration::from_secs(5)).unwrap());
+    }
+    channel.send(Msg::Shutdown).unwrap();
+    handle.join().unwrap();
+    got
+}
+
+// In LNM (mode 20) a carriage return goes out as CR LF, as xterm's Return
+// key does and Ghostty does for everything it writes; a CR already
+// followed by an LF is left as it is.
+#[test]
+fn lnm_sends_a_line_feed_after_each_carriage_return() {
+    assert_eq!(typed_after(b"\x1b[20h", b"ls\r"), b"ls\r\n".to_vec());
+    assert_eq!(
+        typed_after(b"\x1b[20h", b"a\rb\r\nc\r"),
+        b"a\r\nb\r\nc\r\n".to_vec()
+    );
+}
+
+#[test]
+fn without_lnm_a_carriage_return_is_sent_as_it_is() {
+    assert_eq!(typed_after(b"", b"ls\r"), b"ls\r".to_vec());
+    assert_eq!(typed_after(b"\x1b[20h\x1b[20l", b"ls\r"), b"ls\r".to_vec());
+    // RIS clears it.
+    assert_eq!(typed_after(b"\x1b[20h\x1bc", b"ls\r"), b"ls\r".to_vec());
+}
+
+/// A running machine and the terminal it parses, for tests that change
+/// the mode while it runs: `type_bytes` sends `input` as the owner's input
+/// and returns what the PTY got.
+struct TypingRig {
+    terminal: Arc<TerminalLock<Crosswords<VoidListener>>>,
+    channel: corcovado::channel::Sender<Msg>,
+    written: mpsc::Receiver<Vec<u8>>,
+    handle: Option<std::thread::JoinHandle<(Machine<TestPty, VoidListener>, State)>>,
+}
+
+impl TypingRig {
+    fn new() -> Self {
+        let (sender, written) = mpsc::channel();
+        let mut pty = test_pty(Vec::new(), None);
+        pty.writer.written = Some(sender);
+        let machine = machine_with(pty);
+        let terminal = Arc::clone(&machine.terminal);
+        let channel = machine.channel();
+        let handle = Some(machine.spawn());
+        Self {
+            terminal,
+            channel,
+            written,
+            handle,
+        }
+    }
+
+    /// What the parser does with `output`, on this thread.
+    fn parse(&self, output: &[u8]) {
+        handler::Processor::default().advance(&mut *self.terminal.lock(), output);
+    }
+
+    fn collect(&self, want: usize) -> Vec<u8> {
+        let mut got = Vec::new();
+        while got.len() < want {
+            got.extend(self.written.recv_timeout(Duration::from_secs(5)).unwrap());
+        }
+        got
+    }
+
+    fn type_bytes(&self, input: &'static [u8], want: usize) -> Vec<u8> {
+        self.channel
+            .send(Msg::Input(std::borrow::Cow::Borrowed(input)))
+            .unwrap();
+        self.collect(want)
+    }
+
+    fn reply(&self, answer: &'static [u8], want: usize) -> Vec<u8> {
+        self.channel
+            .send(Msg::Reply(std::borrow::Cow::Borrowed(answer)))
+            .unwrap();
+        self.collect(want)
+    }
+}
+
+impl Drop for TypingRig {
+    fn drop(&mut self) {
+        let _ = self.channel.send(Msg::Shutdown);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+// The mode changes while the machine runs, as the reader's parse changes
+// it: the writer follows it for what it writes next.
+#[test]
+fn the_writer_follows_lnm_as_it_is_set_and_reset() {
+    let rig = TypingRig::new();
+    assert_eq!(rig.type_bytes(b"a\r", 2), b"a\r");
+    rig.parse(b"\x1b[20h");
+    assert_eq!(rig.type_bytes(b"b\r", 3), b"b\r\n");
+    rig.parse(b"\x1b[20l");
+    assert_eq!(rig.type_bytes(b"c\r", 2), b"c\r");
+    rig.parse(b"\x1b[20h");
+    assert_eq!(rig.type_bytes(b"d\r", 3), b"d\r\n");
+    rig.parse(b"\x1bc");
+    assert_eq!(rig.type_bytes(b"e\r", 2), b"e\r");
+}
+
+// What has no carriage return in it goes out as it is, in LNM too: an
+// escape sequence (an arrow key), text, a line feed typed on its own.
+#[test]
+fn lnm_leaves_input_without_a_carriage_return_alone() {
+    let rig = TypingRig::new();
+    rig.parse(b"\x1b[20h");
+    assert_eq!(rig.type_bytes(b"\x1b[A", 3), b"\x1b[A");
+    assert_eq!(rig.type_bytes(b"ls -l", 5), b"ls -l");
+    assert_eq!(rig.type_bytes(b"\n", 1), b"\n");
+    assert_eq!(
+        rig.type_bytes(b"caf\xc3\xa9 \xe7\x95\x8c", 9),
+        "caf\u{e9} \u{754c}".as_bytes()
+    );
+}
+
+// A reply the owner gives to a query is written like input.
+#[test]
+fn lnm_applies_to_replies_the_owner_gives_too() {
+    let rig = TypingRig::new();
+    rig.parse(b"\x1b[20h");
+    assert_eq!(rig.reply(b"x\ry", 4), b"x\r\ny");
+}
+
+// Each carriage return in a write, a pasted block among them.
+#[test]
+fn lnm_covers_every_carriage_return_in_a_write() {
+    let rig = TypingRig::new();
+    rig.parse(b"\x1b[20h");
+    assert_eq!(
+        rig.type_bytes(b"\r\rone\rtwo\r\n\r", 16),
+        b"\r\n\r\none\r\ntwo\r\n\r\n"
+    );
 }
