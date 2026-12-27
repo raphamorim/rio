@@ -57,7 +57,7 @@ pub fn prepare(shell_program: Option<&str>, args: &[String]) -> SpawnIntegration
         return SpawnIntegration::default();
     };
     let mut env = env_pairs(
-        &shell_name,
+        &program,
         dir,
         std::env::var("ZDOTDIR").ok(),
         std::env::var("XDG_DATA_DIRS").ok(),
@@ -93,16 +93,40 @@ fn shell_display_name(program: &str) -> String {
     name.strip_suffix(".exe").unwrap_or(&name).to_string()
 }
 
-/// The environment that makes `shell_name` load the scripts under
-/// `dir`. Pure so the mapping is testable without touching the real
-/// process environment or cache directory.
+// A drive colon splits XDG_DATA_DIRS in POSIX builds of fish. Identify
+// their runtime beside fish.exe and use its default drive mount.
+#[cfg(windows)]
+fn fish_data_dir(program: &str, data: &Path) -> Option<String> {
+    use std::path::{Component, Prefix};
+
+    let bin = Path::new(program).parent().filter(|p| p.is_absolute())?;
+    let mount = if bin.join("msys-2.0.dll").is_file() {
+        ""
+    } else if bin.join("cygwin1.dll").is_file() {
+        "/cygdrive"
+    } else {
+        return None;
+    };
+    let mut parts = data.components();
+    let Component::Prefix(prefix) = parts.next()? else {
+        return None;
+    };
+    let (Prefix::Disk(drive) | Prefix::VerbatimDisk(drive)) = prefix.kind() else {
+        return None;
+    };
+    let drive = (drive as char).to_ascii_lowercase();
+    let rest = parts.as_path().to_string_lossy().replace('\\', "/");
+    Some(format!("{mount}/{drive}{rest}"))
+}
+
+/// The environment that makes the configured shell load the scripts under `dir`.
 fn env_pairs(
-    shell_name: &str,
+    program: &str,
     dir: &Path,
     current_zdotdir: Option<String>,
     current_xdg_data_dirs: Option<String>,
 ) -> Vec<(String, String)> {
-    match shell_name {
+    match shell_display_name(program).as_str() {
         "zsh" => {
             let mut envs = Vec::new();
             if let Some(old) = current_zdotdir {
@@ -115,7 +139,12 @@ fn env_pairs(
             envs
         }
         "fish" => {
-            let data_dir = dir.join("data").to_string_lossy().to_string();
+            let data = dir.join("data");
+            #[cfg(windows)]
+            let data_dir = fish_data_dir(program, &data)
+                .unwrap_or_else(|| data.to_string_lossy().into_owned());
+            #[cfg(not(windows))]
+            let data_dir = data.to_string_lossy();
             // The original value rides along (empty means "was unset")
             // so the script can RESTORE it after loading: without the
             // restore, every process the pane ever starts inherits the
@@ -242,6 +271,28 @@ fn write_if_changed(path: &Path, content: &str) -> std::io::Result<()> {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn fish_on_windows_uses_the_runtime_drive_mount() {
+        let bin = std::env::temp_dir().join(format!("rio-fish-{}", std::process::id()));
+        std::fs::create_dir(&bin).unwrap();
+        let program = bin.join("fish.exe");
+        let dir = Path::new(r"D:\User Files\rio");
+        let env =
+            || env_pairs(program.to_str().unwrap(), dir, None, Some("/custom".into()));
+
+        assert_eq!(env()[1].1, r"D:\User Files\rio\data:/custom");
+        for (dll, prefix) in [("msys-2.0.dll", "/d"), ("cygwin1.dll", "/cygdrive/d")] {
+            let marker = bin.join(dll);
+            std::fs::write(&marker, []).unwrap();
+            let pairs = env();
+            std::fs::remove_file(marker).unwrap();
+            assert_eq!(pairs[0].1, "/custom");
+            assert_eq!(pairs[1].1, format!("{prefix}/User Files/rio/data:/custom"));
+        }
+        std::fs::remove_dir(bin).unwrap();
+    }
 
     #[test]
     fn env_pairs_per_shell() {
