@@ -14,6 +14,7 @@
 - Dragging a divider resizes only affected panes. Dividers keep their proportions when the window shrinks. ([#2055](https://github.com/raphamorim/rio/pull/2055), [#2056](https://github.com/raphamorim/rio/pull/2056))
 - Resizing preserves the cursor’s line and position. Fixed a crash when traversing the grid after a resize. With [@lu-zero](https://github.com/lu-zero). ([#2058](https://github.com/raphamorim/rio/pull/2058), [#2063](https://github.com/raphamorim/rio/pull/2063))
 - Desktop notifications display special characters and markup literally on Windows, Linux and BSD. ([#2044](https://github.com/raphamorim/rio/pull/2044))
+- Fixed the fish shell integration on Windows with MSYS2, Git for Windows and Cygwin builds of fish, which split `XDG_DATA_DIRS` at the drive colon. Rio now passes the directory as `/d/...` or `/cygdrive/d/...`. ([#1955](https://github.com/raphamorim/rio/issues/1955), [#2212](https://github.com/raphamorim/rio/pull/2212))
 
 ### Input and cursor
 

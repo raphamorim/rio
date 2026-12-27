@@ -57,7 +57,7 @@ pub fn prepare(shell_program: Option<&str>, args: &[String]) -> SpawnIntegration
         return SpawnIntegration::default();
     };
     let mut env = env_pairs(
-        &shell_name,
+        &program,
         dir,
         std::env::var("ZDOTDIR").ok(),
         std::env::var("XDG_DATA_DIRS").ok(),
@@ -93,16 +93,54 @@ fn shell_display_name(program: &str) -> String {
     name.strip_suffix(".exe").unwrap_or(&name).to_string()
 }
 
-/// The environment that makes `shell_name` load the scripts under
-/// `dir`. Pure so the mapping is testable without touching the real
-/// process environment or cache directory.
+/// Where a POSIX build of fish on Windows (MSYS2, Git for Windows,
+/// Cygwin) mounts the drives, found by the runtime DLL beside `fish.exe`:
+/// `/c/...` for MSYS2, `/cygdrive/c/...` for Cygwin. Only the default
+/// mounts are known: a custom fstab mount, WSL, a `fish` found through
+/// `PATH` (no directory to look beside) and a native build all return
+/// `None`, and the caller keeps the native path.
+fn posix_drive_mount(program: &str) -> Option<&'static str> {
+    let bin = Path::new(program).parent().filter(|p| p.is_absolute())?;
+    if bin.join("msys-2.0.dll").is_file() {
+        Some("")
+    } else if bin.join("cygwin1.dll").is_file() {
+        Some("/cygdrive")
+    } else {
+        None
+    }
+}
+
+/// `D:\a\b` (also `D:/a/b` and `\\?\D:\a\b`) as `{mount}/d/a/b`. UNC and
+/// relative paths return `None`.
+fn posix_drive_path(path: &str, mount: &str) -> Option<String> {
+    let path = path.strip_prefix(r"\\?\").unwrap_or(path);
+    let mut chars = path.chars();
+    let drive = chars.next().filter(char::is_ascii_alphabetic)?;
+    let rest = chars.as_str().strip_prefix(':')?;
+    if !rest.is_empty() && !rest.starts_with(['\\', '/']) {
+        // `D:rel` is relative to the drive's current directory.
+        return None;
+    }
+    let drive = drive.to_ascii_lowercase();
+    Some(format!("{mount}/{drive}{}", rest.replace('\\', "/")))
+}
+
+/// The directory as a POSIX build of fish must see it: a drive colon
+/// would split `XDG_DATA_DIRS`.
+fn fish_data_dir(program: &str, data: &Path) -> String {
+    posix_drive_mount(program)
+        .and_then(|mount| posix_drive_path(&data.to_string_lossy(), mount))
+        .unwrap_or_else(|| data.to_string_lossy().into_owned())
+}
+
+/// The environment that makes the configured shell load the scripts under `dir`.
 fn env_pairs(
-    shell_name: &str,
+    program: &str,
     dir: &Path,
     current_zdotdir: Option<String>,
     current_xdg_data_dirs: Option<String>,
 ) -> Vec<(String, String)> {
-    match shell_name {
+    match shell_display_name(program).as_str() {
         "zsh" => {
             let mut envs = Vec::new();
             if let Some(old) = current_zdotdir {
@@ -115,7 +153,8 @@ fn env_pairs(
             envs
         }
         "fish" => {
-            let data_dir = dir.join("data").to_string_lossy().to_string();
+            let data = dir.join("data");
+            let data_dir = fish_data_dir(program, &data);
             // The original value rides along (empty means "was unset")
             // so the script can RESTORE it after loading: without the
             // restore, every process the pane ever starts inherits the
@@ -210,10 +249,28 @@ fn integration_dir() -> Option<&'static Path> {
     .as_deref()
 }
 
+/// Creates `base` readable by its owner only, and tightens one an earlier
+/// version left open. fish and zsh load code from here, so another local
+/// account must not be able to plant files in it.
+fn create_private_dir(base: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(base)?;
+        std::fs::set_permissions(base, std::fs::Permissions::from_mode(0o700))
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(base)
+}
+
 /// Write the embedded scripts under `base`. Rewrites only files whose
 /// content differs, so concurrent rio processes racing here write the
 /// same bytes and the result is valid either way.
 fn materialize(base: &Path) -> std::io::Result<()> {
+    create_private_dir(base)?;
     let zsh = base.join("zsh");
     std::fs::create_dir_all(&zsh)?;
     write_if_changed(&zsh.join(".zshenv"), ZSH_ZSHENV)?;
@@ -242,6 +299,106 @@ fn write_if_changed(path: &Path, content: &str) -> std::io::Result<()> {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn drive_paths_become_posix() {
+        for (path, mount, want) in [
+            (
+                r"D:\User Files\rio\data",
+                "",
+                Some("/d/User Files/rio/data"),
+            ),
+            (
+                r"D:\User Files\rio\data",
+                "/cygdrive",
+                Some("/cygdrive/d/User Files/rio/data"),
+            ),
+            (r"c:/a/b", "", Some("/c/a/b")),
+            (r"\\?\E:\a", "", Some("/e/a")),
+            (r"C:\", "", Some("/c/")),
+            (r"C:", "", Some("/c")),
+            // Not an absolute drive path.
+            (r"C:rel\a", "", None),
+            (r"\\server\share\a", "", None),
+            ("/usr/share/rio", "", None),
+            ("relative/a", "", None),
+            ("", "", None),
+        ] {
+            assert_eq!(posix_drive_path(path, mount).as_deref(), want, "{path}");
+        }
+    }
+
+    /// A directory holding fish plus whichever runtime DLL, removed on drop
+    /// even when an assertion fails.
+    struct FakeBin(std::path::PathBuf);
+
+    impl FakeBin {
+        fn new(dll: Option<&str>) -> Self {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "rio-fish-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            if let Some(dll) = dll {
+                std::fs::write(dir.join(dll), []).unwrap();
+            }
+            Self(dir)
+        }
+
+        fn fish(&self) -> String {
+            self.0.join("fish.exe").to_string_lossy().into_owned()
+        }
+    }
+
+    impl Drop for FakeBin {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn fish_data_dir_follows_the_runtime_beside_fish() {
+        let data = Path::new(r"D:\User Files\rio\data");
+        for (dll, want) in [
+            (Some("msys-2.0.dll"), "/d/User Files/rio/data"),
+            (Some("cygwin1.dll"), "/cygdrive/d/User Files/rio/data"),
+            // A native build keeps the native path.
+            (None, r"D:\User Files\rio\data"),
+        ] {
+            let bin = FakeBin::new(dll);
+            assert_eq!(fish_data_dir(&bin.fish(), data), want, "{dll:?}");
+        }
+        // No directory to look beside.
+        assert_eq!(fish_data_dir("fish", data), data.to_string_lossy());
+
+        let bin = FakeBin::new(Some("msys-2.0.dll"));
+        let dir = Path::new(r"D:\User Files\rio");
+        let pairs = env_pairs(&bin.fish(), dir, None, Some("/custom".into()));
+        assert_eq!(pairs[0].1, "/custom");
+        assert_eq!(pairs[1].1, "/d/User Files/rio/data:/custom");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_integration_dir_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+
+        let tmp = FakeBin::new(None);
+        let base = tmp.0.join("cache").join("shell-integration");
+        materialize(&base).unwrap();
+        assert_eq!(mode(&base), 0o700);
+        assert!(base.join("data/fish/vendor_conf.d/rio.fish").is_file());
+
+        // A directory an earlier version created open is tightened.
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
+        materialize(&base).unwrap();
+        assert_eq!(mode(&base), 0o700);
+    }
 
     #[test]
     fn env_pairs_per_shell() {
