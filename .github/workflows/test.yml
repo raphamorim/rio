@@ -70,7 +70,9 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - uses: Swatinem/rust-cache@v2
-      - run: rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown
+      # rust-toolchain.toml pins the toolchain cargo uses, so add the
+      # target to that one (run inside the checkout), not to `stable`.
+      - run: rustup target add wasm32-unknown-unknown
       - run: cargo check -p librio-wasm --target wasm32-unknown-unknown
   msys2-build-test: #cargo test doesn't necessarily build the exec we want
     # PR-only smoke of the modern default flavor; the full 3-flavor
