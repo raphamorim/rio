@@ -249,9 +249,6 @@ fn integration_dir() -> Option<&'static Path> {
     .as_deref()
 }
 
-/// Write the embedded scripts under `base`. Rewrites only files whose
-/// content differs, so concurrent rio processes racing here write the
-/// same bytes and the result is valid either way.
 /// Creates `base` readable by its owner only, and tightens one an earlier
 /// version left open. fish and zsh load code from here, so another local
 /// account must not be able to plant files in it.
@@ -269,6 +266,9 @@ fn create_private_dir(base: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(base)
 }
 
+/// Write the embedded scripts under `base`. Rewrites only files whose
+/// content differs, so concurrent rio processes racing here write the
+/// same bytes and the result is valid either way.
 fn materialize(base: &Path) -> std::io::Result<()> {
     create_private_dir(base)?;
     let zsh = base.join("zsh");
