@@ -815,7 +815,7 @@ impl RioTerm {
             match self.state.square(line, col) {
                 Some(square) => {
                     let style = self.state.style_at(line, col, square);
-                    let cluster = if self.state.cluster_of(square).is_some() {
+                    let cluster = if self.state.cluster_of(line, col).is_some() {
                         CELL_HAS_CLUSTER
                     } else {
                         0
