@@ -62,7 +62,7 @@ jobs:
           name: cargo-timings
           path: target/cargo-timings/
           if-no-files-found: ignore
-  wasm-check:
+  test-wasm:
     # librio-wasm is not built by any other job, so an API change in
     # librio or rio-vt can break it without a red check.
     runs-on: ubuntu-latest
