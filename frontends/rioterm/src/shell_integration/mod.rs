@@ -252,7 +252,25 @@ fn integration_dir() -> Option<&'static Path> {
 /// Write the embedded scripts under `base`. Rewrites only files whose
 /// content differs, so concurrent rio processes racing here write the
 /// same bytes and the result is valid either way.
+/// Creates `base` readable by its owner only, and tightens one an earlier
+/// version left open. fish and zsh load code from here, so another local
+/// account must not be able to plant files in it.
+fn create_private_dir(base: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(base)?;
+        std::fs::set_permissions(base, std::fs::Permissions::from_mode(0o700))
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(base)
+}
+
 fn materialize(base: &Path) -> std::io::Result<()> {
+    create_private_dir(base)?;
     let zsh = base.join("zsh");
     std::fs::create_dir_all(&zsh)?;
     write_if_changed(&zsh.join(".zshenv"), ZSH_ZSHENV)?;
@@ -362,6 +380,24 @@ mod test {
         let pairs = env_pairs(&bin.fish(), dir, None, Some("/custom".into()));
         assert_eq!(pairs[0].1, "/custom");
         assert_eq!(pairs[1].1, "/d/User Files/rio/data:/custom");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_integration_dir_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+
+        let tmp = FakeBin::new(None);
+        let base = tmp.0.join("cache").join("shell-integration");
+        materialize(&base).unwrap();
+        assert_eq!(mode(&base), 0o700);
+        assert!(base.join("data/fish/vendor_conf.d/rio.fish").is_file());
+
+        // A directory an earlier version created open is tightened.
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
+        materialize(&base).unwrap();
+        assert_eq!(mode(&base), 0o700);
     }
 
     #[test]
