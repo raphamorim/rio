@@ -93,30 +93,44 @@ fn shell_display_name(program: &str) -> String {
     name.strip_suffix(".exe").unwrap_or(&name).to_string()
 }
 
-// A drive colon splits XDG_DATA_DIRS in POSIX builds of fish. Identify
-// their runtime beside fish.exe and use its default drive mount.
-#[cfg(windows)]
-fn fish_data_dir(program: &str, data: &Path) -> Option<String> {
-    use std::path::{Component, Prefix};
-
+/// Where a POSIX build of fish on Windows (MSYS2, Git for Windows,
+/// Cygwin) mounts the drives, found by the runtime DLL beside `fish.exe`:
+/// `/c/...` for MSYS2, `/cygdrive/c/...` for Cygwin. Only the default
+/// mounts are known: a custom fstab mount, WSL, a `fish` found through
+/// `PATH` (no directory to look beside) and a native build all return
+/// `None`, and the caller keeps the native path.
+fn posix_drive_mount(program: &str) -> Option<&'static str> {
     let bin = Path::new(program).parent().filter(|p| p.is_absolute())?;
-    let mount = if bin.join("msys-2.0.dll").is_file() {
-        ""
+    if bin.join("msys-2.0.dll").is_file() {
+        Some("")
     } else if bin.join("cygwin1.dll").is_file() {
-        "/cygdrive"
+        Some("/cygdrive")
     } else {
+        None
+    }
+}
+
+/// `D:\a\b` (also `D:/a/b` and `\\?\D:\a\b`) as `{mount}/d/a/b`. UNC and
+/// relative paths return `None`.
+fn posix_drive_path(path: &str, mount: &str) -> Option<String> {
+    let path = path.strip_prefix(r"\\?\").unwrap_or(path);
+    let mut chars = path.chars();
+    let drive = chars.next().filter(char::is_ascii_alphabetic)?;
+    let rest = chars.as_str().strip_prefix(':')?;
+    if !rest.is_empty() && !rest.starts_with(['\\', '/']) {
+        // `D:rel` is relative to the drive's current directory.
         return None;
-    };
-    let mut parts = data.components();
-    let Component::Prefix(prefix) = parts.next()? else {
-        return None;
-    };
-    let (Prefix::Disk(drive) | Prefix::VerbatimDisk(drive)) = prefix.kind() else {
-        return None;
-    };
-    let drive = (drive as char).to_ascii_lowercase();
-    let rest = parts.as_path().to_string_lossy().replace('\\', "/");
-    Some(format!("{mount}/{drive}{rest}"))
+    }
+    let drive = drive.to_ascii_lowercase();
+    Some(format!("{mount}/{drive}{}", rest.replace('\\', "/")))
+}
+
+/// The directory as a POSIX build of fish must see it: a drive colon
+/// would split `XDG_DATA_DIRS`.
+fn fish_data_dir(program: &str, data: &Path) -> String {
+    posix_drive_mount(program)
+        .and_then(|mount| posix_drive_path(&data.to_string_lossy(), mount))
+        .unwrap_or_else(|| data.to_string_lossy().into_owned())
 }
 
 /// The environment that makes the configured shell load the scripts under `dir`.
@@ -140,11 +154,7 @@ fn env_pairs(
         }
         "fish" => {
             let data = dir.join("data");
-            #[cfg(windows)]
-            let data_dir = fish_data_dir(program, &data)
-                .unwrap_or_else(|| data.to_string_lossy().into_owned());
-            #[cfg(not(windows))]
-            let data_dir = data.to_string_lossy();
+            let data_dir = fish_data_dir(program, &data);
             // The original value rides along (empty means "was unset")
             // so the script can RESTORE it after loading: without the
             // restore, every process the pane ever starts inherits the
@@ -272,26 +282,86 @@ fn write_if_changed(path: &Path, content: &str) -> std::io::Result<()> {
 mod test {
     use super::*;
 
-    #[cfg(windows)]
     #[test]
-    fn fish_on_windows_uses_the_runtime_drive_mount() {
-        let bin = std::env::temp_dir().join(format!("rio-fish-{}", std::process::id()));
-        std::fs::create_dir(&bin).unwrap();
-        let program = bin.join("fish.exe");
-        let dir = Path::new(r"D:\User Files\rio");
-        let env =
-            || env_pairs(program.to_str().unwrap(), dir, None, Some("/custom".into()));
-
-        assert_eq!(env()[1].1, r"D:\User Files\rio\data:/custom");
-        for (dll, prefix) in [("msys-2.0.dll", "/d"), ("cygwin1.dll", "/cygdrive/d")] {
-            let marker = bin.join(dll);
-            std::fs::write(&marker, []).unwrap();
-            let pairs = env();
-            std::fs::remove_file(marker).unwrap();
-            assert_eq!(pairs[0].1, "/custom");
-            assert_eq!(pairs[1].1, format!("{prefix}/User Files/rio/data:/custom"));
+    fn drive_paths_become_posix() {
+        for (path, mount, want) in [
+            (
+                r"D:\User Files\rio\data",
+                "",
+                Some("/d/User Files/rio/data"),
+            ),
+            (
+                r"D:\User Files\rio\data",
+                "/cygdrive",
+                Some("/cygdrive/d/User Files/rio/data"),
+            ),
+            (r"c:/a/b", "", Some("/c/a/b")),
+            (r"\\?\E:\a", "", Some("/e/a")),
+            (r"C:\", "", Some("/c/")),
+            (r"C:", "", Some("/c")),
+            // Not an absolute drive path.
+            (r"C:rel\a", "", None),
+            (r"\\server\share\a", "", None),
+            ("/usr/share/rio", "", None),
+            ("relative/a", "", None),
+            ("", "", None),
+        ] {
+            assert_eq!(posix_drive_path(path, mount).as_deref(), want, "{path}");
         }
-        std::fs::remove_dir(bin).unwrap();
+    }
+
+    /// A directory holding fish plus whichever runtime DLL, removed on drop
+    /// even when an assertion fails.
+    struct FakeBin(std::path::PathBuf);
+
+    impl FakeBin {
+        fn new(dll: Option<&str>) -> Self {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "rio-fish-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            if let Some(dll) = dll {
+                std::fs::write(dir.join(dll), []).unwrap();
+            }
+            Self(dir)
+        }
+
+        fn fish(&self) -> String {
+            self.0.join("fish.exe").to_string_lossy().into_owned()
+        }
+    }
+
+    impl Drop for FakeBin {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn fish_data_dir_follows_the_runtime_beside_fish() {
+        let data = Path::new(r"D:\User Files\rio\data");
+        for (dll, want) in [
+            (Some("msys-2.0.dll"), "/d/User Files/rio/data"),
+            (Some("cygwin1.dll"), "/cygdrive/d/User Files/rio/data"),
+            // A native build keeps the native path.
+            (None, r"D:\User Files\rio\data"),
+        ] {
+            let bin = FakeBin::new(dll);
+            assert_eq!(fish_data_dir(&bin.fish(), data), want, "{dll:?}");
+        }
+        // No directory to look beside.
+        assert_eq!(fish_data_dir("fish", data), data.to_string_lossy());
+
+        let bin = FakeBin::new(Some("msys-2.0.dll"));
+        let dir = Path::new(r"D:\User Files\rio");
+        let pairs = env_pairs(&bin.fish(), dir, None, Some("/custom".into()));
+        assert_eq!(pairs[0].1, "/custom");
+        assert_eq!(pairs[1].1, "/d/User Files/rio/data:/custom");
     }
 
     #[test]
