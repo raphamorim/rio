@@ -62,6 +62,16 @@ jobs:
           name: cargo-timings
           path: target/cargo-timings/
           if-no-files-found: ignore
+  wasm-check:
+    # librio-wasm is not built by any other job, so an API change in
+    # librio or rio-vt can break it without a red check.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: Swatinem/rust-cache@v2
+      - run: rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown
+      - run: cargo check -p librio-wasm --target wasm32-unknown-unknown
   msys2-build-test: #cargo test doesn't necessarily build the exec we want
     # PR-only smoke of the modern default flavor; the full 3-flavor
     # release-profile matrix runs as a gate in release.yml instead of
