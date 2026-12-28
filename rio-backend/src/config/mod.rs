@@ -241,8 +241,8 @@ pub struct Config {
     #[serde(default = "default_bool_true", rename = "grapheme-clustering")]
     pub grapheme_clustering: bool,
     /// Where a finished selection is copied: `none`, `primary` (the default),
-    /// `clipboard` or `both`. A bool still works: `true` is `both`, `false`
-    /// is `primary`.
+    /// `clipboard` or `both`. A bool is the short form: `true` is `primary`
+    /// (`clipboard` where there is no primary selection), `false` is `none`.
     #[serde(default, rename = "copy-on-select")]
     pub copy_on_select: selection::CopyOnSelect,
     #[serde(

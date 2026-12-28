@@ -19,6 +19,16 @@ pub enum CopyOnSelect {
 }
 
 impl CopyOnSelect {
+    /// What `copy-on-select = true` means here: `primary` where there is
+    /// a primary selection, `clipboard` elsewhere.
+    fn enabled() -> Self {
+        if cfg!(any(target_os = "macos", windows)) {
+            CopyOnSelect::Clipboard
+        } else {
+            CopyOnSelect::Primary
+        }
+    }
+
     pub fn primary(self) -> bool {
         matches!(self, CopyOnSelect::Primary | CopyOnSelect::Both)
     }
@@ -41,10 +51,9 @@ impl Serialize for CopyOnSelect {
 
 impl<'de> Deserialize<'de> for CopyOnSelect {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        // `copy-on-select` used to be a bool that meant "also copy to the
-        // system clipboard"; the primary selection was always written.
-        // Old files keep that behavior: `true` is `both`, and `false` is
-        // `primary`, not `none`.
+        // A bool is the short form: `true` copies to the selection a
+        // platform pastes on middle click (`primary`), or to the system
+        // clipboard where there is none, and `false` is `none`.
         #[derive(Deserialize)]
         #[serde(untagged)]
         enum Raw {
@@ -53,8 +62,8 @@ impl<'de> Deserialize<'de> for CopyOnSelect {
         }
 
         match Raw::deserialize(d)? {
-            Raw::Bool(true) => Ok(CopyOnSelect::Both),
-            Raw::Bool(false) => Ok(CopyOnSelect::Primary),
+            Raw::Bool(true) => Ok(CopyOnSelect::enabled()),
+            Raw::Bool(false) => Ok(CopyOnSelect::None),
             Raw::Str(s) => match s.as_str() {
                 "none" => Ok(CopyOnSelect::None),
                 "primary" => Ok(CopyOnSelect::Primary),
@@ -106,14 +115,14 @@ mod tests {
     }
 
     #[test]
-    fn a_bool_keeps_what_it_did_before() {
-        // `true` copied to the clipboard and the primary selection was
-        // written either way.
-        assert_eq!(parse("copy-on-select = true").unwrap(), CopyOnSelect::Both);
-        assert_eq!(
-            parse("copy-on-select = false").unwrap(),
+    fn a_bool_is_the_short_form() {
+        assert_eq!(parse("copy-on-select = false").unwrap(), CopyOnSelect::None);
+        let on = if cfg!(any(target_os = "macos", windows)) {
+            CopyOnSelect::Clipboard
+        } else {
             CopyOnSelect::Primary
-        );
+        };
+        assert_eq!(parse("copy-on-select = true").unwrap(), on);
     }
 
     #[test]
