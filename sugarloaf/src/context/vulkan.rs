@@ -47,22 +47,21 @@ pub struct VkInstance {
     entry: Entry,
 }
 
-/// What an app clones into every window so they share one [`VkInstance`],
-/// created lazily by the first window.
+/// What an app clones into every window so they share one [`VkInstance`].
+/// The first window that renders with Vulkan creates it: an app on
+/// another backend, or on a machine with no Vulkan driver, never pays
+/// for it or fails on it.
 #[derive(Clone, Default)]
 pub struct SharedInstance(Arc<OnceLock<Arc<VkInstance>>>);
 
 impl SharedInstance {
-    /// `window` picks the surface extension for the instance when it is
-    /// created; all windows of a process share one display connection,
-    /// so it fits the others.
-    fn get_or_create(&self, window: &SugarloafWindow) -> Arc<VkInstance> {
-        Arc::clone(self.0.get_or_init(|| VkInstance::new(window)))
+    fn get_or_create(&self) -> Arc<VkInstance> {
+        Arc::clone(self.0.get_or_init(VkInstance::new))
     }
 }
 
 impl VkInstance {
-    fn new(window: &SugarloafWindow) -> Arc<Self> {
+    fn new() -> Arc<Self> {
         // Loading the loader itself can fail if libvulkan.so is missing —
         // which is the expected failure on a machine without a Vulkan
         // driver installed. We let the panic propagate: the caller is
@@ -72,7 +71,7 @@ impl VkInstance {
         let entry =
             unsafe { Entry::load() }.expect("failed to load Vulkan loader (libvulkan)");
         let validation = validation_requested();
-        let raw = create_instance(&entry, window, validation);
+        let raw = create_instance(&entry, validation);
         let debug_messenger = validation
             .then(|| create_debug_messenger(&entry, &raw))
             .flatten();
@@ -283,7 +282,7 @@ impl VulkanContext {
         let size = sugarloaf_window.size;
         let scale = sugarloaf_window.scale;
 
-        let instance = shared_instance.get_or_create(&sugarloaf_window);
+        let instance = shared_instance.get_or_create();
         let surface_loader = khr::surface::Instance::new(instance.entry(), &instance);
         let surface = create_surface(instance.entry(), &instance, &sugarloaf_window);
 
@@ -1166,11 +1165,7 @@ fn save_pipeline_cache(device: &Device, cache: vk::PipelineCache) {
 // Internal helpers (free functions so `new()` stays readable).
 // -------------------------------------------------------------------------
 
-fn create_instance(
-    entry: &Entry,
-    window: &SugarloafWindow,
-    enable_validation: bool,
-) -> Instance {
+fn create_instance(entry: &Entry, enable_validation: bool) -> Instance {
     let app_name = c"sugarloaf";
     let app_info = vk::ApplicationInfo::default()
         .application_name(app_name)
@@ -1179,19 +1174,35 @@ fn create_instance(
         .engine_version(0)
         .api_version(vk::API_VERSION_1_3);
 
-    // KHR_surface + the right platform surface extension for the window
-    // handle we were given. Adding extensions the driver doesn't
-    // advertise makes `create_instance` fail, so we match the window
-    // type exactly instead of asking for all three.
+    // KHR_surface plus every platform surface extension the loader
+    // advertises, so the instance doesn't depend on a window and serves
+    // whichever display the windows turn out to use (as wgpu-hal does).
+    // Asking for one the driver doesn't advertise would fail instance
+    // creation, hence the lookup.
+    let available = unsafe { entry.enumerate_instance_extension_properties(None) }
+        .expect("vkEnumerateInstanceExtensionProperties failed");
+    let advertised = |name: &CStr| {
+        available.iter().any(|e| {
+            let found = unsafe { CStr::from_ptr(e.extension_name.as_ptr()) };
+            found == name
+        })
+    };
+    assert!(
+        advertised(khr::surface::NAME),
+        "Vulkan backend: VK_KHR_surface is not available"
+    );
     let mut extensions: Vec<*const c_char> = vec![khr::surface::NAME.as_ptr()];
-    match window.display_handle().unwrap().as_raw() {
-        RawDisplayHandle::Xlib(_) => extensions.push(khr::xlib_surface::NAME.as_ptr()),
-        RawDisplayHandle::Xcb(_) => extensions.push(khr::xcb_surface::NAME.as_ptr()),
-        RawDisplayHandle::Wayland(_) => {
-            extensions.push(khr::wayland_surface::NAME.as_ptr())
-        }
-        other => panic!("Vulkan backend: unsupported display handle {:?}", other),
-    }
+    let platform = [
+        khr::xlib_surface::NAME,
+        khr::xcb_surface::NAME,
+        khr::wayland_surface::NAME,
+    ];
+    let platform: Vec<&CStr> = platform.into_iter().filter(|n| advertised(n)).collect();
+    assert!(
+        !platform.is_empty(),
+        "Vulkan backend: no Xlib, XCB or Wayland surface extension is available"
+    );
+    extensions.extend(platform.iter().map(|n| n.as_ptr()));
 
     // Validation: append `VK_EXT_debug_utils` so we can install a
     // messenger callback after instance creation. The layer
