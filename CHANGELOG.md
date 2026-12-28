@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Rendering
+
+- Fixed a crash on Linux with NVIDIA under Wayland: closing one window crashed the others. The Vulkan backend created a `VkInstance` per window, and NVIDIA's driver clears process-wide Wayland state when any instance is destroyed. Windows now share one instance, destroyed with the last of them.
+
 ## 0.6.0 (2026-12-26)
 
 ### Terminal

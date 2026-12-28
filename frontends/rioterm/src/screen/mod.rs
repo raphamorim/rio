@@ -159,6 +159,7 @@ impl Screen<'_> {
         config: &rio_backend::config::Config,
         event_proxy: EventProxy,
         font_library: &rio_backend::sugarloaf::font::FontLibrary,
+        gpu: &rio_backend::sugarloaf::GpuInstance,
         open_url: Option<String>,
     ) -> Result<Screen<'screen>, Box<dyn Error>> {
         let size = window_properties.size;
@@ -233,6 +234,7 @@ impl Screen<'_> {
             // `window.opacity < 1` does. Fixed at surface creation; a
             // live-reloaded opacity change takes effect on restart.
             prefer_alpha_capable_adapter: !window_should_be_opaque(config),
+            gpu: gpu.clone(),
         };
 
         let mut sugarloaf: Sugarloaf = match Sugarloaf::new(
