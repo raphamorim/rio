@@ -64,6 +64,8 @@ const MAX_SEARCH_HISTORY_SIZE: usize = 255;
 pub struct Screen<'screen> {
     bindings: crate::bindings::KeyBindings,
     mouse_bindings: Vec<MouseBinding>,
+    /// Where a finished selection is copied, from `copy-on-select`.
+    copy_on_select: rio_backend::config::selection::CopyOnSelect,
     pub modifiers: Modifiers,
     pub mouse: Mouse,
     pub touchpurpose: TouchPurpose,
@@ -346,6 +348,7 @@ impl Screen<'_> {
         }
 
         Ok(Screen {
+            copy_on_select: config.copy_on_select,
             search_state: SearchState::default(),
             hint_state: HintState::new(config.hints.alphabet.clone()),
             hints_config: config
@@ -536,6 +539,7 @@ impl Screen<'_> {
         font_library: &rio_backend::sugarloaf::font::FontLibrary,
         should_update_font_library: bool,
     ) {
+        self.copy_on_select = config.copy_on_select;
         let num_tabs = self.ctx().len();
         let padding_y_top = padding_top_from_config(
             &config.navigation,
@@ -1962,6 +1966,14 @@ impl Screen<'_> {
         clipboard.set(ty, text);
     }
 
+    /// Writes the selection to the primary selection if `copy-on-select`
+    /// includes it.
+    fn copy_selection_to_primary(&mut self, clipboard: &mut Clipboard) {
+        if self.copy_on_select.primary() {
+            self.copy_selection(ClipboardType::Selection, clipboard);
+        }
+    }
+
     pub fn copy_last_command_output(&mut self, clipboard: &mut Clipboard) {
         let terminal = self.context_manager.current_mut().terminal.lock();
         let text = terminal
@@ -2008,7 +2020,7 @@ impl Screen<'_> {
         side: Side,
         clipboard: &mut Clipboard,
     ) {
-        self.copy_selection(ClipboardType::Selection, clipboard);
+        self.copy_selection_to_primary(clipboard);
         let current = self.context_manager.current_mut();
         let mut terminal = current.terminal.lock();
         let selection = Selection::new(ty, point, side);
@@ -2039,7 +2051,7 @@ impl Screen<'_> {
             Some(selection) if !selection.is_empty() => {
                 selection.ty = ty;
                 drop(terminal);
-                self.copy_selection(ClipboardType::Selection, clipboard);
+                self.copy_selection_to_primary(clipboard);
             }
             _ => {
                 let pos = terminal.vi_mode_cursor.pos;
@@ -3196,9 +3208,21 @@ impl Screen<'_> {
         false
     }
 
+    /// On a left release, makes the selection that press made or extended
+    /// the primary selection, so middle click pastes it. A press that made
+    /// none (a tab click) leaves PRIMARY alone, so it doesn't take it back
+    /// from another application. A no-op where there is no primary selection.
+    /// Every left release calls it, so the flag never outlives its press.
+    pub fn copy_pending_selection(&mut self, clipboard: &mut Clipboard) {
+        if std::mem::take(&mut self.mouse.selection_pending) {
+            self.copy_selection_to_primary(clipboard);
+        }
+    }
+
     #[inline]
     pub fn on_left_click(&mut self, point: Pos, clipboard: &mut Clipboard) {
         let side = self.mouse.square_side;
+        self.mouse.selection_pending = self.mouse.click_state != ClickState::None;
 
         match self.mouse.click_state {
             ClickState::Click => {
@@ -3317,7 +3341,7 @@ impl Screen<'_> {
             let end = *focused_match.end();
             self.start_selection(SelectionType::Simple, start, Side::Left, clipboard);
             self.update_selection(end, Side::Right);
-            self.copy_selection(ClipboardType::Selection, clipboard);
+            self.copy_selection_to_primary(clipboard);
         }
 
         self.search_state.dfas = None;

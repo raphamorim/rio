@@ -6,6 +6,11 @@
 
 - Fixed a crash on Linux with NVIDIA under Wayland: closing one window crashed the others. The Vulkan backend created a `VkInstance` per window, and NVIDIA's driver clears process-wide Wayland state when any instance is destroyed. Windows now share one instance, destroyed with the last of them.
 
+### Input and cursor
+
+- Selecting text with the mouse now copies it to the primary selection when you release the button, so middle click pastes it, in Rio or elsewhere. It was written only when the next selection began, so middle click pasted nothing or an older selection.
+- `copy-on-select` chooses where a finished selection is copied: `none`, `primary` (the default), `clipboard` or `both`. A bool is the short form: `true` is `primary` (`clipboard` on macOS and Windows) and `false` is `none`. `copy-on-select = true` used to copy to the clipboard, so use `clipboard` or `both` to keep that on Linux.
+
 ## 0.6.0 (2026-12-26)
 
 ### Terminal

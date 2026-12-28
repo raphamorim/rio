@@ -50,6 +50,9 @@ pub struct Mouse {
     /// its release) and follows the link only when the release lands
     /// on the same hint.
     pub hint_click_latched: Option<crate::hints::HintMatch>,
+    /// The left press being held made or extended a selection that its
+    /// release copies to the primary selection.
+    pub selection_pending: bool,
 }
 
 impl Default for Mouse {
@@ -72,6 +75,7 @@ impl Default for Mouse {
             raw_y: 0.0,
             last_cell: None,
             hint_click_latched: None,
+            selection_pending: false,
         }
     }
 }

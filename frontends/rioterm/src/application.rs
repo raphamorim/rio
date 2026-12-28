@@ -1725,6 +1725,15 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                             self.scheduler.unschedule(timer_id);
                         }
 
+                        // First, before any early return below: a release
+                        // always ends the press that set the flag.
+                        if button == MouseButton::Left {
+                            route
+                                .window
+                                .screen
+                                .copy_pending_selection(&mut self.router.clipboard);
+                        }
+
                         if button == MouseButton::Left
                             && route
                                 .window
@@ -1827,7 +1836,7 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                                 }
                             }
                         } else if matches!(button, MouseButton::Left | MouseButton::Right)
-                            && self.config.copy_on_select
+                            && self.config.copy_on_select.clipboard()
                         {
                             route.window.screen.copy_selection(
                                 ClipboardType::Clipboard,
