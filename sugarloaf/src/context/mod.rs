@@ -9,6 +9,17 @@ pub mod webgpu;
 use crate::sugarloaf::{SugarloafBackend, SugarloafWindow};
 use crate::{SugarloafRenderer, SugarloafWindowSize};
 
+/// GPU state an app shares between its windows, so that opening and
+/// closing one doesn't disturb the others. Create one with `default()`
+/// and clone it into every window's [`SugarloafRenderer`]; the first
+/// window to render creates what is shared. A `SugarloafRenderer` made
+/// with `default()` gets its own, so a lone window needs nothing.
+#[derive(Clone, Default)]
+pub struct GpuInstance {
+    #[cfg(target_os = "linux")]
+    vulkan: vulkan::SharedInstance,
+}
+
 pub struct Context<'a> {
     pub inner: ContextType<'a>,
 }
@@ -46,9 +57,10 @@ impl Context<'_> {
                 ContextType::Metal(metal::MetalContext::new(sugarloaf_window))
             }
             #[cfg(target_os = "linux")]
-            SugarloafBackend::Vulkan => {
-                ContextType::Vulkan(vulkan::VulkanContext::new(sugarloaf_window))
-            }
+            SugarloafBackend::Vulkan => ContextType::Vulkan(vulkan::VulkanContext::new(
+                sugarloaf_window,
+                &renderer_config.gpu.vulkan,
+            )),
             SugarloafBackend::Cpu => {
                 ContextType::Cpu(cpu::CpuContext::new(sugarloaf_window))
             }

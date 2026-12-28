@@ -24,20 +24,21 @@ use raw_window_handle::{
     HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle,
 };
 use std::ffi::{c_char, CStr};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, OnceLock};
 
-/// The `VkInstance` every window of the process renders through.
+/// The `VkInstance` the windows of an app render through.
 ///
 /// One instance per window is legal Vulkan, but NVIDIA's driver keeps
 /// its libwayland function table in process-global state and clears it
 /// in `vkDestroyInstance`. Closing one window then left every other
 /// window's next `vkAcquireNextImageKHR` calling a null pointer. So the
-/// instance is created by the first window and destroyed only when the
-/// last one is gone.
+/// windows share one instance, held by the app through a
+/// [`SharedInstance`], and it is destroyed once the app and every window
+/// are done with it.
 ///
-/// Windows are created and dropped on the event-loop thread, which is
-/// what keeps a create from overlapping the destroy of the previous
-/// instance.
+/// Shaped like `wgpu_hal::vulkan::InstanceShared`: the raw instance, the
+/// loader entry and the debug messenger share one lifetime behind an
+/// `Arc`, and whatever was created from the instance holds a clone.
 pub struct VkInstance {
     raw: Instance,
     /// Only when validation was requested with `RIO_VULKAN_VALIDATION=1`.
@@ -46,20 +47,22 @@ pub struct VkInstance {
     entry: Entry,
 }
 
-/// The live instance, if any. `Weak` so that it dies with its last user.
-static INSTANCE: Mutex<Weak<VkInstance>> = Mutex::new(Weak::new());
+/// What an app clones into every window so they share one [`VkInstance`],
+/// created lazily by the first window.
+#[derive(Clone, Default)]
+pub struct SharedInstance(Arc<OnceLock<Arc<VkInstance>>>);
+
+impl SharedInstance {
+    /// `window` picks the surface extension for the instance when it is
+    /// created; all windows of a process share one display connection,
+    /// so it fits the others.
+    fn get_or_create(&self, window: &SugarloafWindow) -> Arc<VkInstance> {
+        Arc::clone(self.0.get_or_init(|| VkInstance::new(window)))
+    }
+}
 
 impl VkInstance {
-    /// The live instance, or a new one when no window holds one.
-    /// `window` picks the surface extension for a new instance; all
-    /// windows of a process share one display connection, so it fits
-    /// the others.
-    fn get_or_create(window: &SugarloafWindow) -> Arc<Self> {
-        let mut live = INSTANCE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(instance) = live.upgrade() {
-            return instance;
-        }
-
+    fn new(window: &SugarloafWindow) -> Arc<Self> {
         // Loading the loader itself can fail if libvulkan.so is missing —
         // which is the expected failure on a machine without a Vulkan
         // driver installed. We let the panic propagate: the caller is
@@ -73,13 +76,11 @@ impl VkInstance {
         let debug_messenger = validation
             .then(|| create_debug_messenger(&entry, &raw))
             .flatten();
-        let instance = Arc::new(Self {
+        Arc::new(Self {
             raw,
             debug_messenger,
             entry,
-        });
-        *live = Arc::downgrade(&instance);
-        instance
+        })
     }
 
     pub fn entry(&self) -> &Entry {
@@ -127,7 +128,7 @@ pub struct VkShared {
     //   * `vkDestroyDevice` requires the parent `Instance` to still be
     //     alive (we look up the destroy entry point through it).
     //   * The instance is shared by every window and destroyed by
-    //     `VkInstance::drop` once the last of them is gone.
+    //     `VkInstance::drop` once the app and every window are done with it.
     pub raw: Device,
     pub instance: Arc<VkInstance>,
     pub physical_device: vk::PhysicalDevice,
@@ -275,11 +276,14 @@ pub struct VulkanFrame {
 }
 
 impl VulkanContext {
-    pub fn new(sugarloaf_window: SugarloafWindow) -> Self {
+    pub fn new(
+        sugarloaf_window: SugarloafWindow,
+        shared_instance: &SharedInstance,
+    ) -> Self {
         let size = sugarloaf_window.size;
         let scale = sugarloaf_window.scale;
 
-        let instance = VkInstance::get_or_create(&sugarloaf_window);
+        let instance = shared_instance.get_or_create(&sugarloaf_window);
         let surface_loader = khr::surface::Instance::new(instance.entry(), &instance);
         let surface = create_surface(instance.entry(), &instance, &sugarloaf_window);
 
@@ -1088,7 +1092,7 @@ impl Drop for VulkanContext {
             self.surface_loader.destroy_surface(self.surface, None);
             // `vkDestroyDevice` runs in `VkShared::drop` once the last
             // `Arc<VkShared>` clone is gone, and `vkDestroyInstance` in
-            // `VkInstance::drop` once no window is left.
+            // `VkInstance::drop` once the app and every window are done.
         }
     }
 }
