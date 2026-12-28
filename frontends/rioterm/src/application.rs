@@ -1836,7 +1836,7 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                                 }
                             }
                         } else if matches!(button, MouseButton::Left | MouseButton::Right)
-                            && self.config.copy_on_select
+                            && self.config.copy_on_select.clipboard()
                         {
                             route.window.screen.copy_selection(
                                 ClipboardType::Clipboard,

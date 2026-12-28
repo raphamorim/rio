@@ -12,6 +12,7 @@ pub mod layout;
 pub mod navigation;
 pub mod platform;
 pub mod renderer;
+pub mod selection;
 pub mod theme;
 pub mod title;
 pub mod window;
@@ -239,8 +240,11 @@ pub struct Config {
     /// program's DECSET/DECRST still wins at runtime.
     #[serde(default = "default_bool_true", rename = "grapheme-clustering")]
     pub grapheme_clustering: bool,
-    #[serde(default = "bool::default", rename = "copy-on-select")]
-    pub copy_on_select: bool,
+    /// Where a finished selection is copied: `none`, `primary` (the default),
+    /// `clipboard` or `both`. A bool still works: `true` is `both`, `false`
+    /// is `primary`.
+    #[serde(default, rename = "copy-on-select")]
+    pub copy_on_select: selection::CopyOnSelect,
     #[serde(
         default = "bool::default",
         rename = "hide-mouse-cursor-when-typing",
@@ -774,7 +778,7 @@ impl Default for Config {
             paste_bracketed_safe: true,
             hold: false,
             grapheme_clustering: true,
-            copy_on_select: false,
+            copy_on_select: selection::CopyOnSelect::default(),
             hide_cursor_when_typing: false,
             draw_bold_text_with_light_colors: false,
             hints: Hints::default(),

@@ -8,7 +8,8 @@
 
 ### Input and cursor
 
-- Selecting text with the mouse now copies it to the primary selection when you release the button, so middle click pastes it, in Rio or elsewhere. It was written only when the next selection began, so middle click pasted nothing or an older selection. The clipboard still changes only with `copy-on-select`.
+- Selecting text with the mouse now copies it to the primary selection when you release the button, so middle click pastes it, in Rio or elsewhere. It was written only when the next selection began, so middle click pasted nothing or an older selection.
+- `copy-on-select` chooses where a finished selection is copied: `none`, `primary` (the default), `clipboard` or `both`. A bool still works: `true` is `both` and `false` is `primary`, as before. Set `none` to leave the primary selection alone.
 
 ## 0.6.0 (2026-12-26)
 
