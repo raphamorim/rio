@@ -1559,9 +1559,6 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                         };
 
                         let chrome_press = route.window.screen.take_chrome_press();
-                        if button == MouseButton::Left {
-                            route.window.screen.mouse.selection_pending = false;
-                        }
 
                         if let MouseButton::Left = button {
                             // A press on a panel border starts a divider drag.
@@ -1728,6 +1725,15 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                             self.scheduler.unschedule(timer_id);
                         }
 
+                        // First, before any early return below: a release
+                        // always ends the press that set the flag.
+                        if button == MouseButton::Left {
+                            route
+                                .window
+                                .screen
+                                .copy_pending_selection(&mut self.router.clipboard);
+                        }
+
                         if button == MouseButton::Left
                             && route
                                 .window
@@ -1784,13 +1790,6 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                                 .screen
                                 .mouse_report(code, ElementState::Released);
                             return;
-                        }
-
-                        if button == MouseButton::Left {
-                            route
-                                .window
-                                .screen
-                                .copy_pending_selection(&mut self.router.clipboard);
                         }
 
                         // Releasing a drag selection copies it (with

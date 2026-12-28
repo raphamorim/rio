@@ -3200,6 +3200,7 @@ impl Screen<'_> {
     /// the primary selection, so middle click pastes it. A press that made
     /// none (a tab click) leaves PRIMARY alone, so it doesn't take it back
     /// from another application. A no-op where there is no primary selection.
+    /// Every left release calls it, so the flag never outlives its press.
     pub fn copy_pending_selection(&mut self, clipboard: &mut Clipboard) {
         if std::mem::take(&mut self.mouse.selection_pending) {
             self.copy_selection(ClipboardType::Selection, clipboard);
