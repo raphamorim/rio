@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Input and cursor
+
+- Selecting text with the mouse now copies it to the primary selection when you release the button, so middle click pastes it, in Rio or elsewhere. It was written only when the next selection began, so middle click pasted nothing or an older selection. The clipboard still changes only with `copy-on-select`.
+
 ## 0.6.0 (2026-12-26)
 
 ### Terminal

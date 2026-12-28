@@ -3197,6 +3197,7 @@ impl Screen<'_> {
     #[inline]
     pub fn on_left_click(&mut self, point: Pos, clipboard: &mut Clipboard) {
         let side = self.mouse.square_side;
+        self.mouse.selection_pending = self.mouse.click_state != ClickState::None;
 
         match self.mouse.click_state {
             ClickState::Click => {

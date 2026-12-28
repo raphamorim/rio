@@ -1559,6 +1559,9 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                         };
 
                         let chrome_press = route.window.screen.take_chrome_press();
+                        if button == MouseButton::Left {
+                            route.window.screen.mouse.selection_pending = false;
+                        }
 
                         if let MouseButton::Left = button {
                             // A press on a panel border starts a divider drag.
@@ -1781,6 +1784,23 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                                 .screen
                                 .mouse_report(code, ElementState::Released);
                             return;
+                        }
+
+                        // A selection this press made or extended is the
+                        // primary selection once the button is up, so middle
+                        // click pastes it. Not on a press that made none
+                        // (a tab click must not take PRIMARY back from
+                        // another application), and a no-op where there is
+                        // no primary selection.
+                        if button == MouseButton::Left
+                            && std::mem::take(
+                                &mut route.window.screen.mouse.selection_pending,
+                            )
+                        {
+                            route.window.screen.copy_selection(
+                                ClipboardType::Selection,
+                                &mut self.router.clipboard,
+                            );
                         }
 
                         // Releasing a drag selection copies it (with
