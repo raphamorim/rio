@@ -3196,6 +3196,16 @@ impl Screen<'_> {
         false
     }
 
+    /// On a left release, makes the selection that press made or extended
+    /// the primary selection, so middle click pastes it. A press that made
+    /// none (a tab click) leaves PRIMARY alone, so it doesn't take it back
+    /// from another application. A no-op where there is no primary selection.
+    pub fn copy_pending_selection(&mut self, clipboard: &mut Clipboard) {
+        if std::mem::take(&mut self.mouse.selection_pending) {
+            self.copy_selection(ClipboardType::Selection, clipboard);
+        }
+    }
+
     #[inline]
     pub fn on_left_click(&mut self, point: Pos, clipboard: &mut Clipboard) {
         let side = self.mouse.square_side;
