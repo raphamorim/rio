@@ -37,8 +37,9 @@ use std::sync::{Arc, OnceLock};
 /// are done with it.
 ///
 /// Shaped like `wgpu_hal::vulkan::InstanceShared`: the raw instance, the
-/// loader entry and the debug messenger share one lifetime behind an
-/// `Arc`, and whatever was created from the instance holds a clone.
+/// loader entry and the debug messenger share one lifetime behind one
+/// `Arc` (in [`SharedInstance`]), and whatever was created from the
+/// instance holds a clone of it.
 pub struct VkInstance {
     raw: Instance,
     /// Only when validation was requested with `RIO_VULKAN_VALIDATION=1`.
@@ -50,18 +51,41 @@ pub struct VkInstance {
 /// What an app clones into every window so they share one [`VkInstance`].
 /// The first window that renders with Vulkan creates it: an app on
 /// another backend, or on a machine with no Vulkan driver, never pays
-/// for it or fails on it.
+/// for it or fails on it. Clones of an initialized one, such as the one
+/// in each window's [`VkShared`], keep the instance alive; it is
+/// destroyed with the last of them.
 #[derive(Clone, Default)]
-pub struct SharedInstance(Arc<OnceLock<Arc<VkInstance>>>);
+pub struct SharedInstance(Arc<OnceLock<VkInstance>>);
 
 impl SharedInstance {
-    fn get_or_create(&self) -> Arc<VkInstance> {
-        Arc::clone(self.0.get_or_init(VkInstance::new))
+    /// A clone that is sure to hold the instance, creating it if this is
+    /// the first window to ask.
+    fn get_or_create(&self) -> Self {
+        self.0.get_or_init(VkInstance::new);
+        self.clone()
+    }
+
+    fn get(&self) -> &VkInstance {
+        self.0
+            .get()
+            .expect("a SharedInstance is initialized before it is used")
+    }
+
+    pub fn entry(&self) -> &Entry {
+        &self.get().entry
+    }
+}
+
+impl std::ops::Deref for SharedInstance {
+    type Target = Instance;
+    #[inline]
+    fn deref(&self) -> &Instance {
+        &self.get().raw
     }
 }
 
 impl VkInstance {
-    fn new() -> Arc<Self> {
+    fn new() -> Self {
         // Loading the loader itself can fail if libvulkan.so is missing —
         // which is the expected failure on a machine without a Vulkan
         // driver installed. We let the panic propagate: the caller is
@@ -75,15 +99,11 @@ impl VkInstance {
         let debug_messenger = validation
             .then(|| create_debug_messenger(&entry, &raw))
             .flatten();
-        Arc::new(Self {
+        Self {
             raw,
             debug_messenger,
             entry,
-        })
-    }
-
-    pub fn entry(&self) -> &Entry {
-        &self.entry
+        }
     }
 }
 
@@ -93,14 +113,6 @@ impl Drop for VkInstance {
         // `entry` unloads `libvulkan` after this returns.
         drop(self.debug_messenger.take());
         unsafe { self.raw.destroy_instance(None) };
-    }
-}
-
-impl std::ops::Deref for VkInstance {
-    type Target = Instance;
-    #[inline]
-    fn deref(&self) -> &Instance {
-        &self.raw
     }
 }
 
@@ -129,7 +141,7 @@ pub struct VkShared {
     //   * The instance is shared by every window and destroyed by
     //     `VkInstance::drop` once the app and every window are done with it.
     pub raw: Device,
-    pub instance: Arc<VkInstance>,
+    pub instance: SharedInstance,
     pub physical_device: vk::PhysicalDevice,
 }
 
