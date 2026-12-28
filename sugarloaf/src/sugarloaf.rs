@@ -134,6 +134,8 @@ pub struct SugarloafRenderer {
     /// `Opaque`, while Vulkan exposes `PreMultiplied`, so which adapter
     /// wgpu happens to pick decides whether transparency works at all.
     pub prefer_alpha_capable_adapter: bool,
+    /// GPU state shared with the app's other windows.
+    pub gpu: crate::context::GpuInstance,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -192,6 +194,7 @@ impl Default for SugarloafRenderer {
             font_features: None,
             colorspace: Colorspace::default(),
             prefer_alpha_capable_adapter: false,
+            gpu: Default::default(),
         }
     }
 }

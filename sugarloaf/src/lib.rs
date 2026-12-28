@@ -38,6 +38,7 @@ pub use wgpu;
 
 pub use swash::{Attributes, Stretch, Style, Weight};
 
+pub use crate::context::GpuInstance;
 pub use crate::font_cache::ResolvedGlyph;
 pub use crate::sugarloaf::{
     graphics::{

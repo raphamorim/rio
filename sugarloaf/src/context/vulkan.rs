@@ -24,7 +24,97 @@ use raw_window_handle::{
     HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle,
 };
 use std::ffi::{c_char, CStr};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+/// The `VkInstance` the windows of an app render through.
+///
+/// One instance per window is legal Vulkan, but NVIDIA's driver keeps
+/// its libwayland function table in process-global state and clears it
+/// in `vkDestroyInstance`. Closing one window then left every other
+/// window's next `vkAcquireNextImageKHR` calling a null pointer. So the
+/// windows share one instance, held by the app through a
+/// [`SharedInstance`], and it is destroyed once the app and every window
+/// are done with it.
+///
+/// Shaped like `wgpu_hal::vulkan::InstanceShared`: the raw instance, the
+/// loader entry and the debug messenger share one lifetime behind one
+/// `Arc` (in [`SharedInstance`]), and whatever was created from the
+/// instance holds a clone of it.
+pub struct VkInstance {
+    raw: Instance,
+    /// Only when validation was requested with `RIO_VULKAN_VALIDATION=1`.
+    debug_messenger: Option<DebugMessenger>,
+    /// Keeps `libvulkan` loaded until the instance is destroyed.
+    entry: Entry,
+}
+
+/// What an app clones into every window so they share one [`VkInstance`].
+/// The first window that renders with Vulkan creates it: an app on
+/// another backend, or on a machine with no Vulkan driver, never pays
+/// for it or fails on it. Clones of an initialized one, such as the one
+/// in each window's [`VkShared`], keep the instance alive; it is
+/// destroyed with the last of them.
+#[derive(Clone, Default)]
+pub struct SharedInstance(Arc<OnceLock<VkInstance>>);
+
+impl SharedInstance {
+    /// A clone that is sure to hold the instance, creating it if this is
+    /// the first window to ask.
+    fn get_or_create(&self) -> Self {
+        self.0.get_or_init(VkInstance::new);
+        self.clone()
+    }
+
+    fn get(&self) -> &VkInstance {
+        self.0
+            .get()
+            .expect("a SharedInstance is initialized before it is used")
+    }
+
+    pub fn entry(&self) -> &Entry {
+        &self.get().entry
+    }
+}
+
+impl std::ops::Deref for SharedInstance {
+    type Target = Instance;
+    #[inline]
+    fn deref(&self) -> &Instance {
+        &self.get().raw
+    }
+}
+
+impl VkInstance {
+    fn new() -> Self {
+        // Loading the loader itself can fail if libvulkan.so is missing —
+        // which is the expected failure on a machine without a Vulkan
+        // driver installed. We let the panic propagate: the caller is
+        // `Context::new` and the backend selection happened upstream, so
+        // there's no graceful degradation path here (the WGPU/CPU
+        // backends live behind different enum variants).
+        let entry =
+            unsafe { Entry::load() }.expect("failed to load Vulkan loader (libvulkan)");
+        let validation = validation_requested();
+        let raw = create_instance(&entry, validation);
+        let debug_messenger = validation
+            .then(|| create_debug_messenger(&entry, &raw))
+            .flatten();
+        Self {
+            raw,
+            debug_messenger,
+            entry,
+        }
+    }
+}
+
+impl Drop for VkInstance {
+    fn drop(&mut self) {
+        // The messenger is a child of the instance, so it goes first;
+        // `entry` unloads `libvulkan` after this returns.
+        drop(self.debug_messenger.take());
+        unsafe { self.raw.destroy_instance(None) };
+    }
+}
 
 /// Reference-counted owner of the raw Vulkan handles whose destruction
 /// must be sequenced last. Held as `Arc<VkShared>` by every struct
@@ -48,12 +138,11 @@ pub struct VkShared {
     // Declaration order = drop order. Vulkan rules:
     //   * `vkDestroyDevice` requires the parent `Instance` to still be
     //     alive (we look up the destroy entry point through it).
-    //   * `vkDestroyInstance` requires the loaded `libvulkan` symbols
-    //     (the `Entry`) to still be loaded.
+    //   * The instance is shared by every window and destroyed by
+    //     `VkInstance::drop` once the app and every window are done with it.
     pub raw: Device,
-    pub instance: Instance,
+    pub instance: SharedInstance,
     pub physical_device: vk::PhysicalDevice,
-    _entry: Entry,
 }
 
 // `ash::Device` / `ash::Instance` / `ash::Entry` are dispatch tables
@@ -77,8 +166,6 @@ impl Drop for VkShared {
             // queue.
             let _ = self.raw.device_wait_idle();
             self.raw.destroy_device(None);
-            self.instance.destroy_instance(None);
-            // `_entry` drops here, unloading `libvulkan`.
         }
     }
 }
@@ -142,8 +229,8 @@ pub struct VulkanContext {
     // pool, pipeline creation) don't have to re-probe the family.
     pub(crate) queue_family_index: u32,
 
-    /// Reference-counted owner of `device`, `instance`, `physical_device`,
-    /// and the loader (`Entry`). Cloned into every per-resource struct
+    /// Reference-counted owner of `device`, a handle to the shared
+    /// instance and `physical_device`. Cloned into every per-resource struct
     /// (`VulkanBuffer`, `VulkanImage`, `VulkanGridRenderer`,
     /// `VulkanRenderer`, `VulkanImageTexture`, the text overlay's
     /// Vulkan state) so `vkDestroyDevice` runs only after the last
@@ -159,20 +246,15 @@ pub struct VulkanContext {
     /// ~10–50ms of pipeline build time on subsequent launches.
     pipeline_cache: vk::PipelineCache,
 
-    // Instance-level state — held last so it outlives everything above in
-    // the Drop impl (drop order = declaration order).
+    // This window's surface, destroyed explicitly in the Drop impl while
+    // `shared` still holds the instance.
     surface: vk::SurfaceKHR,
     surface_loader: khr::surface::Instance,
-    /// Debug-utils messenger, present only when validation layers
-    /// were requested via `RIO_VULKAN_VALIDATION=1`. Drops before
-    /// `instance` (declaration order) so the messenger handle is
-    /// destroyed while the instance is still alive.
-    _debug_messenger: Option<DebugMessenger>,
 }
 
 /// Owns one `vk::DebugUtilsMessengerEXT` and its loader. Destroyed
 /// in `Drop` — the loader needs the parent `Instance` to still be
-/// valid, which the field-order convention ensures.
+/// valid, which `VkInstance::drop` ensures.
 struct DebugMessenger {
     loader: ash::ext::debug_utils::Instance,
     handle: vk::DebugUtilsMessengerEXT,
@@ -205,28 +287,16 @@ pub struct VulkanFrame {
 }
 
 impl VulkanContext {
-    pub fn new(sugarloaf_window: SugarloafWindow) -> Self {
+    pub fn new(
+        sugarloaf_window: SugarloafWindow,
+        shared_instance: &SharedInstance,
+    ) -> Self {
         let size = sugarloaf_window.size;
         let scale = sugarloaf_window.scale;
 
-        // Loading the loader itself can fail if libvulkan.so is missing —
-        // which is the expected failure on a machine without a Vulkan
-        // driver installed. We let the panic propagate: the caller is
-        // `Context::new` and the backend selection happened upstream, so
-        // there's no graceful degradation path here (the WGPU/CPU
-        // backends live behind different enum variants).
-        let entry =
-            unsafe { Entry::load() }.expect("failed to load Vulkan loader (libvulkan)");
-
-        let validation_requested = validation_requested();
-        let instance = create_instance(&entry, &sugarloaf_window, validation_requested);
-        let _debug_messenger = if validation_requested {
-            create_debug_messenger(&entry, &instance)
-        } else {
-            None
-        };
-        let surface_loader = khr::surface::Instance::new(&entry, &instance);
-        let surface = create_surface(&entry, &instance, &sugarloaf_window);
+        let instance = shared_instance.get_or_create();
+        let surface_loader = khr::surface::Instance::new(instance.entry(), &instance);
+        let surface = create_surface(instance.entry(), &instance, &sugarloaf_window);
 
         let (physical_device, queue_family_index) =
             pick_physical_device(&instance, &surface_loader, surface);
@@ -279,7 +349,6 @@ impl VulkanContext {
             raw: device,
             instance,
             physical_device,
-            _entry: entry,
         });
 
         VulkanContext {
@@ -303,7 +372,6 @@ impl VulkanContext {
             pipeline_cache,
             surface,
             surface_loader,
-            _debug_messenger,
         }
     }
 
@@ -1033,12 +1101,9 @@ impl Drop for VulkanContext {
             self.swapchain_loader
                 .destroy_swapchain(self.swapchain, None);
             self.surface_loader.destroy_surface(self.surface, None);
-            // `_debug_messenger` (declared after this Drop's body
-            // unwind path completes) drops before `shared` (declared
-            // before it), so the messenger handle is destroyed while
-            // the instance is still alive. `vkDestroyDevice` and
-            // `vkDestroyInstance` run in `VkShared::drop` once the
-            // last `Arc<VkShared>` clone is gone.
+            // `vkDestroyDevice` runs in `VkShared::drop` once the last
+            // `Arc<VkShared>` clone is gone, and `vkDestroyInstance` in
+            // `VkInstance::drop` once the app and every window are done.
         }
     }
 }
@@ -1112,11 +1177,7 @@ fn save_pipeline_cache(device: &Device, cache: vk::PipelineCache) {
 // Internal helpers (free functions so `new()` stays readable).
 // -------------------------------------------------------------------------
 
-fn create_instance(
-    entry: &Entry,
-    window: &SugarloafWindow,
-    enable_validation: bool,
-) -> Instance {
+fn create_instance(entry: &Entry, enable_validation: bool) -> Instance {
     let app_name = c"sugarloaf";
     let app_info = vk::ApplicationInfo::default()
         .application_name(app_name)
@@ -1125,19 +1186,35 @@ fn create_instance(
         .engine_version(0)
         .api_version(vk::API_VERSION_1_3);
 
-    // KHR_surface + the right platform surface extension for the window
-    // handle we were given. Adding extensions the driver doesn't
-    // advertise makes `create_instance` fail, so we match the window
-    // type exactly instead of asking for all three.
+    // KHR_surface plus every platform surface extension the loader
+    // advertises, so the instance doesn't depend on a window and serves
+    // whichever display the windows turn out to use (as wgpu-hal does).
+    // Asking for one the driver doesn't advertise would fail instance
+    // creation, hence the lookup.
+    let available = unsafe { entry.enumerate_instance_extension_properties(None) }
+        .expect("vkEnumerateInstanceExtensionProperties failed");
+    let advertised = |name: &CStr| {
+        available.iter().any(|e| {
+            let found = unsafe { CStr::from_ptr(e.extension_name.as_ptr()) };
+            found == name
+        })
+    };
+    assert!(
+        advertised(khr::surface::NAME),
+        "Vulkan backend: VK_KHR_surface is not available"
+    );
     let mut extensions: Vec<*const c_char> = vec![khr::surface::NAME.as_ptr()];
-    match window.display_handle().unwrap().as_raw() {
-        RawDisplayHandle::Xlib(_) => extensions.push(khr::xlib_surface::NAME.as_ptr()),
-        RawDisplayHandle::Xcb(_) => extensions.push(khr::xcb_surface::NAME.as_ptr()),
-        RawDisplayHandle::Wayland(_) => {
-            extensions.push(khr::wayland_surface::NAME.as_ptr())
-        }
-        other => panic!("Vulkan backend: unsupported display handle {:?}", other),
-    }
+    let platform = [
+        khr::xlib_surface::NAME,
+        khr::xcb_surface::NAME,
+        khr::wayland_surface::NAME,
+    ];
+    let platform: Vec<&CStr> = platform.into_iter().filter(|n| advertised(n)).collect();
+    assert!(
+        !platform.is_empty(),
+        "Vulkan backend: no Xlib, XCB or Wayland surface extension is available"
+    );
+    extensions.extend(platform.iter().map(|n| n.as_ptr()));
 
     // Validation: append `VK_EXT_debug_utils` so we can install a
     // messenger callback after instance creation. The layer

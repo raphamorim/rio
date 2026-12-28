@@ -530,6 +530,9 @@ pub struct Router<'a> {
     pub routes: FxHashMap<WindowId, Route<'a>>,
     propagated_report: Option<RioError>,
     pub font_library: Box<rio_backend::sugarloaf::font::FontLibrary>,
+    /// Shared by every window, so closing one leaves the others' GPU
+    /// state alone.
+    pub gpu: rio_backend::sugarloaf::GpuInstance,
     pub config_route: Option<WindowId>,
     pub quake_window_id: Option<WindowId>,
     pub clipboard: Clipboard,
@@ -559,6 +562,7 @@ impl Router<'_> {
             config_route: None,
             quake_window_id: None,
             font_library: Box::new(font_library),
+            gpu: Default::default(),
             clipboard,
             current_tab_id: 0,
         }
@@ -630,6 +634,7 @@ impl Router<'_> {
             event_proxy,
             &new_config,
             &self.font_library,
+            &self.gpu,
             "Rio Settings",
             None,
             None,
@@ -694,6 +699,7 @@ impl Router<'_> {
             event_proxy,
             config,
             &self.font_library,
+            &self.gpu,
             RIO_TITLE,
             tab_id.as_deref(),
             open_url,
@@ -731,6 +737,7 @@ impl Router<'_> {
             event_proxy,
             config,
             &self.font_library,
+            &self.gpu,
             RIO_TITLE,
             None,
             None,
@@ -765,6 +772,7 @@ impl Router<'_> {
             event_proxy,
             config,
             &self.font_library,
+            &self.gpu,
             RIO_TITLE,
             tab_id,
             open_url,
@@ -892,6 +900,7 @@ impl<'a> RouteWindow<'a> {
         event_proxy: EventProxy,
         config: &'b RioConfig,
         font_library: &rio_backend::sugarloaf::font::FontLibrary,
+        gpu: &rio_backend::sugarloaf::GpuInstance,
         window_name: &str,
         tab_id: Option<&str>,
         open_url: Option<String>,
@@ -930,7 +939,7 @@ impl<'a> RouteWindow<'a> {
         };
 
         let mut screen =
-            Screen::new(properties, config, event_proxy, font_library, open_url)
+            Screen::new(properties, config, event_proxy, font_library, gpu, open_url)
                 .expect("Screen not created");
 
         if config.window.columns.is_some() || config.window.rows.is_some() {
