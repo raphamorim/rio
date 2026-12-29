@@ -50,8 +50,10 @@ pub struct Mouse {
     /// its release) and follows the link only when the release lands
     /// on the same hint.
     pub hint_click_latched: Option<crate::hints::HintMatch>,
-    /// Where the press of each button (left, middle, right) went.
-    press: [PressTarget; 3],
+    /// Where the press of each button went.
+    left_press: PressTarget,
+    middle_press: PressTarget,
+    right_press: PressTarget,
 }
 
 /// Where a press went. Its drag and its release follow it there, whatever
@@ -93,7 +95,9 @@ impl Default for Mouse {
             raw_y: 0.0,
             last_cell: None,
             hint_click_latched: None,
-            press: [PressTarget::Nowhere; 3],
+            left_press: PressTarget::Nowhere,
+            middle_press: PressTarget::Nowhere,
+            right_press: PressTarget::Nowhere,
         }
     }
 }
@@ -111,17 +115,6 @@ impl Mouse {
     pub fn set_multiplier_and_divider(&mut self, multiplier: f64, divider: f64) {
         self.multiplier = multiplier;
         self.divider = divider;
-    }
-
-    /// The slot of a button the terminal tracks; the others (back,
-    /// forward) are not tracked.
-    fn slot(button: MouseButton) -> Option<usize> {
-        match button {
-            MouseButton::Left => Some(0),
-            MouseButton::Middle => Some(1),
-            MouseButton::Right => Some(2),
-            _ => None,
-        }
     }
 
     /// Whether `button` is held; the buttons that are not tracked read
@@ -148,7 +141,12 @@ impl Mouse {
     /// Where the press of `button` went; a button that is not tracked went
     /// nowhere.
     pub fn press_target(&self, button: MouseButton) -> PressTarget {
-        Self::slot(button).map_or(PressTarget::Nowhere, |i| self.press[i])
+        match button {
+            MouseButton::Left => self.left_press,
+            MouseButton::Middle => self.middle_press,
+            MouseButton::Right => self.right_press,
+            _ => PressTarget::Nowhere,
+        }
     }
 
     /// A press begins. Nothing an earlier press of the button left behind
@@ -159,8 +157,11 @@ impl Mouse {
 
     /// The press of `button` went to the grid or to the application.
     pub fn press_lands(&mut self, button: MouseButton, target: PressTarget) {
-        if let Some(i) = Self::slot(button) {
-            self.press[i] = target;
+        match button {
+            MouseButton::Left => self.left_press = target,
+            MouseButton::Middle => self.middle_press = target,
+            MouseButton::Right => self.right_press = target,
+            _ => {}
         }
     }
 
