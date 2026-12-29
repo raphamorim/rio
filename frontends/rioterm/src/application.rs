@@ -1494,22 +1494,25 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                     }
                     if state == ElementState::Pressed {
                         let _ = route.window.screen.take_chrome_press();
-                    } else if state == ElementState::Released
-                        && button == MouseButton::Left
-                    {
-                        route.window.screen.mouse.left_button_state =
-                            ElementState::Released;
-                        // A release swallowed here must also drop the hint
-                        // latch, or a later chrome-consumed press would
-                        // release against a hint it never landed on.
-                        route.window.screen.mouse.hint_click_latched = None;
-                        if let Some(ref mut island) = route.window.screen.renderer.island
-                        {
-                            island.cancel_drag();
-                        }
-                        route.window.screen.renderer.scrollbar.end_drag();
-                        if route.window.screen.context_manager.end_border_drag() {
-                            route.window.winit_window.set_cursor(CursorIcon::Default);
+                    } else {
+                        // The release goes where the terminal cannot act on
+                        // it: the press it ends is over.
+                        route.window.screen.mouse.release_lost(button);
+                        if button == MouseButton::Left {
+                            // A release swallowed here must also drop the
+                            // hint latch, or a later chrome-consumed press
+                            // would release against a hint it never landed
+                            // on.
+                            route.window.screen.mouse.hint_click_latched = None;
+                            if let Some(ref mut island) =
+                                route.window.screen.renderer.island
+                            {
+                                island.cancel_drag();
+                            }
+                            route.window.screen.renderer.scrollbar.end_drag();
+                            if route.window.screen.context_manager.end_border_drag() {
+                                route.window.winit_window.set_cursor(CursorIcon::Default);
+                            }
                         }
                     }
                     return;
@@ -1519,18 +1522,7 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                     route.window.winit_window.set_cursor_visible(true);
                 }
 
-                match button {
-                    MouseButton::Left => {
-                        route.window.screen.mouse.left_button_state = state
-                    }
-                    MouseButton::Middle => {
-                        route.window.screen.mouse.middle_button_state = state
-                    }
-                    MouseButton::Right => {
-                        route.window.screen.mouse.right_button_state = state
-                    }
-                    _ => (),
-                }
+                route.window.screen.mouse.set_button_state(button, state);
 
                 match state {
                     ElementState::Pressed => {
@@ -1557,6 +1549,11 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                             }
                             _ => ClickState::Click,
                         };
+
+                        // Nothing an earlier press of this button left behind
+                        // carries into this one; a press that lands on the
+                        // grid or with the application says so below.
+                        route.window.screen.mouse.begin_press(button);
 
                         let chrome_press = route.window.screen.take_chrome_press();
 
@@ -1676,20 +1673,24 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                             // Process mouse press before bindings to update the `click_state`.
                             route.window.screen.mouse.click_state = ClickState::None;
 
-                            let code = match button {
-                                MouseButton::Left => 0,
-                                MouseButton::Middle => 1,
-                                MouseButton::Right => 2,
-                                // Can't properly report more than three buttons..
-                                MouseButton::Back
-                                | MouseButton::Forward
-                                | MouseButton::Other(_) => return,
+                            // The protocols carry three buttons.
+                            let Some(code) = crate::mouse::report_code(button) else {
+                                return;
                             };
 
-                            route
+                            // The press goes with the application only when it
+                            // was sent: one in the scrollback is dropped, and
+                            // its drag and release must not follow it.
+                            if route
                                 .window
                                 .screen
-                                .mouse_report(code, ElementState::Pressed);
+                                .mouse_report(code, ElementState::Pressed)
+                            {
+                                route.window.screen.mouse.press_lands(
+                                    button,
+                                    crate::mouse::PressTarget::Application,
+                                );
+                            }
 
                             route.window.screen.process_mouse_bindings(
                                 button,
@@ -1698,6 +1699,22 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                         } else {
                             // Load mouse point, treating message bar and padding as the closest square.
                             let display_offset = route.window.screen.display_offset();
+
+                            // The press landed on the grid: held and moved,
+                            // it selects (the right button extends), and its
+                            // release copies. A click on a hint is a click and
+                            // nothing more, so a pointer that drifts a cell
+                            // before the release doesn't turn the link into a
+                            // selection.
+                            if matches!(button, MouseButton::Left | MouseButton::Right)
+                                && !hint_click
+                            {
+                                route
+                                    .window
+                                    .screen
+                                    .mouse
+                                    .press_lands(button, crate::mouse::PressTarget::Grid);
+                            }
 
                             if let MouseButton::Left = button {
                                 let pos =
@@ -1716,6 +1733,11 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                             .process_mouse_bindings(button, &mut self.router.clipboard);
                     }
                     ElementState::Released => {
+                        // Where the press of this button went; the release
+                        // follows it. Taken on every release, so one that
+                        // returns early below leaves nothing for the next.
+                        let press = route.window.screen.mouse.take_press(button);
+
                         // Stop selection auto-scroll on button release.
                         if let MouseButton::Left | MouseButton::Right = button {
                             let scroll_timer_id =
@@ -1726,12 +1748,12 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                         }
 
                         // First, before any early return below: a release
-                        // always ends the press that set the flag.
+                        // always ends its press.
                         if button == MouseButton::Left {
-                            route
-                                .window
-                                .screen
-                                .copy_pending_selection(&mut self.router.clipboard);
+                            route.window.screen.copy_selection_of_press(
+                                press,
+                                &mut self.router.clipboard,
+                            );
                         }
 
                         if button == MouseButton::Left
@@ -1770,25 +1792,23 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                         } else {
                             None
                         };
-                        let hint_click = latched_hint.is_some();
 
-                        if !route.window.screen.modifiers.state().shift_key()
-                            && !hint_click
+                        // The release goes where the press went: to the
+                        // application when the press was sent, whatever the
+                        // modifiers say now. A selection made with Shift held
+                        // is copied even when Shift went up before the
+                        // button, and the application never sees a release
+                        // without its press. A press sent to a program that
+                        // has left mouse mode since gets no release.
+                        if press == crate::mouse::PressTarget::Application
                             && route.window.screen.mouse_mode()
                         {
-                            let code = match button {
-                                MouseButton::Left => 0,
-                                MouseButton::Middle => 1,
-                                MouseButton::Right => 2,
-                                // Can't properly report more than three buttons.
-                                MouseButton::Back
-                                | MouseButton::Forward
-                                | MouseButton::Other(_) => return,
-                            };
-                            route
-                                .window
-                                .screen
-                                .mouse_report(code, ElementState::Released);
+                            if let Some(code) = crate::mouse::report_code(button) {
+                                route
+                                    .window
+                                    .screen
+                                    .mouse_report(code, ElementState::Released);
+                            }
                             return;
                         }
 
@@ -1835,7 +1855,7 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                                     }
                                 }
                             }
-                        } else if matches!(button, MouseButton::Left | MouseButton::Right)
+                        } else if press == crate::mouse::PressTarget::Grid
                             && self.config.copy_on_select.clipboard()
                         {
                             route.window.screen.copy_selection(
@@ -2062,13 +2082,9 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                 let was_on_border = route.window.screen.mouse.on_border;
                 route.window.screen.mouse.on_border = false;
 
-                let lmb_pressed =
-                    route.window.screen.mouse.left_button_state == ElementState::Pressed;
-                let rmb_pressed =
-                    route.window.screen.mouse.right_button_state == ElementState::Pressed;
-
+                // A selection drag near the top or bottom edge scrolls.
                 let has_selection = !route.window.screen.selection_is_empty();
-                if has_selection && (lmb_pressed || rmb_pressed) {
+                if has_selection && route.window.screen.mouse.is_selecting() {
                     // Only start the timer when the mouse enters the scroll
                     // zone. Once running, the tick reads mouse.raw_y each
                     // iteration so it keeps scrolling after CursorMoved
@@ -2116,11 +2132,13 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                     return;
                 }
 
-                // Skip hint/hyperlink highlighting during active selection
-                // drag to avoid unnecessary terminal locks and regex matching.
-                let is_selecting = (lmb_pressed || rmb_pressed)
-                    && (route.window.screen.modifiers.state().shift_key()
-                        || !route.window.screen.mouse_mode());
+                // A held press on the grid is selecting, whatever the
+                // modifiers and the mode say now: the drag goes where the
+                // press went. A press the chrome took or the application was
+                // sent does not select on its way across the grid. Hint and
+                // hyperlink highlighting waits while a selection moves, which
+                // saves terminal locks and regex matching.
+                let is_selecting = route.window.screen.mouse.is_selecting();
 
                 if !is_selecting {
                     let hint_changed = route.window.screen.update_highlighted_hints();
@@ -2142,22 +2160,26 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                     route.window.screen.context_manager.request_render();
                 } else if cell_changed && route.window.screen.has_mouse_motion_and_drag()
                 {
-                    if lmb_pressed {
-                        // A latched hint click hides its press and release
-                        // from the application; a drag report leaking out
-                        // mid-click would arrive with no press around it.
-                        if route.window.screen.mouse.hint_click_latched.is_none() {
-                            route.window.screen.mouse_report(32, ElementState::Pressed);
-                        }
-                    } else if route.window.screen.mouse.middle_button_state
-                        == ElementState::Pressed
-                    {
-                        route.window.screen.mouse_report(33, ElementState::Pressed);
-                    } else if route.window.screen.mouse.right_button_state
-                        == ElementState::Pressed
-                    {
-                        route.window.screen.mouse_report(34, ElementState::Pressed);
-                    } else if route.window.screen.has_mouse_motion() {
+                    // A drag is reported for a held button whose press was
+                    // sent, and for no other: the application never sees a
+                    // drag with no press around it, not from a hint click
+                    // (never sent), nor from a press the chrome took, nor
+                    // after a focus loss released the button while its press
+                    // waits for the release. Motion with no button held is
+                    // reported as plain motion.
+                    let mouse = &route.window.screen.mouse;
+                    let dragging =
+                        [MouseButton::Left, MouseButton::Middle, MouseButton::Right]
+                            .into_iter()
+                            .find(|&button| mouse.is_dragging_for_application(button))
+                            .and_then(crate::mouse::report_code);
+                    let any_held = mouse.any_button_held();
+                    if let Some(code) = dragging {
+                        route
+                            .window
+                            .screen
+                            .mouse_report(32 + code, ElementState::Pressed);
+                    } else if !any_held && route.window.screen.has_mouse_motion() {
                         route.window.screen.mouse_report(35, ElementState::Pressed);
                     }
                 }
@@ -2325,7 +2347,12 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                 }
             }
             WindowEvent::Touch(touch) => {
-                on_touch(route, touch, &mut self.router.clipboard);
+                on_touch(
+                    route,
+                    touch,
+                    &mut self.router.clipboard,
+                    self.config.copy_on_select,
+                );
             }
 
             WindowEvent::Focused(focused) => {
@@ -2338,11 +2365,9 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                 route.window.focus_seen = true;
 
                 // The release of a divider drag never arrives once the
-                // window lost focus, so the drag ends here, button state
-                // included, or the next motion after refocus would read
-                // as a held button.
+                // window lost focus, so the drag ends here; the button state
+                // follows in `on_focus_change` below.
                 if !focused && route.window.screen.context_manager.end_border_drag() {
-                    route.window.screen.mouse.left_button_state = ElementState::Released;
                     route.window.screen.mouse.hint_click_latched = None;
                     route.window.winit_window.set_cursor(CursorIcon::Default);
                 }
