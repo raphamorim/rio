@@ -1617,12 +1617,12 @@ impl<T: EventListener + Clone + std::marker::Send + 'static> ContextManager<T> {
                 cloned_config.working_dir = working_dir;
             }
 
-            let mut dimension = self.current().dimension;
-
-            // If current has splits then shouldn't use that dimension
-            if self.current_grid().len() > 1 {
-                dimension = self.current_grid().grid_dimension();
-            }
+            // The grid's own dimension, not the current panel's: after
+            // the layout pass a panel's width and height are already
+            // inside the window margins, and the new grid takes the
+            // margins off again, which left a gap at the bottom of a
+            // new tab until the next resize.
+            let dimension = self.current_grid().grid_dimension();
 
             match ContextManager::create_context(
                 self.event_proxy.clone(),
@@ -1928,6 +1928,31 @@ pub mod test {
         context_manager.add_context(should_redirect, 0);
         assert_eq!(context_manager.capacity, 5);
         assert_eq!(context_manager.current_index, 2);
+    }
+
+    // A new tab is as tall as the window's content area: the current
+    // panel's dimension is already inside the margins, so building the
+    // next grid from it must not take them off a second time.
+    #[test]
+    fn a_new_tab_fills_the_content_area_inside_the_margins() {
+        let window_id: WindowId = WindowId::from(0);
+        let mut cm =
+            ContextManager::start_with_capacity(5, VoidListener {}, window_id).unwrap();
+        let margin = Margin::new(76.0, 0.0, 20.0, 0.0);
+        let grid = &mut cm.contexts[0];
+        grid.resize(1200.0, 800.0);
+        grid.update_scaled_margin(margin);
+        grid.resize(1200.0, 800.0);
+
+        cm.add_context(false, 0);
+
+        let heights: Vec<f32> = cm
+            .contexts_mut()
+            .iter_mut()
+            .map(|g| g.contexts_mut().values().next().unwrap().layout_rect[3])
+            .collect();
+        assert_eq!(heights[1], heights[0]);
+        assert!(heights[0] > 0.0);
     }
 
     // A new tab or split takes the configured cursor, not the current
