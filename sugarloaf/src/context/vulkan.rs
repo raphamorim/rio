@@ -46,9 +46,8 @@ pub struct VkInstance {
     debug_messenger: Option<DebugMessenger>,
     /// Keeps `libvulkan` loaded until the instance is destroyed.
     entry: Entry,
-    /// `VK_EXT_surface_maintenance1` is enabled on the instance. Present
-    /// fences also need `VK_EXT_swapchain_maintenance1` on the device.
-    surface_maintenance: bool,
+    /// The instance extensions that were enabled.
+    extensions: Vec<&'static CStr>,
 }
 
 /// What an app clones into every window so they share one [`VkInstance`].
@@ -78,8 +77,9 @@ impl SharedInstance {
         &self.get().entry
     }
 
-    fn surface_maintenance(&self) -> bool {
-        self.get().surface_maintenance
+    /// Whether the instance was created with this extension enabled.
+    fn has_extension(&self, name: &CStr) -> bool {
+        self.get().extensions.iter().any(|enabled| *enabled == name)
     }
 }
 
@@ -102,7 +102,7 @@ impl VkInstance {
         let entry =
             unsafe { Entry::load() }.expect("failed to load Vulkan loader (libvulkan)");
         let validation = validation_requested();
-        let (raw, surface_maintenance) = create_instance(&entry, validation);
+        let (raw, extensions) = create_instance(&entry, validation);
         let debug_messenger = validation
             .then(|| create_debug_messenger(&entry, &raw))
             .flatten();
@@ -110,7 +110,7 @@ impl VkInstance {
             raw,
             debug_messenger,
             entry,
-            surface_maintenance,
+            extensions,
         }
     }
 }
@@ -318,19 +318,14 @@ impl VulkanContext {
         let scale = sugarloaf_window.scale;
 
         let instance = shared_instance.get_or_create();
-        let surface_maintenance = instance.surface_maintenance();
         let surface_loader = khr::surface::Instance::new(instance.entry(), &instance);
         let surface = create_surface(instance.entry(), &instance, &sugarloaf_window);
 
         let (physical_device, queue_family_index) =
             pick_physical_device(&instance, &surface_loader, surface);
 
-        let (device, present_fences) = create_device(
-            &instance,
-            physical_device,
-            queue_family_index,
-            surface_maintenance,
-        );
+        let (device, present_fences) =
+            create_device(&instance, physical_device, queue_family_index);
         let queue = unsafe { device.get_device_queue(queue_family_index, 0) };
         let pipeline_cache = create_pipeline_cache(&device);
 
@@ -1304,7 +1299,10 @@ fn save_pipeline_cache(device: &Device, cache: vk::PipelineCache) {
 // Internal helpers (free functions so `new()` stays readable).
 // -------------------------------------------------------------------------
 
-fn create_instance(entry: &Entry, enable_validation: bool) -> (Instance, bool) {
+fn create_instance(
+    entry: &Entry,
+    enable_validation: bool,
+) -> (Instance, Vec<&'static CStr>) {
     let app_name = c"sugarloaf";
     let app_info = vk::ApplicationInfo::default()
         .application_name(app_name)
@@ -1330,24 +1328,26 @@ fn create_instance(entry: &Entry, enable_validation: bool) -> (Instance, bool) {
         advertised(khr::surface::NAME),
         "Vulkan backend: VK_KHR_surface is not available"
     );
-    let mut extensions: Vec<*const c_char> = vec![khr::surface::NAME.as_ptr()];
+    let mut extensions: Vec<&'static CStr> = vec![khr::surface::NAME];
     let platform = [
         khr::xlib_surface::NAME,
         khr::xcb_surface::NAME,
         khr::wayland_surface::NAME,
     ];
-    let platform: Vec<&CStr> = platform.into_iter().filter(|n| advertised(n)).collect();
+    let platform: Vec<&'static CStr> =
+        platform.into_iter().filter(|n| advertised(n)).collect();
     assert!(
         !platform.is_empty(),
         "Vulkan backend: no Xlib, XCB or Wayland surface extension is available"
     );
-    extensions.extend(platform.iter().map(|n| n.as_ptr()));
+    extensions.extend(platform);
 
-    let surface_maintenance = advertised(ash::khr::get_surface_capabilities2::NAME)
-        && advertised(ash::ext::surface_maintenance1::NAME);
-    if surface_maintenance {
-        extensions.push(ash::khr::get_surface_capabilities2::NAME.as_ptr());
-        extensions.push(ash::ext::surface_maintenance1::NAME.as_ptr());
+    // Present fences need both of these on the instance.
+    if advertised(ash::khr::get_surface_capabilities2::NAME)
+        && advertised(ash::ext::surface_maintenance1::NAME)
+    {
+        extensions.push(ash::khr::get_surface_capabilities2::NAME);
+        extensions.push(ash::ext::surface_maintenance1::NAME);
     }
 
     // Validation: append `VK_EXT_debug_utils` so we can install a
@@ -1357,7 +1357,7 @@ fn create_instance(entry: &Entry, enable_validation: bool) -> (Instance, bool) {
     let validation_layer_name = c"VK_LAYER_KHRONOS_validation";
     let layer_ptrs: Vec<*const c_char> = if enable_validation {
         if validation_layer_available(entry, validation_layer_name) {
-            extensions.push(ash::ext::debug_utils::NAME.as_ptr());
+            extensions.push(ash::ext::debug_utils::NAME);
             vec![validation_layer_name.as_ptr()]
         } else {
             log::warn!(
@@ -1371,14 +1371,16 @@ fn create_instance(entry: &Entry, enable_validation: bool) -> (Instance, bool) {
         Vec::new()
     };
 
+    let extension_ptrs: Vec<*const c_char> =
+        extensions.iter().map(|name| name.as_ptr()).collect();
     let create_info = vk::InstanceCreateInfo::default()
         .application_info(&app_info)
-        .enabled_extension_names(&extensions)
+        .enabled_extension_names(&extension_ptrs)
         .enabled_layer_names(&layer_ptrs);
 
     let instance = unsafe { entry.create_instance(&create_info, None) }
         .expect("vkCreateInstance failed — is a Vulkan 1.3 driver installed?");
-    (instance, surface_maintenance)
+    (instance, extensions)
 }
 
 /// True if the user opted into validation via `RIO_VULKAN_VALIDATION=1`.
@@ -1564,17 +1566,16 @@ fn physical_device_name(instance: &Instance, device: vk::PhysicalDevice) -> Stri
 }
 
 fn create_device(
-    instance: &Instance,
+    instance: &SharedInstance,
     physical_device: vk::PhysicalDevice,
     queue_family_index: u32,
-    surface_maintenance: bool,
 ) -> (Device, bool) {
     let queue_priorities = [1.0f32];
     let queue_info = vk::DeviceQueueCreateInfo::default()
         .queue_family_index(queue_family_index)
         .queue_priorities(&queue_priorities);
 
-    let present_fences = surface_maintenance
+    let present_fences = instance.has_extension(ash::ext::surface_maintenance1::NAME)
         && unsafe { instance.enumerate_device_extension_properties(physical_device) }
             .unwrap_or_default()
             .iter()
