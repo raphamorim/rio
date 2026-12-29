@@ -221,6 +221,9 @@ pub struct ContextGridItem<T: EventListener> {
     /// The grid last pushed into the terminal: columns, lines and cell
     /// size, the only things its reflow depends on.
     applied_grid: Option<GridKey>,
+    /// The winsize last sent to the PTY, which also carries the pixel
+    /// size.
+    applied_winsize: Option<rio_backend::event::WindowSize>,
 }
 
 /// What a terminal's reflow depends on.
@@ -243,6 +246,9 @@ impl<T: rio_backend::event::EventListener> ContextGridItem<T> {
         Self {
             applied_rect: [0.0, 0.0, dimension.width, dimension.height],
             applied_grid: Some(grid_key(&dimension)),
+            applied_winsize: Some(crate::renderer::utils::terminal_dimensions(
+                &dimension,
+            )),
             val: context,
             layout_rect: [0.0; 4],
         }
@@ -251,8 +257,9 @@ impl<T: rio_backend::event::EventListener> ContextGridItem<T> {
     /// Push the panel's layout into its terminal and PTY.
     ///
     /// A panel whose rect did not move is left alone. One whose grid
-    /// changed is reflowed and told its new winsize; the winsize is
-    /// built from the grid, so a pixel-only change has nothing to send.
+    /// changed is reflowed. The PTY is told its winsize whenever that
+    /// changes, pixels included, as the programs get the pane's pixel
+    /// size; a pixel-only change leaves the terminal itself alone.
     fn push_layout(&mut self) {
         let moved = self.applied_rect != self.layout_rect;
         self.applied_rect = self.layout_rect;
@@ -274,8 +281,11 @@ impl<T: rio_backend::event::EventListener> ContextGridItem<T> {
                 .terminal
                 .lock()
                 .resize::<ContextDimension>(self.val.dimension);
-            let winsize =
-                crate::renderer::utils::terminal_dimensions(&self.val.dimension);
+        }
+
+        let winsize = crate::renderer::utils::terminal_dimensions(&self.val.dimension);
+        if self.applied_winsize != Some(winsize) {
+            self.applied_winsize = Some(winsize);
             let _ = self.val.messenger.send_resize(winsize);
         }
     }
