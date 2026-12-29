@@ -552,14 +552,8 @@ impl VulkanContext {
     /// surface, the swapchain is rebuilt before the next frame, and the
     /// frame is lost.
     pub fn present_frame(&mut self, frame: VulkanFrame) -> bool {
-        let presented = self.submit_and_present(frame);
-        self.frame_index = (self.frame_index + 1) % FRAMES_IN_FLIGHT;
-        presented
-    }
-
-    fn submit_and_present(&mut self, frame: VulkanFrame) -> bool {
         let sync = &self.frames[frame.slot];
-        unsafe {
+        let presented = unsafe {
             self.shared
                 .end_command_buffer(sync.cmd_buffer)
                 .expect("end_command_buffer");
@@ -629,7 +623,10 @@ impl VulkanContext {
                 }
             }
             presented
-        }
+        };
+
+        self.frame_index = (self.frame_index + 1) % FRAMES_IN_FLIGHT;
+        presented
     }
 
     fn poll_present_fences(&mut self) {
