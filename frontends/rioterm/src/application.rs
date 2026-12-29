@@ -425,6 +425,30 @@ impl Application<'_> {
     }
 }
 
+impl Application<'_> {
+    /// Close a window the user asked to close, and exit with the last one.
+    fn close_window(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window_id: rio_backend::event::WindowId,
+    ) {
+        // macOS and Windows have confirmed natively by now, if configured.
+        if self.config.confirm_before_quit
+            && !cfg!(any(target_os = "macos", target_os = "windows"))
+        {
+            if let Some(route) = self.router.routes.get_mut(&window_id) {
+                route.confirm_quit();
+            }
+            return;
+        }
+
+        self.router.routes.remove(&window_id);
+        if self.router.routes.is_empty() {
+            event_loop.exit();
+        }
+    }
+}
+
 impl ApplicationHandler<EventPayload> for Application<'_> {
     fn resumed(&mut self, _active_event_loop: &ActiveEventLoop) {}
 
@@ -1428,24 +1452,7 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                 // (see `set_confirm_before_quit` plumbing).
                 // Either way, by the time we see `CloseRequested`
                 // the user has already confirmed — just close.
-                if cfg!(any(target_os = "macos", target_os = "windows")) {
-                    self.router.routes.remove(&window_id);
-                    if self.router.routes.is_empty() {
-                        event_loop.exit();
-                    }
-                    return;
-                }
-
-                if self.config.confirm_before_quit {
-                    route.confirm_quit();
-                    return;
-                } else {
-                    self.router.routes.remove(&window_id);
-                }
-
-                if self.router.routes.is_empty() {
-                    event_loop.exit();
-                }
+                self.close_window(event_loop, window_id);
             }
 
             WindowEvent::ModifiersChanged(modifiers) => {
@@ -1606,14 +1613,14 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
 
                             if handled_by_island {
                                 if route.window.screen.take_close_window_request() {
-                                    if self.config.confirm_before_quit {
-                                        route.confirm_close_window();
-                                    } else {
-                                        self.router.routes.remove(&window_id);
-                                        if self.router.routes.is_empty() {
-                                            event_loop.exit();
-                                        }
+                                    // As the window's own close button.
+                                    #[cfg(target_os = "windows")]
+                                    {
+                                        use rio_window::platform::windows::WindowExtWindows;
+                                        route.window.winit_window.request_close();
                                     }
+                                    #[cfg(not(target_os = "windows"))]
+                                    self.close_window(event_loop, window_id);
                                     return;
                                 }
                                 route.request_redraw();
@@ -2477,6 +2484,11 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
 
             WindowEvent::RedrawRequested => {
                 route.begin_render();
+                #[cfg(target_os = "windows")]
+                route
+                    .window
+                    .screen
+                    .sync_titlebar(&route.window.winit_window);
 
                 match route.path {
                     RoutePath::Welcome => {
@@ -2582,12 +2594,6 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
             .values()
             .any(|route| route.quit_requested)
         {
-            event_loop.exit();
-            return;
-        }
-        let open_windows = self.router.routes.len();
-        self.router.routes.retain(|_, route| !route.close_requested);
-        if self.router.routes.is_empty() && open_windows > 0 {
             event_loop.exit();
             return;
         }

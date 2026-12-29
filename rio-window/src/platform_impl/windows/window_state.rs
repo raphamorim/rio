@@ -1,6 +1,7 @@
 use crate::dpi::{PhysicalPosition, PhysicalSize, Size};
 use crate::icon::Icon;
 use crate::keyboard::ModifiersState;
+use crate::platform::windows::UnifiedTitlebar;
 use crate::platform_impl::platform::{event_loop, util, Fullscreen, SelectedCursor};
 use crate::window::{Theme, WindowAttributes};
 use bitflags::bitflags;
@@ -58,6 +59,14 @@ pub(crate) struct WindowState {
     pub dragging: bool,
 
     pub skip_taskbar: bool,
+
+    pub unified_titlebar: Option<UnifiedTitlebar>,
+    /// Physical x where the title bar has nothing of the application's.
+    pub titlebar_drag_start: f64,
+    /// Hit-test code of the title bar button a left press went to.
+    pub titlebar_button_pressed: Option<u32>,
+    /// The pointer is over a title bar button.
+    pub titlebar_button_hover: bool,
 }
 
 #[derive(Clone)]
@@ -125,6 +134,9 @@ bitflags! {
 
         const CLIP_CHILDREN = 1 << 22;
 
+        /// The client area of a decorated window covers its title bar.
+        const MARKER_UNIFIED_TITLEBAR = 1 << 23;
+
         const EXCLUSIVE_FULLSCREEN_OR_MASK = WindowFlags::ALWAYS_ON_TOP.bits();
     }
 }
@@ -178,6 +190,11 @@ impl WindowState {
             dragging: false,
 
             skip_taskbar: false,
+
+            unified_titlebar: attributes.platform_specific.unified_titlebar,
+            titlebar_drag_start: f64::INFINITY,
+            titlebar_button_pressed: None,
+            titlebar_button_hover: false,
         }
     }
 
@@ -252,6 +269,17 @@ impl WindowFlags {
             self |= WindowFlags::EXCLUSIVE_FULLSCREEN_OR_MASK;
         }
         self
+    }
+
+    /// Whether the client area covers the title bar: a window without
+    /// decorations and a fullscreen one have none to cover.
+    pub fn has_unified_titlebar(self) -> bool {
+        self.contains(
+            WindowFlags::MARKER_UNIFIED_TITLEBAR | WindowFlags::MARKER_DECORATIONS,
+        ) && !self.intersects(
+            WindowFlags::MARKER_EXCLUSIVE_FULLSCREEN
+                | WindowFlags::MARKER_BORDERLESS_FULLSCREEN,
+        )
     }
 
     pub fn to_window_styles(self) -> (WINDOW_STYLE, WINDOW_EX_STYLE) {
@@ -448,6 +476,7 @@ impl WindowFlags {
     }
 
     pub fn adjust_rect(self, hwnd: HWND, mut rect: RECT) -> Result<RECT, io::Error> {
+        let client_top = rect.top;
         unsafe {
             let mut style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
             let style_ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
@@ -476,6 +505,10 @@ impl WindowFlags {
                     AdjustWindowRectEx(&mut rect, style, b_menu.into(), style_ex)
                 }
             })?;
+            // Matches `WM_NCCALCSIZE`: there is no frame above the client area.
+            if self.has_unified_titlebar() {
+                rect.top = client_top;
+            }
             Ok(rect)
         }
     }

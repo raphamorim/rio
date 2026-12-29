@@ -113,6 +113,11 @@ pub struct Screen<'screen> {
     /// The close button of a lone tab was pressed: the window should close.
     /// The application owns the windows, so it takes this after the click.
     close_window_requested: bool,
+    /// Physical size of the window icon on the strip, if it is drawn.
+    #[cfg(target_os = "windows")]
+    titlebar_icon_size: Option<u32>,
+    /// The pointer is in the window, so where it last was still means hover.
+    pointer_inside: bool,
     pub grids: rustc_hash::FxHashMap<usize, rio_backend::sugarloaf::grid::GridRenderer>,
     pub grid_rasterizer: rio_grid::GridGlyphRasterizer,
 }
@@ -383,6 +388,9 @@ impl Screen<'_> {
             last_close_press: None,
             last_new_tab_press: None,
             close_window_requested: false,
+            #[cfg(target_os = "windows")]
+            titlebar_icon_size: None,
+            pointer_inside: false,
             grids: rustc_hash::FxHashMap::default(),
             grid_rasterizer: rio_grid::GridGlyphRasterizer::new(),
         })
@@ -2873,19 +2881,133 @@ impl Screen<'_> {
 
     #[inline]
     fn island_tab_layout(&self, num_tabs: usize) -> TabStripLayout {
-        let max_tab_width = self
+        let (max_tab_width, left_margin, reserved_right) = self
             .renderer
             .island
             .as_ref()
-            .map(|island| island.max_tab_width)
-            .unwrap_or_else(rio_backend::config::navigation::default_max_tab_width);
+            .map(|island| {
+                (
+                    island.max_tab_width,
+                    island.left_margin(),
+                    island.reserved_right(),
+                )
+            })
+            .unwrap_or_else(|| {
+                (
+                    rio_backend::config::navigation::default_max_tab_width(),
+                    0.0,
+                    0.0,
+                )
+            });
         island::tab_strip_layout(
             self.sugarloaf.window_size().width,
             self.sugarloaf.scale_factor(),
             num_tabs,
             max_tab_width,
-            self.renderer.navigation.new_tab_button,
+            left_margin,
+            reserved_right,
         )
+    }
+
+    /// Agree with `window` on whether the strip is its title bar, and tell it
+    /// which part of the strip is free of tabs.
+    #[cfg(target_os = "windows")]
+    pub fn sync_titlebar(&mut self, window: &rio_window::window::Window) {
+        use rio_window::platform::windows::WindowExtWindows;
+
+        let Some(island) = self.renderer.island.as_mut() else {
+            return;
+        };
+        island.window_buttons = window.has_unified_titlebar();
+        island.window_maximized = window.is_maximized();
+        let is_titlebar = island.window_buttons;
+        self.sync_titlebar_icon(is_titlebar);
+        if !is_titlebar {
+            return;
+        }
+
+        let num_tabs = self.context_manager.len();
+        // A lone title spans the strip, so all of it has to drag the window.
+        let drag_start = if self.lone_title(num_tabs) {
+            0.0
+        } else {
+            let layout = self.island_tab_layout(num_tabs);
+            layout.left_margin
+                + layout.tabs_width
+                + self
+                    .renderer
+                    .island
+                    .as_ref()
+                    .map_or(0.0, |island| island.new_tab_slot_width())
+        };
+        window
+            .set_titlebar_drag_start((drag_start * self.sugarloaf.scale_factor()) as f64);
+    }
+
+    /// Put the window icon on the strip, or take it off.
+    #[cfg(target_os = "windows")]
+    fn sync_titlebar_icon(&mut self, show: bool) {
+        use rio_backend::sugarloaf::{
+            ColorType, GraphicData, GraphicDataEntry, GraphicId, GraphicOverlay,
+        };
+
+        // Out of the range of the ids of panels and of their images.
+        const PANEL_ID: usize = usize::MAX;
+        const IMAGE_ID: u64 = u64::MAX;
+
+        let scale = self.sugarloaf.scale_factor();
+        let size = show.then(|| (island::WINDOW_ICON_SIZE * scale).round() as u32);
+        if self.titlebar_icon_size == size {
+            return;
+        }
+        self.titlebar_icon_size = size;
+        self.sugarloaf.clear_image_overlays_for(PANEL_ID);
+        let Some(size) = size else {
+            self.sugarloaf.remove_image(IMAGE_ID);
+            return;
+        };
+
+        // Scaled here to the exact size: the largest icon in the file would
+        // alias if the GPU did it.
+        let pixels = match image_rs::load_from_memory(crate::router::window::LOGO_ICON) {
+            Ok(icon) => image_rs::imageops::resize(
+                &icon.to_rgba8(),
+                size,
+                size,
+                image_rs::imageops::FilterType::Lanczos3,
+            ),
+            Err(error) => {
+                log::warn!("window icon not drawn: {error}");
+                return;
+            }
+        };
+        self.sugarloaf.image_data.insert(
+            IMAGE_ID,
+            GraphicDataEntry::from_graphic_data(GraphicData {
+                id: GraphicId(IMAGE_ID),
+                width: size as usize,
+                height: size as usize,
+                color_type: ColorType::Rgba,
+                pixels: pixels.into_raw(),
+                is_opaque: false,
+                resize: None,
+                display_width: None,
+                display_height: None,
+                transmit_time: std::time::Instant::now(),
+            }),
+        );
+        self.sugarloaf.push_image_overlay(
+            PANEL_ID,
+            GraphicOverlay {
+                image_id: IMAGE_ID,
+                x: (island::WINDOW_ICON_X * scale).round(),
+                y: ((ISLAND_HEIGHT - island::WINDOW_ICON_SIZE) / 2.0 * scale).round(),
+                width: size as f32,
+                height: size as f32,
+                z_index: 0,
+                source_rect: GraphicOverlay::FULL_SOURCE_RECT,
+            },
+        );
     }
 
     /// Whether a lone tab is drawn as a centred title instead of a tab.
@@ -2945,10 +3067,15 @@ impl Screen<'_> {
         })
     }
 
-    fn apply_strip_hover(&mut self, close: bool, new_tab: bool) -> bool {
+    /// `x` is the pointer over the strip, in logical pixels.
+    fn apply_strip_hover(&mut self, close: bool, new_tab: bool, x: Option<f32>) -> bool {
+        let strip_width =
+            self.sugarloaf.window_size().width / self.sugarloaf.scale_factor();
         let changed = self.renderer.island.as_mut().is_some_and(|island| {
-            // `|`, not `||`: both have to be updated.
-            island.set_close_hover(close) | island.set_new_tab_hover(new_tab)
+            // `|`, not `||`: all have to be updated.
+            island.set_close_hover(close)
+                | island.set_new_tab_hover(new_tab)
+                | island.set_window_button_hover(strip_width, x)
         });
         if changed {
             self.mark_dirty();
@@ -2957,13 +3084,18 @@ impl Screen<'_> {
     }
 
     pub fn update_strip_button_hover(&mut self, mouse_x: f64, mouse_y: f64) -> bool {
+        self.pointer_inside = true;
+        self.refresh_strip_button_hover(mouse_x, mouse_y)
+    }
+
+    fn refresh_strip_button_hover(&mut self, mouse_x: f64, mouse_y: f64) -> bool {
         let num_tabs = self.context_manager.len();
         let scale_factor = self.sugarloaf.scale_factor();
 
         if !self.renderer.navigation.island_visible(num_tabs)
             || mouse_y > (ISLAND_HEIGHT * scale_factor) as f64
         {
-            return self.apply_strip_hover(false, false);
+            return self.apply_strip_hover(false, false, None);
         }
 
         let layout = self.island_tab_layout(num_tabs);
@@ -2977,12 +3109,13 @@ impl Screen<'_> {
         let new_tab = self.renderer.navigation.new_tab_button
             && island::new_tab_button_hit(&layout, x_unscaled);
 
-        self.apply_strip_hover(close, new_tab)
+        self.apply_strip_hover(close, new_tab, Some(x_unscaled))
     }
 
     #[inline]
     pub fn clear_strip_button_hover(&mut self) -> bool {
-        self.apply_strip_hover(false, false)
+        self.pointer_inside = false;
+        self.apply_strip_hover(false, false, None)
     }
 
     pub fn handle_island_click(
@@ -3897,6 +4030,15 @@ impl Screen<'_> {
             &mut self.sugarloaf,
             &self.context_manager.current().dimension,
         );
+        if let Some(island) = &self.renderer.island {
+            let strip_width =
+                self.sugarloaf.window_size().width / self.sugarloaf.scale_factor();
+            island.render_window_buttons(
+                &mut self.sugarloaf,
+                strip_width,
+                [0.0, 0.0, 0.0, 1.0],
+            );
+        }
         self.sugarloaf.render();
     }
 
@@ -4012,7 +4154,9 @@ impl Screen<'_> {
     }
 
     pub(crate) fn render(&mut self) -> Option<crate::context::renderable::WindowUpdate> {
-        self.update_strip_button_hover(self.mouse.x, self.mouse.y);
+        if self.pointer_inside {
+            self.refresh_strip_button_hover(self.mouse.x, self.mouse.y);
+        }
         if self.renderer.is_window_focused {
             self.context_manager.clear_current_bell();
         }

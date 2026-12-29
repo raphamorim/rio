@@ -637,6 +637,9 @@ impl Config {
             if let Some(macos_unified) = window_overwrite.macos_use_unified_titlebar {
                 self.window.macos_use_unified_titlebar = macos_unified;
             }
+            if let Some(windows_unified) = window_overwrite.windows_use_unified_titlebar {
+                self.window.windows_use_unified_titlebar = windows_unified;
+            }
             if let Some(macos_shadow) = window_overwrite.macos_use_shadow {
                 self.window.macos_use_shadow = macos_shadow;
             }

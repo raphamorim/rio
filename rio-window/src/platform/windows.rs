@@ -251,6 +251,21 @@ impl<T> EventLoopBuilderExtWindows for EventLoopBuilder<T> {
     }
 }
 
+/// A title bar the application draws in its client area, in logical pixels.
+///
+/// The window keeps its frame: resize borders, shadow and snapping. The
+/// application draws minimize, maximize and close, in that order, against the
+/// top right corner; the system handles the clicks on them and shows the snap
+/// layouts over maximize. Pointer moves over them arrive as `CursorMoved`.
+/// `icon_width` is the space at the left end where the application draws its
+/// icon, which opens the window menu.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UnifiedTitlebar {
+    pub height: f64,
+    pub button_width: f64,
+    pub icon_width: f64,
+}
+
 /// Additional methods on `Window` that are specific to Windows.
 pub trait WindowExtWindows {
     /// Sets the background color of the title bar using RGBA values (0.0-1.0 range).
@@ -284,6 +299,23 @@ pub trait WindowExtWindows {
     ///
     /// Enabling the shadow causes a thin 1px line to appear on the top of the window.
     fn set_undecorated_shadow(&self, shadow: bool);
+
+    /// Extends the client area over the title bar of a decorated window, or
+    /// gives the title bar back with `None`. See [`UnifiedTitlebar`].
+    fn set_unified_titlebar(&self, titlebar: Option<UnifiedTitlebar>);
+
+    /// Where the free part of a unified title bar starts, in physical pixels
+    /// from the left. From there to the buttons the system handles the pointer
+    /// as on any title bar: dragging, double-click and the window menu.
+    fn set_titlebar_drag_start(&self, x: f64);
+
+    /// Whether the client area covers the title bar right now: asked for, on a
+    /// window that is decorated and not fullscreen.
+    fn has_unified_titlebar(&self) -> bool;
+
+    /// Closes the window as its close button would: the application gets
+    /// `CloseRequested`, after the confirmation if one is set.
+    fn request_close(&self);
 
     /// Sets system-drawn backdrop type.
     ///
@@ -400,6 +432,26 @@ impl WindowExtWindows for Window {
     #[inline]
     fn set_undecorated_shadow(&self, shadow: bool) {
         self.window.set_undecorated_shadow(shadow)
+    }
+
+    #[inline]
+    fn set_unified_titlebar(&self, titlebar: Option<UnifiedTitlebar>) {
+        self.window.set_unified_titlebar(titlebar)
+    }
+
+    #[inline]
+    fn set_titlebar_drag_start(&self, x: f64) {
+        self.window.set_titlebar_drag_start(x)
+    }
+
+    #[inline]
+    fn has_unified_titlebar(&self) -> bool {
+        self.window.has_unified_titlebar()
+    }
+
+    #[inline]
+    fn request_close(&self) {
+        self.window.request_close()
     }
 
     #[inline]
@@ -537,6 +589,9 @@ pub trait WindowAttributesExtWindows {
     /// Enabling the shadow causes a thin 1px line to appear on the top of the window.
     fn with_undecorated_shadow(self, shadow: bool) -> Self;
 
+    /// See [`WindowExtWindows::set_unified_titlebar`].
+    fn with_unified_titlebar(self, titlebar: Option<UnifiedTitlebar>) -> Self;
+
     /// Sets system-drawn backdrop type.
     ///
     /// Requires Windows 11 build 22523+.
@@ -617,6 +672,12 @@ impl WindowAttributesExtWindows for WindowAttributes {
     #[inline]
     fn with_undecorated_shadow(mut self, shadow: bool) -> Self {
         self.platform_specific.decoration_shadow = shadow;
+        self
+    }
+
+    #[inline]
+    fn with_unified_titlebar(mut self, titlebar: Option<UnifiedTitlebar>) -> Self {
+        self.platform_specific.unified_titlebar = titlebar;
         self
     }
 

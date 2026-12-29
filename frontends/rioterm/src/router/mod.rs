@@ -1,5 +1,5 @@
 pub mod routes;
-mod window;
+pub mod window;
 use crate::event::EventProxy;
 use crate::router::window::{
     configure_window, create_window_builder, DEFAULT_MINIMUM_WINDOW_HEIGHT,
@@ -60,10 +60,6 @@ pub struct Route<'a> {
     /// answers with an event loop exit so `exiting` drops every route
     /// (hanging up each PTY child) before the process exits.
     pub quit_requested: bool,
-    /// Like `quit_requested`, but only this window closes.
-    pub close_requested: bool,
-    /// The open quit prompt was raised to close this window, not to quit.
-    confirm_closes_window: bool,
 }
 
 impl Route<'_> {
@@ -79,8 +75,6 @@ impl Route<'_> {
             path,
             window,
             quit_requested: false,
-            close_requested: false,
-            confirm_closes_window: false,
         }
     }
 }
@@ -183,16 +177,8 @@ impl Route<'_> {
 
     #[inline]
     pub fn confirm_quit(&mut self) {
-        self.confirm_closes_window = false;
         self.window.screen.renderer.confirm_quit.set_active(true);
         self.request_overlay_redraw();
-    }
-
-    /// The quit prompt, but confirming closes this window only.
-    #[inline]
-    pub fn confirm_close_window(&mut self) {
-        self.confirm_quit();
-        self.confirm_closes_window = true;
     }
 
     /// The modal overlay currently owning keyboard/IME input, in
@@ -463,11 +449,7 @@ impl Route<'_> {
                             self.request_overlay_redraw();
                         }
                         Key::Character(c) if c.as_str() == "y" || c.as_str() == "Y" => {
-                            if self.confirm_closes_window {
-                                self.close_requested = true;
-                            } else {
-                                self.quit();
-                            }
+                            self.quit();
                             return true;
                         }
                         _ => {}
@@ -731,8 +713,6 @@ impl Router<'_> {
             path: RoutePath::Terminal,
             assistant: Assistant::new(),
             quit_requested: false,
-            close_requested: false,
-            confirm_closes_window: false,
         };
 
         if let Some(err) = &self.propagated_report {
@@ -772,8 +752,6 @@ impl Router<'_> {
                 path: RoutePath::Terminal,
                 assistant: Assistant::new(),
                 quit_requested: false,
-                close_requested: false,
-                confirm_closes_window: false,
             },
         );
         self.quake_window_id = Some(id);
@@ -808,8 +786,6 @@ impl Router<'_> {
                 path: RoutePath::Terminal,
                 assistant: Assistant::new(),
                 quit_requested: false,
-                close_requested: false,
-                confirm_closes_window: false,
             },
         );
     }
