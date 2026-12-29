@@ -307,6 +307,11 @@ impl Window {
     }
 
     #[inline]
+    pub fn cancel_present_notify(&self) {
+        self.window_state.lock().unwrap().frame_callback_reset();
+    }
+
+    #[inline]
     pub fn pre_present_notify(&self) {
         self.window_state.lock().unwrap().request_frame_callback();
     }

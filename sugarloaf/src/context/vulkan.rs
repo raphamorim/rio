@@ -531,7 +531,11 @@ impl VulkanContext {
     }
 
     /// End the command buffer, submit, present, advance frame index.
-    pub fn present_frame(&mut self, frame: VulkanFrame) {
+    /// Submits the frame and presents it. `false` when the present
+    /// failed (the swapchain is out of date): nothing was committed to the
+    /// surface, the swapchain is rebuilt before the next frame, and the
+    /// frame is lost.
+    pub fn present_frame(&mut self, frame: VulkanFrame) -> bool {
         let sync = &self.frames[frame.slot];
         unsafe {
             self.shared
@@ -574,7 +578,7 @@ impl VulkanContext {
             if fence.is_some() {
                 present_info = present_info.push_next(&mut fence_info);
             }
-            match self
+            let presented = match self
                 .swapchain_loader
                 .queue_present(self.queue, &present_info)
             {
@@ -582,19 +586,30 @@ impl VulkanContext {
                     if suboptimal {
                         self.needs_recreate = true;
                     }
+                    true
                 }
                 Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
                     self.needs_recreate = true;
+                    false
                 }
                 Err(e) => panic!("queue_present failed: {e:?}"),
-            }
+            };
             if let Some(fence) = fence {
-                self.presenting.push((self.swapchain, fence));
+                if presented {
+                    self.presenting.push((self.swapchain, fence));
+                } else {
+                    // A failed present never signals its fence, and
+                    // nothing is left to wait for: the fence goes back to
+                    // the pool, unsignaled, rather than holding the old
+                    // swapchain alive.
+                    self.shared.reset_fences(&[fence]).expect("reset_fences");
+                    self.spare_fences.push(fence);
+                }
             }
+            self.frame_index = (self.frame_index + 1) % FRAMES_IN_FLIGHT;
+            self.frames_submitted += 1;
+            presented
         }
-
-        self.frame_index = (self.frame_index + 1) % FRAMES_IN_FLIGHT;
-        self.frames_submitted += 1;
     }
 
     fn poll_present_fences(&mut self) {

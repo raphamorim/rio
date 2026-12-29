@@ -208,6 +208,9 @@ impl Window {
     }
 
     #[inline]
+    pub fn cancel_present_notify(&self) {}
+
+    #[inline]
     pub fn pre_present_notify(&self) {}
 
     #[inline]
