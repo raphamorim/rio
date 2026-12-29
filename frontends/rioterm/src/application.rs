@@ -2482,7 +2482,7 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                 // by then, ask for one.
                 if let Some(wait) = route.window.screen.ctx_mut().flush_winsizes() {
                     let route_id = route.window.screen.ctx().current_route();
-                    let timer_id = TimerId::new(Topic::ScheduledRenderRoute, route_id);
+                    let timer_id = TimerId::new(Topic::Winsize, route_id);
                     if !self.scheduler.scheduled(timer_id) {
                         let event = EventPayload::new(
                             RioEventType::Rio(RioEvent::RenderRoute(route_id)),
