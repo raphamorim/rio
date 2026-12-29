@@ -46,8 +46,6 @@ pub struct VkInstance {
     debug_messenger: Option<DebugMessenger>,
     /// Keeps `libvulkan` loaded until the instance is destroyed.
     entry: Entry,
-    /// The instance extensions that were enabled.
-    extensions: Vec<&'static CStr>,
 }
 
 /// What an app clones into every window so they share one [`VkInstance`].
@@ -76,11 +74,6 @@ impl SharedInstance {
     pub fn entry(&self) -> &Entry {
         &self.get().entry
     }
-
-    /// Whether the instance was created with this extension enabled.
-    fn has_extension(&self, name: &CStr) -> bool {
-        self.get().extensions.iter().any(|enabled| *enabled == name)
-    }
 }
 
 impl std::ops::Deref for SharedInstance {
@@ -102,7 +95,7 @@ impl VkInstance {
         let entry =
             unsafe { Entry::load() }.expect("failed to load Vulkan loader (libvulkan)");
         let validation = validation_requested();
-        let (raw, extensions) = create_instance(&entry, validation);
+        let raw = create_instance(&entry, validation);
         let debug_messenger = validation
             .then(|| create_debug_messenger(&entry, &raw))
             .flatten();
@@ -110,7 +103,6 @@ impl VkInstance {
             raw,
             debug_messenger,
             entry,
-            extensions,
         }
     }
 }
@@ -194,14 +186,6 @@ impl std::ops::Deref for VkShared {
 /// swapchain image's worth of memory.
 pub const FRAMES_IN_FLIGHT: usize = 3;
 
-/// A swapchain replaced by a resize. Its image views go once the last
-/// frame submitted to it has finished, and the swapchain once the
-/// presentation engine is done with it (its present fences).
-struct RetiredSwapchain {
-    swapchain: vk::SwapchainKHR,
-    views: Vec<vk::ImageView>,
-}
-
 /// One set of synchronisation objects + a command pool & pre-allocated
 /// primary buffer, reused each time the same slot comes around. The
 /// `in_flight` fence is signalled by the submit that uses this slot so
@@ -212,9 +196,6 @@ struct FrameSync {
     in_flight: vk::Fence,
     cmd_pool: vk::CommandPool,
     cmd_buffer: vk::CommandBuffer,
-    /// Swapchains retired while this was the last submitted frame; they
-    /// move to `VulkanContext::retired` once its fence is waited on.
-    retired: Vec<RetiredSwapchain>,
 }
 
 pub struct VulkanContext {
@@ -232,10 +213,6 @@ pub struct VulkanContext {
     // Per-frame state.
     frame_index: usize,
     frames: [FrameSync; FRAMES_IN_FLIGHT],
-    retired: Vec<RetiredSwapchain>,
-    present_fences: bool,
-    presenting: Vec<(vk::SwapchainKHR, vk::Fence)>,
-    spare_fences: Vec<vk::Fence>,
 
     // Swapchain state. Rebuilt by `resize()`.
     swapchain_extent: vk::Extent2D,
@@ -324,8 +301,7 @@ impl VulkanContext {
         let (physical_device, queue_family_index) =
             pick_physical_device(&instance, &surface_loader, surface);
 
-        let (device, present_fences) =
-            create_device(&instance, physical_device, queue_family_index);
+        let device = create_device(&instance, physical_device, queue_family_index);
         let queue = unsafe { device.get_device_queue(queue_family_index, 0) };
         let pipeline_cache = create_pipeline_cache(&device);
 
@@ -383,10 +359,6 @@ impl VulkanContext {
             needs_recreate: false,
             frame_index: 0,
             frames,
-            retired: Vec::new(),
-            present_fences,
-            presenting: Vec::new(),
-            spare_fences: Vec::new(),
             swapchain_extent,
             swapchain_color_space,
             swapchain_format,
@@ -425,10 +397,21 @@ impl VulkanContext {
     }
 
     fn recreate_swapchain(&mut self, width: u32, height: u32) {
-        let old = self.swapchain;
-        let old_views = std::mem::take(&mut self.swapchain_views);
+        // The spec requires no resources tied to the old swapchain be
+        // in use. Easiest safe path: wait for the device to go idle.
+        // This is a resize, not a per-frame operation, so the stall is
+        // acceptable (wgpu does the same thing).
+        unsafe {
+            let _ = self.shared.device_wait_idle();
+        }
+
+        for &view in &self.swapchain_views {
+            unsafe { self.shared.destroy_image_view(view, None) };
+        }
+        self.swapchain_views.clear();
         self.swapchain_images.clear();
 
+        let old = self.swapchain;
         let (swapchain, format, color_space, extent, images, views) = create_swapchain(
             &self.shared.raw,
             &self.surface_loader,
@@ -440,21 +423,7 @@ impl VulkanContext {
             old,
         );
 
-        let retired = RetiredSwapchain {
-            swapchain: old,
-            views: old_views,
-        };
-        if self.present_fences {
-            // The last submitted frame is the last to use its images.
-            let last = (self.frame_index + FRAMES_IN_FLIGHT - 1) % FRAMES_IN_FLIGHT;
-            self.frames[last].retired.push(retired);
-        } else {
-            self.retired.push(retired);
-            unsafe {
-                let _ = self.shared.device_wait_idle();
-            }
-            self.destroy_retired(true);
-        }
+        unsafe { self.swapchain_loader.destroy_swapchain(old, None) };
 
         self.swapchain = swapchain;
         self.swapchain_format = format;
@@ -480,18 +449,13 @@ impl VulkanContext {
         }
 
         let slot = self.frame_index;
+        let sync = &self.frames[slot];
 
         unsafe {
             self.shared
-                .wait_for_fences(&[self.frames[slot].in_flight], true, u64::MAX)
+                .wait_for_fences(&[sync.in_flight], true, u64::MAX)
                 .expect("wait_for_fences");
         }
-        // Nothing draws to the swapchains retired behind this slot's
-        // frame any more; only their presents are left to wait for.
-        self.retired.append(&mut self.frames[slot].retired);
-        self.poll_present_fences();
-        self.destroy_retired(false);
-        let sync = &self.frames[slot];
 
         let (image_index, suboptimal) = unsafe {
             match self.swapchain_loader.acquire_next_image(
@@ -545,7 +509,6 @@ impl VulkanContext {
         })
     }
 
-    /// End the command buffer, submit, present, advance frame index.
     /// Submits the frame and presents it. `false` when the present
     /// failed (the swapchain is out of date): nothing was committed to the
     /// surface, the swapchain is rebuilt before the next frame, and the
@@ -572,28 +535,11 @@ impl VulkanContext {
 
             let swapchains = [self.swapchain];
             let image_indices = [frame.image_index];
-            let mut present_info = vk::PresentInfoKHR::default()
+            let present_info = vk::PresentInfoKHR::default()
                 .wait_semaphores(&signal_semaphores)
                 .swapchains(&swapchains)
                 .image_indices(&image_indices);
-            let fence = if self.present_fences {
-                Some(match self.spare_fences.pop() {
-                    Some(fence) => fence,
-                    None => self
-                        .shared
-                        .create_fence(&vk::FenceCreateInfo::default(), None)
-                        .expect("create_fence"),
-                })
-            } else {
-                None
-            };
-            let fences = [fence.unwrap_or_default()];
-            let mut fence_info =
-                vk::SwapchainPresentFenceInfoEXT::default().fences(&fences);
-            if fence.is_some() {
-                present_info = present_info.push_next(&mut fence_info);
-            }
-            let presented = match self
+            match self
                 .swapchain_loader
                 .queue_present(self.queue, &present_info)
             {
@@ -608,58 +554,11 @@ impl VulkanContext {
                     false
                 }
                 Err(e) => panic!("queue_present failed: {e:?}"),
-            };
-            if let Some(fence) = fence {
-                if presented {
-                    self.presenting.push((self.swapchain, fence));
-                } else {
-                    // A failed present never signals its fence, and
-                    // nothing is left to wait for: the fence goes back to
-                    // the pool, unsignaled, rather than holding the old
-                    // swapchain alive.
-                    self.shared.reset_fences(&[fence]).expect("reset_fences");
-                    self.spare_fences.push(fence);
-                }
             }
-            presented
         };
 
         self.frame_index = (self.frame_index + 1) % FRAMES_IN_FLIGHT;
         presented
-    }
-
-    fn poll_present_fences(&mut self) {
-        let shared = &self.shared;
-        let spare = &mut self.spare_fences;
-        self.presenting.retain(|&(_, fence)| {
-            if !unsafe { shared.get_fence_status(fence) }.unwrap_or(false) {
-                return true;
-            }
-            unsafe { shared.reset_fences(&[fence]) }.expect("reset_fences");
-            spare.push(fence);
-            false
-        });
-    }
-
-    fn destroy_retired(&mut self, all: bool) {
-        if self.retired.is_empty() {
-            return;
-        }
-        let shared = &self.shared;
-        let loader = &self.swapchain_loader;
-        let presenting = &self.presenting;
-        self.retired.retain(|retired| {
-            if !all && presenting.iter().any(|(sc, _)| *sc == retired.swapchain) {
-                return true;
-            }
-            unsafe {
-                for &view in &retired.views {
-                    shared.destroy_image_view(view, None);
-                }
-                loader.destroy_swapchain(retired.swapchain, None);
-            }
-            false
-        });
     }
 
     /// Expose the underlying device so the renderer can record commands.
@@ -1189,18 +1088,6 @@ impl Drop for VulkanContext {
             // `vkDestroyDevice` itself happens later, when the last
             // `Arc<VkShared>` clone drops — see `VkShared::drop`.
             let _ = self.shared.device_wait_idle();
-            let fences: Vec<vk::Fence> =
-                self.presenting.iter().map(|&(_, fence)| fence).collect();
-            if !fences.is_empty() {
-                let _ = self.shared.wait_for_fences(&fences, true, 1_000_000_000);
-            }
-            for fence in fences.into_iter().chain(self.spare_fences.drain(..)) {
-                self.shared.destroy_fence(fence, None);
-            }
-            self.presenting.clear();
-            for frame in &mut self.frames {
-                self.retired.append(&mut frame.retired);
-            }
 
             // Best-effort: serialize the pipeline cache to disk
             // before destroying it. Failure (no XDG_CACHE_HOME, no
@@ -1216,7 +1103,6 @@ impl Drop for VulkanContext {
                 self.shared.destroy_command_pool(frame.cmd_pool, None);
             }
 
-            self.destroy_retired(true);
             for &view in &self.swapchain_views {
                 self.shared.destroy_image_view(view, None);
             }
@@ -1299,10 +1185,7 @@ fn save_pipeline_cache(device: &Device, cache: vk::PipelineCache) {
 // Internal helpers (free functions so `new()` stays readable).
 // -------------------------------------------------------------------------
 
-fn create_instance(
-    entry: &Entry,
-    enable_validation: bool,
-) -> (Instance, Vec<&'static CStr>) {
+fn create_instance(entry: &Entry, enable_validation: bool) -> Instance {
     let app_name = c"sugarloaf";
     let app_info = vk::ApplicationInfo::default()
         .application_name(app_name)
@@ -1328,27 +1211,18 @@ fn create_instance(
         advertised(khr::surface::NAME),
         "Vulkan backend: VK_KHR_surface is not available"
     );
-    let mut extensions: Vec<&'static CStr> = vec![khr::surface::NAME];
+    let mut extensions: Vec<*const c_char> = vec![khr::surface::NAME.as_ptr()];
     let platform = [
         khr::xlib_surface::NAME,
         khr::xcb_surface::NAME,
         khr::wayland_surface::NAME,
     ];
-    let platform: Vec<&'static CStr> =
-        platform.into_iter().filter(|n| advertised(n)).collect();
+    let platform: Vec<&CStr> = platform.into_iter().filter(|n| advertised(n)).collect();
     assert!(
         !platform.is_empty(),
         "Vulkan backend: no Xlib, XCB or Wayland surface extension is available"
     );
-    extensions.extend(platform);
-
-    // Present fences need both of these on the instance.
-    if advertised(ash::khr::get_surface_capabilities2::NAME)
-        && advertised(ash::ext::surface_maintenance1::NAME)
-    {
-        extensions.push(ash::khr::get_surface_capabilities2::NAME);
-        extensions.push(ash::ext::surface_maintenance1::NAME);
-    }
+    extensions.extend(platform.iter().map(|n| n.as_ptr()));
 
     // Validation: append `VK_EXT_debug_utils` so we can install a
     // messenger callback after instance creation. The layer
@@ -1357,7 +1231,7 @@ fn create_instance(
     let validation_layer_name = c"VK_LAYER_KHRONOS_validation";
     let layer_ptrs: Vec<*const c_char> = if enable_validation {
         if validation_layer_available(entry, validation_layer_name) {
-            extensions.push(ash::ext::debug_utils::NAME);
+            extensions.push(ash::ext::debug_utils::NAME.as_ptr());
             vec![validation_layer_name.as_ptr()]
         } else {
             log::warn!(
@@ -1371,16 +1245,13 @@ fn create_instance(
         Vec::new()
     };
 
-    let extension_ptrs: Vec<*const c_char> =
-        extensions.iter().map(|name| name.as_ptr()).collect();
     let create_info = vk::InstanceCreateInfo::default()
         .application_info(&app_info)
-        .enabled_extension_names(&extension_ptrs)
+        .enabled_extension_names(&extensions)
         .enabled_layer_names(&layer_ptrs);
 
-    let instance = unsafe { entry.create_instance(&create_info, None) }
-        .expect("vkCreateInstance failed — is a Vulkan 1.3 driver installed?");
-    (instance, extensions)
+    unsafe { entry.create_instance(&create_info, None) }
+        .expect("vkCreateInstance failed — is a Vulkan 1.3 driver installed?")
 }
 
 /// True if the user opted into validation via `RIO_VULKAN_VALIDATION=1`.
@@ -1566,38 +1437,16 @@ fn physical_device_name(instance: &Instance, device: vk::PhysicalDevice) -> Stri
 }
 
 fn create_device(
-    instance: &SharedInstance,
+    instance: &Instance,
     physical_device: vk::PhysicalDevice,
     queue_family_index: u32,
-) -> (Device, bool) {
+) -> Device {
     let queue_priorities = [1.0f32];
     let queue_info = vk::DeviceQueueCreateInfo::default()
         .queue_family_index(queue_family_index)
         .queue_priorities(&queue_priorities);
 
-    let present_fences = instance.has_extension(ash::ext::surface_maintenance1::NAME)
-        && unsafe { instance.enumerate_device_extension_properties(physical_device) }
-            .unwrap_or_default()
-            .iter()
-            .any(|ext| {
-                ext.extension_name_as_c_str()
-                    == Ok(ash::ext::swapchain_maintenance1::NAME)
-            })
-        && {
-            let mut maintenance =
-                vk::PhysicalDeviceSwapchainMaintenance1FeaturesEXT::default();
-            let mut features =
-                vk::PhysicalDeviceFeatures2::default().push_next(&mut maintenance);
-            unsafe {
-                instance.get_physical_device_features2(physical_device, &mut features)
-            };
-            maintenance.swapchain_maintenance1 == vk::TRUE
-        };
-
-    let mut device_extensions = vec![khr::swapchain::NAME.as_ptr()];
-    if present_fences {
-        device_extensions.push(ash::ext::swapchain_maintenance1::NAME.as_ptr());
-    }
+    let device_extensions = [khr::swapchain::NAME.as_ptr()];
 
     // Enable dynamic_rendering and synchronization2 — both are Vulkan
     // 1.3 core. `synchronization2` is required for `vkCmdPipelineBarrier2`,
@@ -1611,21 +1460,14 @@ fn create_device(
         .dynamic_rendering(true)
         .synchronization2(true);
 
-    let mut maintenance = vk::PhysicalDeviceSwapchainMaintenance1FeaturesEXT::default()
-        .swapchain_maintenance1(true);
-
     let queue_infos = [queue_info];
-    let mut create_info = vk::DeviceCreateInfo::default()
+    let create_info = vk::DeviceCreateInfo::default()
         .queue_create_infos(&queue_infos)
         .enabled_extension_names(&device_extensions)
         .push_next(&mut vk13_features);
-    if present_fences {
-        create_info = create_info.push_next(&mut maintenance);
-    }
 
-    let device = unsafe { instance.create_device(physical_device, &create_info, None) }
-        .expect("vkCreateDevice");
-    (device, present_fences)
+    unsafe { instance.create_device(physical_device, &create_info, None) }
+        .expect("vkCreateDevice")
 }
 
 /// Build a swapchain and its image views. `old` is passed as
@@ -1805,7 +1647,6 @@ fn create_frames(
                 in_flight,
                 cmd_pool,
                 cmd_buffer,
-                retired: Vec::new(),
             }
         }
     })
