@@ -53,27 +53,15 @@ pub struct Application<'a> {
 /// A command's running time for a notification: rounded to the
 /// millisecond, then every non-zero unit from the largest down, as in
 /// `1h 2m 3s`, `6s 200ms` or `1h 3s`.
-/// Hands a frame's present notices to the window: the frame callback is
-/// asked for before the present, and given up if the present failed. Only
-/// Wayland has a frame callback; the other platforms have nothing to do.
+/// Asks the compositor for a frame callback before a frame is presented.
+/// Only Wayland has one; the other platforms have nothing to do.
 #[cfg(all(unix, not(target_os = "macos")))]
-fn notify_window(
-    window: &rio_window::window::Window,
-    notice: rio_backend::sugarloaf::PresentNotice,
-) {
-    use rio_backend::sugarloaf::PresentNotice;
-    match notice {
-        PresentNotice::Before => window.pre_present_notify(),
-        PresentNotice::Failed => window.cancel_present_notify(),
-    }
+fn pre_present_notify(window: &rio_window::window::Window) {
+    window.pre_present_notify();
 }
 
 #[cfg(not(all(unix, not(target_os = "macos"))))]
-fn notify_window(
-    _window: &rio_window::window::Window,
-    _notice: rio_backend::sugarloaf::PresentNotice,
-) {
-}
+fn pre_present_notify(_window: &rio_window::window::Window) {}
 
 fn format_duration(duration: std::time::Duration) -> String {
     use std::fmt::Write as _;
@@ -2495,14 +2483,12 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                         route
                             .window
                             .screen
-                            .render_welcome(&|notice| notify_window(window, notice));
+                            .render_welcome(&|| pre_present_notify(window));
                     }
                     RoutePath::Terminal => {
                         let window = &route.window.winit_window;
-                        if let Some(window_update) = route
-                            .window
-                            .screen
-                            .render(&|notice| notify_window(window, notice))
+                        if let Some(window_update) =
+                            route.window.screen.render(&|| pre_present_notify(window))
                         {
                             use crate::context::renderable::{
                                 BackgroundState, WindowUpdate,

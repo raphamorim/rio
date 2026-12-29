@@ -20,18 +20,6 @@ use raw_window_handle::{
 };
 use state::SugarState;
 
-/// What a frame that is being presented tells its window. The window asks
-/// the compositor for a frame callback on [`PresentNotice::Before`], which
-/// only arrives after the present commits, so a present that fails after
-/// that has to say so with [`PresentNotice::Failed`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PresentNotice {
-    /// Right before the frame is handed to the presentation engine.
-    Before,
-    /// The present failed after `Before`: nothing was committed.
-    Failed,
-}
-
 pub struct Sugarloaf<'a> {
     // NOTE: field order is load-bearing for the Vulkan backend. Rust
     // drops struct fields in declaration order, and any field that
@@ -937,12 +925,11 @@ impl Sugarloaf<'_> {
         &mut self,
         grids: &mut [(&mut crate::grid::GridRenderer, crate::grid::GridUniforms)],
     ) {
-        self.render_with_grids_notify(grids, &|_| {});
+        self.render_with_grids_notify(grids, &|| {});
     }
 
     /// [`Self::render_with_grids`] that calls `pre_present` right before
-    /// the frame is presented, and only when one is, then once more with
-    /// [`PresentNotice::Failed`] if that present did not go through.
+    /// the frame is presented, and only when one is.
     #[cfg_attr(
         not(any(feature = "wgpu", target_os = "linux")),
         allow(unused_variables)
@@ -950,7 +937,7 @@ impl Sugarloaf<'_> {
     pub fn render_with_grids_notify(
         &mut self,
         grids: &mut [(&mut crate::grid::GridRenderer, crate::grid::GridUniforms)],
-        pre_present: &dyn Fn(PresentNotice),
+        pre_present: &dyn Fn(),
     ) {
         self.state.compute_dimensions();
         self.state.compute_updates(
@@ -1052,7 +1039,7 @@ impl Sugarloaf<'_> {
     pub fn render_vulkan(
         &mut self,
         grids: &mut [(&mut crate::grid::GridRenderer, crate::grid::GridUniforms)],
-        pre_present: &dyn Fn(PresentNotice),
+        pre_present: &dyn Fn(),
     ) {
         use crate::renderer::vulkan as vkr;
 
@@ -1155,11 +1142,9 @@ impl Sugarloaf<'_> {
         }
         vkr::cmd_release_image_to_present(&device, cmd, frame.image);
 
-        pre_present(PresentNotice::Before);
+        pre_present();
         if !ctx.present_frame(frame) {
-            // The present failed before it committed: the frame is lost
-            // and the window must not wait for its callback.
-            pre_present(PresentNotice::Failed);
+            // The swapchain was out of date: the frame is lost.
             self.renderer.frame_dropped = true;
         }
 
@@ -1171,7 +1156,7 @@ impl Sugarloaf<'_> {
     pub fn render_wgpu(
         &mut self,
         grids: &mut [(&mut crate::grid::GridRenderer, crate::grid::GridUniforms)],
-        pre_present: &dyn Fn(PresentNotice),
+        pre_present: &dyn Fn(),
     ) {
         let ctx = match &mut self.ctx.inner {
             crate::context::ContextType::Wgpu(wgpu) => wgpu,
@@ -1302,7 +1287,7 @@ impl Sugarloaf<'_> {
             filters_brush.render(ctx, &mut encoder, &frame.texture, &frame.texture);
         }
         ctx.queue.submit(Some(encoder.finish()));
-        pre_present(PresentNotice::Before);
+        pre_present();
         ctx.queue.present(frame);
         self.reset();
     }

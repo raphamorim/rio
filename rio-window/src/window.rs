@@ -647,25 +647,6 @@ impl Window {
         self.window.maybe_queue_on_main(|w| w.pre_present_notify());
     }
 
-    /// Undo [`Window::pre_present_notify`] for a frame that was not presented after all.
-    ///
-    /// The frame callback it asked for only arrives after a commit. If the present
-    /// failed, nothing commits, and a window that waits for the callback before it
-    /// redraws would wait for ever.
-    ///
-    /// ## Platform-specific
-    ///
-    /// **Wayland:** - forgets the pending frame callback so the next redraw is not held back.
-    /// **X11:** - does nothing.
-    ///
-    /// Only available on Unix platforms other than macOS and Android.
-    #[cfg(free_unix)]
-    #[inline]
-    pub fn cancel_present_notify(&self) {
-        self.window
-            .maybe_queue_on_main(|w| w.cancel_present_notify());
-    }
-
     /// Reset the dead key state of the keyboard.
     ///
     /// This is useful when a dead key is bound to trigger an action. Then

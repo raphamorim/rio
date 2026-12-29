@@ -3827,10 +3827,7 @@ impl Screen<'_> {
         }
     }
 
-    pub(crate) fn render_welcome(
-        &mut self,
-        pre_present: &dyn Fn(rio_backend::sugarloaf::PresentNotice),
-    ) {
+    pub(crate) fn render_welcome(&mut self, pre_present: &dyn Fn()) {
         crate::router::routes::welcome::screen(
             &mut self.sugarloaf,
             &self.context_manager.current().dimension,
@@ -3952,7 +3949,7 @@ impl Screen<'_> {
 
     pub(crate) fn render(
         &mut self,
-        pre_present: &dyn Fn(rio_backend::sugarloaf::PresentNotice),
+        pre_present: &dyn Fn(),
     ) -> Option<crate::context::renderable::WindowUpdate> {
         self.update_close_button_hover(self.mouse.x, self.mouse.y);
         if self.renderer.is_window_focused {

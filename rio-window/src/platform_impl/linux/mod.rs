@@ -563,11 +563,6 @@ impl Window {
     }
 
     #[inline]
-    pub fn cancel_present_notify(&self) {
-        x11_or_wayland!(match self; Window(w) => w.cancel_present_notify())
-    }
-
-    #[inline]
     pub fn pre_present_notify(&self) {
         x11_or_wayland!(match self; Window(w) => w.pre_present_notify())
     }
