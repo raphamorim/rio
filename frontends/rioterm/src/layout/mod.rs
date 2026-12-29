@@ -257,9 +257,8 @@ impl<T: rio_backend::event::EventListener> ContextGridItem<T> {
     /// Push the panel's layout into its terminal and PTY.
     ///
     /// A panel whose rect did not move is left alone. One whose grid
-    /// changed is reflowed. The PTY is told its winsize whenever that
-    /// changes, pixels included, as the programs get the pane's pixel
-    /// size; a pixel-only change leaves the terminal itself alone.
+    /// changed is reflowed; a pixel-only change leaves the terminal
+    /// alone. The PTY is told separately, see [`Self::send_winsize`].
     fn push_layout(&mut self) {
         let moved = self.applied_rect != self.layout_rect;
         self.applied_rect = self.layout_rect;
@@ -282,7 +281,18 @@ impl<T: rio_backend::event::EventListener> ContextGridItem<T> {
                 .lock()
                 .resize::<ContextDimension>(self.val.dimension);
         }
+    }
 
+    fn winsize_stale(&self) -> bool {
+        self.applied_winsize
+            != Some(crate::renderer::utils::terminal_dimensions(
+                &self.val.dimension,
+            ))
+    }
+
+    /// Tell the PTY the panel's winsize, columns, lines and pixels, when
+    /// it differs from the last one sent.
+    fn send_winsize(&mut self) {
         let winsize = crate::renderer::utils::terminal_dimensions(&self.val.dimension);
         if self.applied_winsize != Some(winsize) {
             self.applied_winsize = Some(winsize);
@@ -427,6 +437,18 @@ impl<T: rio_backend::event::EventListener> ContextGrid<T> {
         self.inner
             .values_mut()
             .find(|item| item.val.route_id == route_id)
+    }
+
+    /// Whether a panel's winsize is behind its layout.
+    pub fn winsize_stale(&self) -> bool {
+        self.inner.values().any(|item| item.winsize_stale())
+    }
+
+    /// Send every panel whose winsize is behind its layout.
+    pub fn send_winsizes(&mut self) {
+        for item in self.inner.values_mut() {
+            item.send_winsize();
+        }
     }
 
     #[inline]

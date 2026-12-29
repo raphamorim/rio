@@ -2477,6 +2477,21 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
             WindowEvent::RedrawRequested => {
                 route.begin_render();
 
+                // A winsize held back for the programs goes out on the
+                // first frame after its interval; if no frame is due
+                // by then, ask for one.
+                if let Some(wait) = route.window.screen.ctx_mut().flush_winsizes() {
+                    let route_id = route.window.screen.ctx().current_route();
+                    let timer_id = TimerId::new(Topic::ScheduledRenderRoute, route_id);
+                    if !self.scheduler.scheduled(timer_id) {
+                        let event = EventPayload::new(
+                            RioEventType::Rio(RioEvent::RenderRoute(route_id)),
+                            window_id,
+                        );
+                        self.scheduler.schedule(event, wait, false, timer_id);
+                    }
+                }
+
                 match route.path {
                     RoutePath::Welcome => {
                         pre_present_notify(&route.window.winit_window);

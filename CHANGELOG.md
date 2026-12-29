@@ -4,7 +4,7 @@
 
 ### Rendering
 
-- Resizing a window keeps up with the pointer on Wayland. A resize drag sends a new size every few milliseconds, and Rio reconfigured the GPU surface for each one, idling the GPU first each time, so it fell behind and caught up long after the pointer stopped. The surface is now resized right before the next frame, at most once per frame, and frames wait for the compositor's frame callback. A scale event that doesn't change the scale is ignored ([#1921](https://github.com/raphamorim/rio/issues/1921)).
+- Resizing a window keeps up with the pointer on Wayland. A resize drag sends a new size every few milliseconds, and Rio reconfigured the GPU surface for each one, idling the GPU first each time, so it fell behind and caught up long after the pointer stopped. The surface is now resized right before the next frame, at most once per frame, and frames wait for the compositor's frame callback. The programs in the panes hear about a new window size at most every 25 ms, with the newest size, instead of on every step. A scale event that doesn't change the scale is ignored ([#1921](https://github.com/raphamorim/rio/issues/1921)).
 - Fixed a crash on Linux with NVIDIA under Wayland: closing one window crashed the others. The Vulkan backend created a `VkInstance` per window, and NVIDIA's driver clears process-wide Wayland state when any instance is destroyed. Windows now share one instance, destroyed with the last of them.
 
 ### Layout

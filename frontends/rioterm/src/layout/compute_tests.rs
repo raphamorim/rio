@@ -1012,6 +1012,7 @@ mod relayout {
         };
         let (b, rx_b) = split(&mut grid, 1);
         let (d, rx_d) = split(&mut grid, 2);
+        grid.send_winsizes();
         for rx in [&rx_a, &rx_b, &rx_d] {
             winsizes(rx);
         }
@@ -1060,7 +1061,8 @@ mod relayout {
     }
 
     // A divider step that keeps the columns still changes the pixels,
-    // so the panes beside the divider each get one winsize.
+    // so the panes beside the divider each get one winsize, once it is
+    // sent: the layout alone sends none.
     #[test]
     fn a_drag_step_that_keeps_the_columns_sends_the_new_pixels() {
         let (mut grid, [_a, b, d], [rx_a, rx_b, rx_d]) = row_of_three();
@@ -1070,6 +1072,10 @@ mod relayout {
         assert!(grid.resize_divider(true, true, SMALL));
         assert!(grid.apply_taffy_layout());
         assert_eq!((columns(&grid, b), columns(&grid, d)), (bc, dc));
+        assert!(winsizes(&rx_b).is_empty());
+        assert!(grid.winsize_stale());
+        grid.send_winsizes();
+        assert!(!grid.winsize_stale());
         assert!(winsizes(&rx_a).is_empty());
         assert_eq!(winsizes(&rx_b), [grid_winsize(&grid, b)]);
         assert_eq!(winsizes(&rx_d), [grid_winsize(&grid, d)]);
@@ -1086,6 +1092,7 @@ mod relayout {
         assert!(grid.resize_divider(true, true, LARGE));
         assert!(grid.apply_taffy_layout());
         assert!(columns(&grid, b) < bc && columns(&grid, d) > dc);
+        grid.send_winsizes();
         assert!(winsizes(&rx_a).is_empty());
         let sent_b = winsizes(&rx_b);
         let sent_d = winsizes(&rx_d);
@@ -1101,6 +1108,7 @@ mod relayout {
         let (mut grid, [_a, b, d], [rx_a, rx_b, rx_d]) = row_of_three();
         grid.current = d;
         assert!(grid.move_divider_left(SMALL));
+        grid.send_winsizes();
         assert!(winsizes(&rx_a).is_empty());
         assert_eq!(winsizes(&rx_b), [grid_winsize(&grid, b)]);
         assert_eq!(winsizes(&rx_d), [grid_winsize(&grid, d)]);
