@@ -194,13 +194,12 @@ impl std::ops::Deref for VkShared {
 /// swapchain image's worth of memory.
 pub const FRAMES_IN_FLIGHT: usize = 3;
 
-/// A swapchain replaced by a resize, kept until nothing can still use it.
+/// A swapchain replaced by a resize. Its image views go once the last
+/// frame submitted to it has finished, and the swapchain once the
+/// presentation engine is done with it (its present fences).
 struct RetiredSwapchain {
     swapchain: vk::SwapchainKHR,
     views: Vec<vk::ImageView>,
-    /// Frames to wait for before its images are free of the frames that
-    /// were in flight when it was retired.
-    frames_left: usize,
 }
 
 /// One set of synchronisation objects + a command pool & pre-allocated
@@ -213,6 +212,9 @@ struct FrameSync {
     in_flight: vk::Fence,
     cmd_pool: vk::CommandPool,
     cmd_buffer: vk::CommandBuffer,
+    /// Swapchains retired while this was the last submitted frame; they
+    /// move to `VulkanContext::retired` once its fence is waited on.
+    retired: Vec<RetiredSwapchain>,
 }
 
 pub struct VulkanContext {
@@ -443,12 +445,16 @@ impl VulkanContext {
             old,
         );
 
-        self.retired.push(RetiredSwapchain {
+        let retired = RetiredSwapchain {
             swapchain: old,
             views: old_views,
-            frames_left: FRAMES_IN_FLIGHT,
-        });
-        if !self.present_fences {
+        };
+        if self.present_fences {
+            // The last submitted frame is the last to use its images.
+            let last = (self.frame_index + FRAMES_IN_FLIGHT - 1) % FRAMES_IN_FLIGHT;
+            self.frames[last].retired.push(retired);
+        } else {
+            self.retired.push(retired);
             unsafe {
                 let _ = self.shared.device_wait_idle();
             }
@@ -485,11 +491,9 @@ impl VulkanContext {
                 .wait_for_fences(&[self.frames[slot].in_flight], true, u64::MAX)
                 .expect("wait_for_fences");
         }
-        // That wait finished one more of the frames that could still be
-        // drawing to a retired swapchain's images.
-        for retired in &mut self.retired {
-            retired.frames_left = retired.frames_left.saturating_sub(1);
-        }
+        // Nothing draws to the swapchains retired behind this slot's
+        // frame any more; only their presents are left to wait for.
+        self.retired.append(&mut self.frames[slot].retired);
         self.poll_present_fences();
         self.destroy_retired(false);
         let sync = &self.frames[slot];
@@ -650,10 +654,7 @@ impl VulkanContext {
         let loader = &self.swapchain_loader;
         let presenting = &self.presenting;
         self.retired.retain(|retired| {
-            if !all
-                && (retired.frames_left > 0
-                    || presenting.iter().any(|(sc, _)| *sc == retired.swapchain))
-            {
+            if !all && presenting.iter().any(|(sc, _)| *sc == retired.swapchain) {
                 return true;
             }
             unsafe {
@@ -1202,6 +1203,9 @@ impl Drop for VulkanContext {
                 self.shared.destroy_fence(fence, None);
             }
             self.presenting.clear();
+            for frame in &mut self.frames {
+                self.retired.append(&mut frame.retired);
+            }
 
             // Best-effort: serialize the pipeline cache to disk
             // before destroying it. Failure (no XDG_CACHE_HOME, no
@@ -1800,6 +1804,7 @@ fn create_frames(
                 in_flight,
                 cmd_pool,
                 cmd_buffer,
+                retired: Vec::new(),
             }
         }
     })
