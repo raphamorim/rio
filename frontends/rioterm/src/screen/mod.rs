@@ -107,6 +107,12 @@ pub struct Screen<'screen> {
     pub allow_manual_dragging: bool,
     last_chrome_press: Option<ChromePress>,
     last_close_press: Option<(std::time::Instant, f32)>,
+    /// When the new-tab button was last pressed. Tabs shrink as they are
+    /// added, so its second click may land on a close button.
+    last_new_tab_press: Option<std::time::Instant>,
+    /// The close button of a lone tab was pressed: the window should close.
+    /// The application owns the windows, so it takes this after the click.
+    close_window_requested: bool,
     pub grids: rustc_hash::FxHashMap<usize, rio_backend::sugarloaf::grid::GridRenderer>,
     pub grid_rasterizer: rio_grid::GridGlyphRasterizer,
 }
@@ -375,6 +381,8 @@ impl Screen<'_> {
             allow_manual_dragging: config.navigation.is_enabled(),
             last_chrome_press: None,
             last_close_press: None,
+            last_new_tab_press: None,
+            close_window_requested: false,
             grids: rustc_hash::FxHashMap::default(),
             grid_rasterizer: rio_grid::GridGlyphRasterizer::new(),
         })
@@ -596,6 +604,7 @@ impl Screen<'_> {
         if let Some(mut island) = old_island {
             island.update_colors(config.colors.tabs, config.colors.tabs_active);
             island.max_tab_width = config.navigation.max_tab_width;
+            island.new_tab_button = config.navigation.new_tab_button;
             self.renderer.island = Some(island);
         }
 
@@ -2875,7 +2884,22 @@ impl Screen<'_> {
             self.sugarloaf.scale_factor(),
             num_tabs,
             max_tab_width,
+            self.renderer.navigation.new_tab_button,
         )
+    }
+
+    /// Whether a lone tab is drawn as a centred title instead of a tab.
+    #[inline]
+    fn lone_title(&self, num_tabs: usize) -> bool {
+        self.renderer
+            .island
+            .as_ref()
+            .is_some_and(|island| island.lone_title(num_tabs))
+    }
+
+    #[inline]
+    pub fn take_close_window_request(&mut self) -> bool {
+        std::mem::take(&mut self.close_window_requested)
     }
 
     #[cfg(target_os = "macos")]
@@ -2921,37 +2945,44 @@ impl Screen<'_> {
         })
     }
 
-    fn apply_close_hover(&mut self, hover: bool) -> bool {
-        let changed = self
-            .renderer
-            .island
-            .as_mut()
-            .is_some_and(|island| island.set_close_hover(hover));
+    fn apply_strip_hover(&mut self, close: bool, new_tab: bool) -> bool {
+        let changed = self.renderer.island.as_mut().is_some_and(|island| {
+            // `|`, not `||`: both have to be updated.
+            island.set_close_hover(close) | island.set_new_tab_hover(new_tab)
+        });
         if changed {
             self.mark_dirty();
         }
         changed
     }
 
-    pub fn update_close_button_hover(&mut self, mouse_x: f64, mouse_y: f64) -> bool {
+    pub fn update_strip_button_hover(&mut self, mouse_x: f64, mouse_y: f64) -> bool {
         let num_tabs = self.context_manager.len();
         let scale_factor = self.sugarloaf.scale_factor();
 
-        let hovering = num_tabs > 1
-            && self.renderer.navigation.island_visible(num_tabs)
-            && mouse_y <= (ISLAND_HEIGHT * scale_factor) as f64
-            && island::close_button_hit(
-                &self.island_tab_layout(num_tabs),
-                self.context_manager.current_index(),
-                mouse_x as f32 / scale_factor,
-            );
+        if !self.renderer.navigation.island_visible(num_tabs)
+            || mouse_y > (ISLAND_HEIGHT * scale_factor) as f64
+        {
+            return self.apply_strip_hover(false, false);
+        }
 
-        self.apply_close_hover(hovering)
+        let layout = self.island_tab_layout(num_tabs);
+        let x_unscaled = mouse_x as f32 / scale_factor;
+        let close = !self.lone_title(num_tabs)
+            && island::close_button_hit(
+                &layout,
+                self.context_manager.current_index(),
+                x_unscaled,
+            );
+        let new_tab = self.renderer.navigation.new_tab_button
+            && island::new_tab_button_hit(&layout, x_unscaled);
+
+        self.apply_strip_hover(close, new_tab)
     }
 
     #[inline]
-    pub fn clear_close_button_hover(&mut self) -> bool {
-        self.apply_close_hover(false)
+    pub fn clear_strip_button_hover(&mut self) -> bool {
+        self.apply_strip_hover(false, false)
     }
 
     pub fn handle_island_click(
@@ -3050,11 +3081,30 @@ impl Screen<'_> {
             return true;
         }
 
-        // A lone tab is drawn as a title centred across the strip rather than
-        // an island in the first slot, so the whole strip belongs to it and a
-        // right-click anywhere on it should reach that tab. The left margin
-        // (traffic lights on macOS) stays outside either way.
-        let past_last_tab = num_tabs > 1 && x_in_tabs >= layout.tabs_width;
+        if self.renderer.navigation.new_tab_button
+            && island::new_tab_button_hit(&layout, mouse_x_unscaled)
+        {
+            if !is_right_click {
+                if let Some(ref mut island) = self.renderer.island {
+                    if island.is_color_picker_open() {
+                        island.close_color_picker(&mut self.context_manager);
+                    }
+                }
+                self.stop_hint_mode_if_active();
+                self.clear_selection();
+                self.last_new_tab_press = Some(std::time::Instant::now());
+                self.create_tab(clipboard);
+            }
+            return true;
+        }
+
+        // A lone tab without the new-tab button is a title centred across the
+        // strip rather than an island in the first slot, so the whole strip
+        // belongs to it and a right-click anywhere on it should reach that
+        // tab. The left margin (traffic lights on macOS) stays outside either
+        // way.
+        let lone_title = self.lone_title(num_tabs);
+        let past_last_tab = !lone_title && x_in_tabs >= layout.tabs_width;
         if x_in_tabs < 0.0 || past_last_tab {
             if !is_right_click {
                 self.on_chrome_press(window, chrome_press);
@@ -3089,17 +3139,32 @@ impl Screen<'_> {
             return true;
         }
 
-        if num_tabs == 1 {
-            self.on_chrome_press(window, chrome_press);
-            return true;
-        }
-
         if clicked_tab == self.context_manager.current_index()
+            && !lone_title
             && island::close_button_hit(&layout, clicked_tab, mouse_x_unscaled)
         {
+            if self
+                .last_new_tab_press
+                .is_some_and(|at| at.elapsed() <= crate::constants::MULTI_CLICK_THRESHOLD)
+            {
+                return true;
+            }
+            if num_tabs == 1 {
+                // Not on the second click of the double-click that closed
+                // the other tab.
+                if !self.is_close_press_tail(mouse_x_unscaled) {
+                    self.close_window_requested = true;
+                }
+                return true;
+            }
             self.stop_hint_mode_if_active();
             self.last_close_press = Some((std::time::Instant::now(), mouse_x_unscaled));
             self.close_tab(clipboard);
+            return true;
+        }
+
+        if num_tabs == 1 {
+            self.on_chrome_press(window, chrome_press);
             return true;
         }
 
@@ -3947,7 +4012,7 @@ impl Screen<'_> {
     }
 
     pub(crate) fn render(&mut self) -> Option<crate::context::renderable::WindowUpdate> {
-        self.update_close_button_hover(self.mouse.x, self.mouse.y);
+        self.update_strip_button_hover(self.mouse.x, self.mouse.y);
         if self.renderer.is_window_focused {
             self.context_manager.clear_current_bell();
         }

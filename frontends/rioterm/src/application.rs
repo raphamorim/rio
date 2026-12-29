@@ -1605,6 +1605,17 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                                 );
 
                             if handled_by_island {
+                                if route.window.screen.take_close_window_request() {
+                                    if self.config.confirm_before_quit {
+                                        route.confirm_close_window();
+                                    } else {
+                                        self.router.routes.remove(&window_id);
+                                        if self.router.routes.is_empty() {
+                                            event_loop.exit();
+                                        }
+                                    }
+                                    return;
+                                }
                                 route.request_redraw();
                                 return;
                             }
@@ -1868,7 +1879,7 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
             }
 
             WindowEvent::CursorLeft { .. } => {
-                if route.window.screen.clear_close_button_hover() {
+                if route.window.screen.clear_strip_button_hover() {
                     route.request_redraw();
                 }
             }
@@ -1996,7 +2007,7 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                     return;
                 }
 
-                if route.window.screen.update_close_button_hover(x, y) {
+                if route.window.screen.update_strip_button_hover(x, y) {
                     route.request_redraw();
                 }
 
@@ -2571,6 +2582,12 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
             .values()
             .any(|route| route.quit_requested)
         {
+            event_loop.exit();
+            return;
+        }
+        let open_windows = self.router.routes.len();
+        self.router.routes.retain(|_, route| !route.close_requested);
+        if self.router.routes.is_empty() && open_windows > 0 {
             event_loop.exit();
             return;
         }

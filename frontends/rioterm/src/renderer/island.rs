@@ -92,6 +92,14 @@ const CLOSE_ALPHA_HOVER: f32 = 0.95;
 const CLOSE_STROKE_WIDTH: f32 = 1.2;
 const INACTIVE_CUSTOM_MUTE: f32 = 0.55;
 
+/// Strip width kept free after the last tab for the new-tab button.
+const NEW_TAB_SLOT_WIDTH: f32 = 32.0;
+const NEW_TAB_HALF: f32 = 12.0;
+const NEW_TAB_GLYPH_HALF: f32 = 5.0;
+/// How far the default inactive title sits from the background toward
+/// white (dark themes) or black (light themes).
+const INACTIVE_TITLE_ALPHA: f32 = 0.65;
+
 struct TabDrag {
     // Index of the dragged tab, follows the tab as it reorders.
     tab_index: usize,
@@ -153,19 +161,26 @@ pub struct TabStripLayout {
 
 /// Compute the tab strip layout from the physical window width.
 /// `max_tab_width` comes from `navigation.max-tab-width` (logical px).
+/// With `new_tab_button`, tabs shrink early enough to keep it on screen.
 pub fn tab_strip_layout(
     window_width: f32,
     scale_factor: f32,
     num_tabs: usize,
     max_tab_width: f32,
+    new_tab_button: bool,
 ) -> TabStripLayout {
     #[cfg(target_os = "macos")]
     let left_margin = ISLAND_MARGIN_LEFT_MACOS;
     #[cfg(not(target_os = "macos"))]
     let left_margin = 0.0;
 
+    let reserved = if new_tab_button {
+        NEW_TAB_SLOT_WIDTH
+    } else {
+        0.0
+    };
     let available_width =
-        (window_width / scale_factor) - ISLAND_MARGIN_RIGHT - left_margin;
+        (window_width / scale_factor) - ISLAND_MARGIN_RIGHT - left_margin - reserved;
     let tab_width =
         (available_width / num_tabs.max(1) as f32).clamp(0.0, max_tab_width.max(0.0));
     TabStripLayout {
@@ -182,18 +197,31 @@ struct IslandFills {
     close_hover: [f32; 4],
 }
 
+#[inline]
+fn is_light(bg: [f32; 4]) -> bool {
+    0.2126 * bg[0] + 0.7152 * bg[1] + 0.0722 * bg[2] > 0.5
+}
+
+/// Inactive title color when `colors.tabs` is unset: a muted tone of the
+/// window background, readable on it whether the theme is dark or light.
+fn default_inactive_text_color(bg: [f32; 4]) -> [f32; 4] {
+    let tone = if is_light(bg) { 0.0 } else { 1.0 };
+    let mut color = over(bg, [tone, tone, tone, INACTIVE_TITLE_ALPHA]);
+    color[3] = 1.0;
+    color
+}
+
 fn island_fills(bg: [f32; 4]) -> IslandFills {
-    let luminance = 0.2126 * bg[0] + 0.7152 * bg[1] + 0.0722 * bg[2];
-    if luminance > 0.5 {
+    if is_light(bg) {
         IslandFills {
-            inactive: [0.0, 0.0, 0.0, 0.05],
+            inactive: [0.0, 0.0, 0.0, 0.08],
             active: [1.0, 1.0, 1.0, 0.92],
             outline: Some([0.0, 0.0, 0.0, 0.14]),
             close_hover: [0.0, 0.0, 0.0, 0.09],
         }
     } else {
         IslandFills {
-            inactive: [1.0, 1.0, 1.0, 0.05],
+            inactive: [1.0, 1.0, 1.0, 0.08],
             active: [1.0, 1.0, 1.0, 0.18],
             outline: None,
             close_hover: [1.0, 1.0, 1.0, 0.14],
@@ -309,6 +337,49 @@ pub fn close_button_hit(
         .is_some_and(|cx| (x_unscaled - cx).abs() <= CLOSE_HIT_HALF_WIDTH)
 }
 
+/// Center of the new-tab button, right after the last tab.
+#[inline]
+fn new_tab_button_center_x(layout: &TabStripLayout) -> f32 {
+    layout.left_margin + layout.tabs_width + NEW_TAB_SLOT_WIDTH / 2.0
+}
+
+#[inline]
+pub fn new_tab_button_hit(layout: &TabStripLayout, x_unscaled: f32) -> bool {
+    (x_unscaled - new_tab_button_center_x(layout)).abs() <= NEW_TAB_HALF
+}
+
+fn draw_new_tab_button(
+    sugarloaf: &mut Sugarloaf,
+    cx: f32,
+    color: [f32; 4],
+    hover_fill: Option<[f32; 4]>,
+) {
+    let cy = ISLAND_HEIGHT / 2.0;
+    if let Some(fill) = hover_fill {
+        sugarloaf.rounded_rect(
+            None,
+            cx - NEW_TAB_HALF,
+            cy - NEW_TAB_HALF,
+            NEW_TAB_HALF * 2.0,
+            NEW_TAB_HALF * 2.0,
+            fill,
+            0.05,
+            TAB_RADIUS,
+            1,
+        );
+    }
+    let r = NEW_TAB_GLYPH_HALF;
+    let alpha = if hover_fill.is_some() {
+        CLOSE_ALPHA_HOVER
+    } else {
+        CLOSE_ALPHA_IDLE
+    };
+    let color = [color[0], color[1], color[2], color[3] * alpha];
+    for (x1, y1, x2, y2) in [(cx - r, cy, cx + r, cy), (cx, cy - r, cx, cy + r)] {
+        sugarloaf.line(x1, y1, x2, y2, CLOSE_STROKE_WIDTH, 0.0, color, 2);
+    }
+}
+
 fn draw_close_button(
     sugarloaf: &mut Sugarloaf,
     cx: f32,
@@ -370,7 +441,10 @@ pub struct Island {
     pub hide_if_single: bool,
     /// Cap on tab width in logical px (`navigation.max-tab-width`).
     pub max_tab_width: f32,
-    pub inactive_text_color: [f32; 4],
+    /// `navigation.new-tab-button`
+    pub new_tab_button: bool,
+    /// `colors.tabs`; `None` derives it from the window background.
+    pub inactive_text_color: Option<[f32; 4]>,
     pub active_text_color: [f32; 4],
     /// Current progress bar state
     progress_state: Option<ProgressState>,
@@ -416,18 +490,22 @@ pub struct Island {
     /// Cursor is over the active island's close button — draws the
     /// hover backdrop. Updated on every cursor move by `Screen`.
     close_hover: bool,
+    /// Cursor is over the new-tab button, tracked like `close_hover`.
+    new_tab_hover: bool,
 }
 
 impl Island {
     pub fn new(
-        inactive_text_color: [f32; 4],
+        inactive_text_color: Option<[f32; 4]>,
         active_text_color: [f32; 4],
         hide_if_single: bool,
         max_tab_width: f32,
+        new_tab_button: bool,
     ) -> Self {
         Self {
             hide_if_single,
             max_tab_width,
+            new_tab_button,
             inactive_text_color,
             active_text_color,
             progress_state: None,
@@ -450,6 +528,7 @@ impl Island {
             slide_springs: FxHashMap::default(),
             last_anim_frame: Instant::now(),
             close_hover: false,
+            new_tab_hover: false,
         }
     }
 
@@ -461,9 +540,22 @@ impl Island {
         changed
     }
 
+    /// Same as `set_close_hover`, for the new-tab button.
+    pub fn set_new_tab_hover(&mut self, hover: bool) -> bool {
+        let changed = self.new_tab_hover != hover;
+        self.new_tab_hover = hover;
+        changed
+    }
+
+    /// Whether a lone tab is drawn as a centred title instead of a tab.
+    #[inline]
+    pub fn lone_title(&self, num_tabs: usize) -> bool {
+        num_tabs == 1 && !self.new_tab_button
+    }
+
     pub fn update_colors(
         &mut self,
-        inactive_text_color: [f32; 4],
+        inactive_text_color: Option<[f32; 4]>,
         active_text_color: [f32; 4],
     ) {
         self.inactive_text_color = inactive_text_color;
@@ -846,10 +938,9 @@ impl Island {
             return;
         }
 
-        // A lone tab draws as a centred title with no island, and cannot be
-        // reordered. A drag can only start with two or more tabs, but one can
-        // outlive the second tab (its shell exits mid-drag), and that would
-        // float an island where the title belongs.
+        // A lone tab cannot be reordered. A drag can only start with two or
+        // more tabs, but one can outlive the second tab (its shell exits
+        // mid-drag), and that would leave the lone tab floating.
         if num_tabs == 1 {
             self.drag = None;
             self.slide_springs.clear();
@@ -878,8 +969,13 @@ impl Island {
         self.slide_springs
             .retain(|_, s| s.update(dt, DRAG_ANIMATION_LENGTH));
 
-        let layout =
-            tab_strip_layout(window_width, scale_factor, num_tabs, self.max_tab_width);
+        let layout = tab_strip_layout(
+            window_width,
+            scale_factor,
+            num_tabs,
+            self.max_tab_width,
+            self.new_tab_button,
+        );
         let TabStripLayout {
             left_margin,
             tab_width,
@@ -899,6 +995,9 @@ impl Island {
         // strip itself keeps the plain window background — the islands
         // float directly on it, with no strip tint or border lines.
         let fills = island_fills(bg_color);
+        let inactive_text_color = self
+            .inactive_text_color
+            .unwrap_or_else(|| default_inactive_text_color(bg_color));
 
         // Render each tab
         for tab_index in 0..num_tabs {
@@ -926,11 +1025,12 @@ impl Island {
                 x_position += tab_width;
                 continue;
             }
-            // A lone tab has nothing to be distinguished from, so it gets no
-            // island at all: just its title, centred across the strip. That
-            // leaves the width of the window to spend on the title, and no
-            // fill to carry a custom colour, which moves to the text.
-            let single = num_tabs == 1;
+            // Without the new-tab button, a lone tab has nothing to be
+            // distinguished from, so it gets no island at all: just its
+            // title, centred across the strip. That leaves the width of the
+            // window to spend on the title, and no fill to carry a custom
+            // colour, which moves to the text.
+            let single = self.lone_title(num_tabs);
 
             let text_color = if single {
                 match context_manager.custom_color(tab_index) {
@@ -943,7 +1043,7 @@ impl Island {
             } else if is_active {
                 self.active_text_color
             } else {
-                self.inactive_text_color
+                inactive_text_color
             };
 
             let title_opts = DrawOpts {
@@ -1056,7 +1156,7 @@ impl Island {
                 0,
             );
 
-            if is_active && num_tabs > 1 {
+            if is_active {
                 if let Some(cx) = close_button_center(ix, iw) {
                     if self.close_hover {
                         sugarloaf.rounded_rect(
@@ -1083,6 +1183,15 @@ impl Island {
 
             // Move to next tab position
             x_position += tab_width;
+        }
+
+        if self.new_tab_button {
+            draw_new_tab_button(
+                sugarloaf,
+                new_tab_button_center_x(&layout),
+                self.active_text_color,
+                self.new_tab_hover.then_some(fills.close_hover),
+            );
         }
 
         // Draw the floating (dragged) tab above the slot tabs.
@@ -1287,7 +1396,13 @@ impl Island {
             left_margin,
             tab_width,
             ..
-        } = tab_strip_layout(window_width, scale_factor, num_tabs, self.max_tab_width);
+        } = tab_strip_layout(
+            window_width,
+            scale_factor,
+            num_tabs,
+            self.max_tab_width,
+            self.new_tab_button,
+        );
         let tab_x = left_margin + picker_tab as f32 * tab_width;
 
         // Picker is rendered just below the island
@@ -1629,7 +1744,7 @@ mod tests {
     /// is the point of dropping the island.
     #[test]
     fn single_title_budget_beats_a_tab_slot() {
-        let slot = tab_strip_layout(1600.0, 2.0, 1, 240.0).tab_width;
+        let slot = tab_strip_layout(1600.0, 2.0, 1, 240.0, false).tab_width;
         let slot_budget = (slot - TAB_PADDING_X * 2.0).max(0.0);
         assert!(
             single_title_budget(1600.0, 2.0, 0.0) > slot_budget,
@@ -1696,22 +1811,21 @@ mod tests {
         let inactive_color = [0.5, 0.5, 0.5, 1.0];
         let active_color = [0.9, 0.9, 0.9, 1.0];
 
-        let island = Island::new(inactive_color, active_color, true, 240.0);
+        let island = Island::new(Some(inactive_color), active_color, true, 240.0, true);
 
-        assert_eq!(island.inactive_text_color, inactive_color);
+        assert_eq!(island.inactive_text_color, Some(inactive_color));
         assert_eq!(island.active_text_color, active_color);
         assert!(island.hide_if_single);
     }
 
     #[test]
     fn test_island_height() {
-        let island =
-            Island::new([0.8, 0.8, 0.8, 1.0], [1.0, 1.0, 1.0, 1.0], false, 240.0);
+        let island = Island::new(None, [1.0, 1.0, 1.0, 1.0], false, 240.0, true);
         assert_eq!(island.height(), ISLAND_HEIGHT);
     }
 
     fn test_island() -> Island {
-        Island::new([0.5, 0.5, 0.5, 1.0], [0.9, 0.9, 0.9, 1.0], false, 240.0)
+        Island::new(None, [0.9, 0.9, 0.9, 1.0], false, 240.0, true)
     }
 
     #[test]
@@ -2036,7 +2150,7 @@ mod tests {
         // 1000 physical px @ 2x scale → 500 logical px window. Slots
         // stay below the cap here, so the math matches the old
         // fill-the-strip layout.
-        let layout = tab_strip_layout(1000.0, 2.0, 4, 240.0);
+        let layout = tab_strip_layout(1000.0, 2.0, 4, 240.0, false);
         #[cfg(target_os = "macos")]
         {
             assert_eq!(layout.left_margin, ISLAND_MARGIN_LEFT_MACOS);
@@ -2050,19 +2164,19 @@ mod tests {
             assert_eq!(layout.tabs_width, 492.0);
         }
         // Zero tabs clamps the divisor.
-        assert!(tab_strip_layout(1000.0, 2.0, 0, 240.0)
+        assert!(tab_strip_layout(1000.0, 2.0, 0, 240.0, false)
             .tab_width
             .is_finite());
     }
 
     #[test]
     fn tab_strip_layout_caps_slot_width() {
-        let layout = tab_strip_layout(3000.0, 2.0, 2, 240.0);
+        let layout = tab_strip_layout(3000.0, 2.0, 2, 240.0, false);
         assert_eq!(layout.tab_width, 240.0);
         assert_eq!(layout.tabs_width, 480.0);
 
         // The cap is configurable via navigation.max-tab-width.
-        let layout = tab_strip_layout(3000.0, 2.0, 2, 280.0);
+        let layout = tab_strip_layout(3000.0, 2.0, 2, 280.0, false);
         assert_eq!(layout.tab_width, 280.0);
         assert_eq!(layout.tabs_width, 560.0);
         // The tabs region ends well before the 1500 logical px strip.
@@ -2070,9 +2184,61 @@ mod tests {
 
         // Pathologically narrow window: width clamps at 0 instead of
         // going negative.
-        let layout = tab_strip_layout(10.0, 2.0, 4, 240.0);
+        let layout = tab_strip_layout(10.0, 2.0, 4, 240.0, false);
         assert_eq!(layout.tab_width, 0.0);
         assert_eq!(layout.tabs_width, 0.0);
+    }
+
+    #[test]
+    fn new_tab_button_stays_on_screen_and_clear_of_the_tabs() {
+        for num_tabs in [1, 2, 4, 20] {
+            let layout = tab_strip_layout(1600.0, 2.0, num_tabs, 240.0, true);
+            let cx = new_tab_button_center_x(&layout);
+            let tabs_right = layout.left_margin + layout.tabs_width;
+            assert!(cx - NEW_TAB_HALF > tabs_right, "{num_tabs} tabs");
+            assert!(cx + NEW_TAB_HALF <= 800.0, "{num_tabs} tabs");
+
+            assert!(new_tab_button_hit(&layout, cx));
+            assert!(!new_tab_button_hit(&layout, tabs_right));
+            assert!(!new_tab_button_hit(&layout, cx + NEW_TAB_HALF + 1.0));
+            assert!(!close_button_hit(&layout, num_tabs - 1, cx));
+        }
+    }
+
+    #[test]
+    fn lone_tab_is_a_title_only_without_the_new_tab_button() {
+        let mut island = test_island();
+        assert!(!island.lone_title(1));
+        island.new_tab_button = false;
+        assert!(island.lone_title(1));
+        assert!(!island.lone_title(2));
+    }
+
+    /// WCAG contrast of the default inactive title on its own island.
+    #[test]
+    fn default_inactive_title_is_readable_on_dark_and_light() {
+        fn luminance(c: [f32; 4]) -> f32 {
+            let lin = |v: f32| {
+                if v <= 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2])
+        }
+        for bg in [
+            [0.0, 0.0, 0.0, 1.0],
+            [0.06, 0.05, 0.06, 1.0],
+            [0.16, 0.16, 0.21, 1.0],
+            [0.98, 0.98, 0.97, 1.0],
+            [1.0, 1.0, 1.0, 1.0],
+        ] {
+            let title = luminance(default_inactive_text_color(bg));
+            let island = luminance(over(bg, island_fills(bg).inactive));
+            let contrast = (title.max(island) + 0.05) / (title.min(island) + 0.05);
+            assert!(contrast >= 4.5, "{contrast} on {bg:?}");
+        }
     }
 
     #[test]

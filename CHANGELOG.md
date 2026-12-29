@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Tabs
+
+- The tab strip has a `+` button after the last tab that opens a new one. A lone tab is now drawn as a tab, with its close button, instead of a centred title. Set `navigation.new-tab-button = false` to remove the button and keep the centred title.
+- Inactive tabs are easier to read: their title color is derived from the window background unless `colors.tabs` is set, and their fill is slightly stronger.
+
 ### Rendering
 
 - Fixed a crash on Linux with NVIDIA under Wayland: closing one window crashed the others. The Vulkan backend created a `VkInstance` per window, and NVIDIA's driver clears process-wide Wayland state when any instance is destroyed. Windows now share one instance, destroyed with the last of them.

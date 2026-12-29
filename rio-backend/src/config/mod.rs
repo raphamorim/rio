@@ -1269,7 +1269,7 @@ mod tests {
         assert_eq!(result.colors.green, hex_to_color_arr("#030303"));
         assert_eq!(result.colors.magenta, hex_to_color_arr("#030303"));
         assert_eq!(result.colors.red, hex_to_color_arr("#030303"));
-        assert_eq!(result.colors.tabs, hex_to_color_arr("#030303"));
+        assert_eq!(result.colors.tabs, Some(hex_to_color_arr("#030303")));
         assert_eq!(result.colors.white, hex_to_color_arr("#000000"));
         assert_eq!(result.colors.yellow, hex_to_color_arr("#030303"));
         assert_eq!(
