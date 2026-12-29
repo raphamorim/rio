@@ -6,6 +6,10 @@
 
 - Fixed a crash on Linux with NVIDIA under Wayland: closing one window crashed the others. The Vulkan backend created a `VkInstance` per window, and NVIDIA's driver clears process-wide Wayland state when any instance is destroyed. Windows now share one instance, destroyed with the last of them.
 
+### Layout
+
+- A new tab now fills the window. It was built from the current panel's size, which is already inside the margins, so the margins were taken off twice and a gap was left at the bottom until the window was resized.
+
 ### Input and cursor
 
 - Selecting text with the mouse now copies it to the primary selection when you release the button, so middle click pastes it, in Rio or elsewhere. It was written only when the next selection began, so middle click pasted nothing or an older selection.
