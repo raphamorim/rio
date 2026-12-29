@@ -16,7 +16,6 @@ use rio_backend::config::layout::Margin;
 use rio_backend::config::Shell;
 use rio_backend::crosswords::pos::CursorState;
 use smallvec::{smallvec, SmallVec};
-use std::time::Duration;
 
 use crate::layout::{BorderDirection, GridId, PanelImages, ResizeState};
 use rio_backend::crosswords::pos::{CharsetIndex, StandardCharset};
@@ -154,9 +153,6 @@ pub struct ContextManagerConfig {
 
 const DEFAULT_CONTEXT_CAPACITY: usize = 28;
 
-/// The least time between two winsizes sent to the programs in a window.
-const WINSIZE_INTERVAL: Duration = Duration::from_millis(25);
-
 /// A divider drag: the grid it started on, by its id since tab indices
 /// shift when tabs close, the shape that grid had, and where the drag
 /// started.
@@ -187,9 +183,6 @@ pub struct ContextManager<T: EventListener> {
     focused_route: Option<usize>,
     /// A divider drag in progress, pinned to the grid it started on.
     border_drag: Option<BorderDrag>,
-    /// When the panes were last sent their winsize, see
-    /// [`Self::flush_winsizes`].
-    winsize_sent: Option<Instant>,
     #[allow(unused)]
     capacity: usize,
     event_proxy: T,
@@ -539,7 +532,6 @@ impl<T: EventListener + Clone + std::marker::Send + 'static> ContextManager<T> {
             window_focused: false,
             focused_route: None,
             border_drag: None,
-            winsize_sent: None,
             contexts: smallvec![ContextGrid::new(
                 initial_context,
                 scaled_margin,
@@ -584,7 +576,6 @@ impl<T: EventListener + Clone + std::marker::Send + 'static> ContextManager<T> {
             window_focused: false,
             focused_route: None,
             border_drag: None,
-            winsize_sent: None,
             contexts: smallvec![ContextGrid::new(
                 initial_context,
                 Margin::default(),
@@ -1275,26 +1266,16 @@ impl<T: EventListener + Clone + std::marker::Send + 'static> ContextManager<T> {
             .find_map(|(_, grid)| grid.get_by_route_id(route_id))
     }
 
-    /// Tell the programs in the panes their new winsize, at most once
-    /// every [`WINSIZE_INTERVAL`]: a resize drag changes it every few
-    /// milliseconds and each change is a SIGWINCH. Returns how long to
-    /// wait before the next call when a winsize is still behind.
-    pub fn flush_winsizes(&mut self) -> Option<Duration> {
-        if !self.contexts.iter().any(|grid| grid.winsize_stale()) {
-            return None;
-        }
-        let now = Instant::now();
-        if let Some(sent) = self.winsize_sent {
-            let elapsed = now - sent;
-            if elapsed < WINSIZE_INTERVAL {
-                return Some(WINSIZE_INTERVAL - elapsed);
-            }
-        }
-        self.winsize_sent = Some(now);
+    /// Whether a pane's program has not been told its latest winsize.
+    pub fn winsize_stale(&self) -> bool {
+        self.contexts.iter().any(|grid| grid.winsize_stale())
+    }
+
+    /// Tell the programs in the panes their latest winsize.
+    pub fn send_winsizes(&mut self) {
         for grid in &mut self.contexts {
             grid.send_winsizes();
         }
-        None
     }
 
     #[inline]
@@ -2002,25 +1983,18 @@ pub mod test {
         check(&manager);
     }
 
-    // The programs hear about a new winsize at most once per interval,
-    // and the one they hear last is the newest.
+    // A pane's winsize is stale until it is sent.
     #[test]
-    fn winsizes_are_sent_at_most_once_per_interval() {
+    fn a_winsize_is_stale_until_it_is_sent() {
         let mut manager =
             ContextManager::start_with_capacity(1, VoidListener {}, WindowId::from(0))
                 .unwrap();
-        assert_eq!(manager.flush_winsizes(), None);
+        assert!(!manager.winsize_stale());
 
         manager.current_mut().dimension.width += 1000.0;
-        assert_eq!(manager.flush_winsizes(), None);
-
-        manager.current_mut().dimension.width += 1000.0;
-        let wait = manager.flush_winsizes().expect("sent inside the interval");
-        assert!(wait <= WINSIZE_INTERVAL);
-
-        std::thread::sleep(WINSIZE_INTERVAL);
-        assert_eq!(manager.flush_winsizes(), None);
-        assert!(!manager.contexts[0].winsize_stale());
+        assert!(manager.winsize_stale());
+        manager.send_winsizes();
+        assert!(!manager.winsize_stale());
     }
 
     #[test]

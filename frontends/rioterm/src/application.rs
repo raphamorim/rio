@@ -50,6 +50,9 @@ pub struct Application<'a> {
     quake_previous_app: Option<i32>,
 }
 
+/// The least time between two winsizes sent to the programs in a window.
+const WINSIZE_INTERVAL: Duration = Duration::from_millis(25);
+
 /// Asks the compositor for a frame callback before a frame is drawn.
 /// Only Wayland has one; the other platforms have nothing to do.
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -2477,19 +2480,23 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
             WindowEvent::RedrawRequested => {
                 route.begin_render();
 
-                // A winsize held back for the programs goes out on the
-                // first frame after its interval; if no frame is due
-                // by then, ask for one.
-                if let Some(wait) = route.window.screen.ctx_mut().flush_winsizes() {
-                    let route_id = route.window.screen.ctx().current_route();
-                    let timer_id = TimerId::new(Topic::Winsize, route_id);
-                    if !self.scheduler.scheduled(timer_id) {
-                        let event = EventPayload::new(
-                            RioEventType::Rio(RioEvent::RenderRoute(route_id)),
-                            window_id,
-                        );
-                        self.scheduler.schedule(event, wait, false, timer_id);
-                    }
+                // A resize drag changes a pane's winsize every few
+                // milliseconds, and each change is a SIGWINCH for its
+                // program. Send the newest one, then hold the next back
+                // for `WINSIZE_INTERVAL`; the frame the timer asks for
+                // sends the last one.
+                let route_id = route.window.screen.ctx().current_route();
+                let timer_id = TimerId::new(Topic::Winsize, route_id);
+                if route.window.screen.ctx().winsize_stale()
+                    && !self.scheduler.scheduled(timer_id)
+                {
+                    route.window.screen.ctx_mut().send_winsizes();
+                    let event = EventPayload::new(
+                        RioEventType::Rio(RioEvent::RenderRoute(route_id)),
+                        window_id,
+                    );
+                    self.scheduler
+                        .schedule(event, WINSIZE_INTERVAL, false, timer_id);
                 }
 
                 match route.path {
