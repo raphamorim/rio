@@ -3827,13 +3827,12 @@ impl Screen<'_> {
         }
     }
 
-    pub(crate) fn render_welcome(&mut self, pre_present: &dyn Fn()) {
+    pub(crate) fn render_welcome(&mut self) {
         crate::router::routes::welcome::screen(
             &mut self.sugarloaf,
             &self.context_manager.current().dimension,
         );
-        self.sugarloaf
-            .render_with_grids_notify(&mut [], pre_present);
+        self.sugarloaf.render_with_grids(&mut []);
     }
 
     pub fn execute_palette_action(
@@ -3947,10 +3946,7 @@ impl Screen<'_> {
         }
     }
 
-    pub(crate) fn render(
-        &mut self,
-        pre_present: &dyn Fn(),
-    ) -> Option<crate::context::renderable::WindowUpdate> {
+    pub(crate) fn render(&mut self) -> Option<crate::context::renderable::WindowUpdate> {
         self.update_close_button_hover(self.mouse.x, self.mouse.y);
         if self.renderer.is_window_focused {
             self.context_manager.clear_current_bell();
@@ -4769,8 +4765,7 @@ impl Screen<'_> {
             }
 
             if should_present {
-                self.sugarloaf
-                    .render_with_grids_notify(&mut frame_grids, pre_present);
+                self.sugarloaf.render_with_grids(&mut frame_grids);
                 // A dropped frame (no drawable, e.g. right after wake)
                 // already consumed this frame's damage; without a retry
                 // the content is lost until unrelated PTY traffic.

@@ -53,7 +53,7 @@ pub struct Application<'a> {
 /// A command's running time for a notification: rounded to the
 /// millisecond, then every non-zero unit from the largest down, as in
 /// `1h 2m 3s`, `6s 200ms` or `1h 3s`.
-/// Asks the compositor for a frame callback before a frame is presented.
+/// Asks the compositor for a frame callback before a frame is drawn.
 /// Only Wayland has one; the other platforms have nothing to do.
 #[cfg(all(unix, not(target_os = "macos")))]
 fn pre_present_notify(window: &rio_window::window::Window) {
@@ -2479,17 +2479,12 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
 
                 match route.path {
                     RoutePath::Welcome => {
-                        let window = &route.window.winit_window;
-                        route
-                            .window
-                            .screen
-                            .render_welcome(&|| pre_present_notify(window));
+                        pre_present_notify(&route.window.winit_window);
+                        route.window.screen.render_welcome();
                     }
                     RoutePath::Terminal => {
-                        let window = &route.window.winit_window;
-                        if let Some(window_update) =
-                            route.window.screen.render(&|| pre_present_notify(window))
-                        {
+                        pre_present_notify(&route.window.winit_window);
+                        if let Some(window_update) = route.window.screen.render() {
                             use crate::context::renderable::{
                                 BackgroundState, WindowUpdate,
                             };

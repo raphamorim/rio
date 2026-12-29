@@ -925,20 +925,6 @@ impl Sugarloaf<'_> {
         &mut self,
         grids: &mut [(&mut crate::grid::GridRenderer, crate::grid::GridUniforms)],
     ) {
-        self.render_with_grids_notify(grids, &|| {});
-    }
-
-    /// [`Self::render_with_grids`] that calls `pre_present` right before
-    /// the frame is presented, and only when one is.
-    #[cfg_attr(
-        not(any(feature = "wgpu", target_os = "linux")),
-        allow(unused_variables)
-    )]
-    pub fn render_with_grids_notify(
-        &mut self,
-        grids: &mut [(&mut crate::grid::GridRenderer, crate::grid::GridUniforms)],
-        pre_present: &dyn Fn(),
-    ) {
         self.state.compute_dimensions();
         self.state.compute_updates(
             &mut self.renderer,
@@ -951,7 +937,7 @@ impl Sugarloaf<'_> {
         match self.ctx.inner {
             #[cfg(feature = "wgpu")]
             crate::context::ContextType::Wgpu(_) => {
-                self.render_wgpu(grids, pre_present);
+                self.render_wgpu(grids);
             }
             #[cfg(target_os = "macos")]
             crate::context::ContextType::Metal(_) => {
@@ -959,7 +945,7 @@ impl Sugarloaf<'_> {
             }
             #[cfg(target_os = "linux")]
             crate::context::ContextType::Vulkan(_) => {
-                self.render_vulkan(grids, pre_present);
+                self.render_vulkan(grids);
             }
             crate::context::ContextType::Cpu(_) => {
                 self.render_cpu(grids);
@@ -1039,7 +1025,6 @@ impl Sugarloaf<'_> {
     pub fn render_vulkan(
         &mut self,
         grids: &mut [(&mut crate::grid::GridRenderer, crate::grid::GridUniforms)],
-        pre_present: &dyn Fn(),
     ) {
         use crate::renderer::vulkan as vkr;
 
@@ -1142,7 +1127,6 @@ impl Sugarloaf<'_> {
         }
         vkr::cmd_release_image_to_present(&device, cmd, frame.image);
 
-        pre_present();
         if !ctx.present_frame(frame) {
             // The swapchain was out of date: the frame is lost.
             self.renderer.frame_dropped = true;
@@ -1156,7 +1140,6 @@ impl Sugarloaf<'_> {
     pub fn render_wgpu(
         &mut self,
         grids: &mut [(&mut crate::grid::GridRenderer, crate::grid::GridUniforms)],
-        pre_present: &dyn Fn(),
     ) {
         let ctx = match &mut self.ctx.inner {
             crate::context::ContextType::Wgpu(wgpu) => wgpu,
@@ -1287,7 +1270,6 @@ impl Sugarloaf<'_> {
             filters_brush.render(ctx, &mut encoder, &frame.texture, &frame.texture);
         }
         ctx.queue.submit(Some(encoder.finish()));
-        pre_present();
         ctx.queue.present(frame);
         self.reset();
     }
