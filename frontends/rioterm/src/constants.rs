@@ -12,6 +12,11 @@ pub const ADDITIONAL_PADDING_Y_ON_UNIFIED_TITLEBAR: f32 = 2.;
 #[cfg(target_os = "macos")]
 pub const TRAFFIC_LIGHT_PADDING: f64 = 12.;
 
+/// How far, in logical pixels, a pressed pointer must move before it drags a
+/// selection. A click that jitters by a pixel or two (across the middle of a
+/// cell, say) would otherwise select the character under it.
+pub const SELECTION_DRAG_THRESHOLD: f64 = 2.0;
+
 pub const MULTI_CLICK_THRESHOLD: std::time::Duration =
     std::time::Duration::from_millis(300);
 

@@ -2156,8 +2156,12 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                 route.window.screen.mouse.square_side = square_side;
 
                 if is_selecting {
-                    route.window.screen.update_selection(point, square_side);
-                    route.window.screen.context_manager.request_render();
+                    let threshold = crate::constants::SELECTION_DRAG_THRESHOLD
+                        * route.window.screen.sugarloaf.scale_factor() as f64;
+                    if route.window.screen.mouse.drag_has_started(threshold) {
+                        route.window.screen.update_selection(point, square_side);
+                        route.window.screen.context_manager.request_render();
+                    }
                 } else if cell_changed && route.window.screen.has_mouse_motion_and_drag()
                 {
                     // A drag is reported for a held button whose press was

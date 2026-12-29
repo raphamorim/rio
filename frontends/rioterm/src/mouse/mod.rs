@@ -50,6 +50,9 @@ pub struct Mouse {
     /// its release) and follows the link only when the release lands
     /// on the same hint.
     pub hint_click_latched: Option<crate::hints::HintMatch>,
+    /// Where the held press on the grid began, until its drag starts: see
+    /// [`Self::drag_has_started`].
+    drag_origin: Option<(f64, f64)>,
     /// Where the press of each button went.
     left_press: PressTarget,
     middle_press: PressTarget,
@@ -95,6 +98,7 @@ impl Default for Mouse {
             raw_y: 0.0,
             last_cell: None,
             hint_click_latched: None,
+            drag_origin: None,
             left_press: PressTarget::Nowhere,
             middle_press: PressTarget::Nowhere,
             right_press: PressTarget::Nowhere,
@@ -163,6 +167,27 @@ impl Mouse {
             MouseButton::Right => self.right_press = target,
             _ => {}
         }
+        if target == PressTarget::Grid {
+            self.drag_origin = Some((self.x, self.y));
+        } else if !self.is_selecting() {
+            self.drag_origin = None;
+        }
+    }
+
+    /// Whether the held press on the grid has moved enough, `threshold` in
+    /// physical pixels, to drag a selection. A click that jitters across
+    /// the middle of a cell has not: it would select the character under
+    /// it, and copy it. Once the pointer has moved that far, the drag has
+    /// started for as long as the press is held.
+    pub fn drag_has_started(&mut self, threshold: f64) -> bool {
+        let Some((x, y)) = self.drag_origin else {
+            return true;
+        };
+        if (self.x - x).hypot(self.y - y) <= threshold {
+            return false;
+        }
+        self.drag_origin = None;
+        true
     }
 
     /// Where the press of `button` went, asked once, by its release: the
@@ -356,6 +381,56 @@ pub mod test {
         // The middle button never selects.
         held(&mut mouse, MouseButton::Middle, PressTarget::Grid);
         assert!(!mouse.is_selecting());
+    }
+
+    // A click that jitters by a pixel or two has not started a drag, so it
+    // selects nothing; moving past the threshold starts it, for as long as
+    // the press is held.
+    #[test]
+    fn a_click_that_jitters_does_not_start_a_drag() {
+        let mut mouse = Mouse {
+            x: 50.0,
+            y: 10.0,
+            ..Default::default()
+        };
+        held(&mut mouse, MouseButton::Left, PressTarget::Grid);
+
+        mouse.x = 51.0;
+        assert!(!mouse.drag_has_started(2.0), "one pixel is a jitter");
+        mouse.x = 52.0;
+        assert!(!mouse.drag_has_started(2.0), "the threshold itself is not");
+        mouse.x = 53.0;
+        assert!(mouse.drag_has_started(2.0));
+
+        mouse.x = 50.0;
+        assert!(
+            mouse.drag_has_started(2.0),
+            "back near the start, still dragging"
+        );
+    }
+
+    // The next press waits for its own drag, and a button that is not a
+    // press on the grid has no gate.
+    #[test]
+    fn each_press_on_the_grid_waits_for_its_own_drag() {
+        let mut mouse = Mouse {
+            x: 50.0,
+            ..Default::default()
+        };
+        held(&mut mouse, MouseButton::Left, PressTarget::Grid);
+        mouse.x = 60.0;
+        assert!(mouse.drag_has_started(2.0));
+        mouse.set_button_state(MouseButton::Left, ElementState::Released);
+        mouse.take_press(MouseButton::Left);
+
+        held(&mut mouse, MouseButton::Left, PressTarget::Grid);
+        assert!(
+            !mouse.drag_has_started(2.0),
+            "a new press, from where it is"
+        );
+
+        held(&mut mouse, MouseButton::Left, PressTarget::Nowhere);
+        assert!(mouse.drag_has_started(2.0), "nothing to wait for");
     }
 
     // The release asks where its press went once, and ends it: the next
