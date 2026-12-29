@@ -27,7 +27,7 @@ pub fn setup(
         .filter_map(|trigger| match parse_hotkey(&trigger) {
             Ok(hotkey) => Some((trigger, hotkey)),
             Err(err) => {
-                tracing::warn!("quake hotkey '{trigger}': {err}");
+                log::warn!("quake hotkey '{trigger}': {err}");
                 None
             }
         })
@@ -39,7 +39,7 @@ pub fn setup(
     let manager = match GlobalHotKeyManager::new() {
         Ok(manager) => manager,
         Err(err) => {
-            tracing::warn!("global hotkeys unavailable: {err}");
+            log::warn!("global hotkeys unavailable: {err}");
             return None;
         }
     };
@@ -49,9 +49,9 @@ pub fn setup(
         match manager.register(hotkey) {
             Ok(()) => {
                 registered = true;
-                tracing::info!("registered global hotkey: {trigger}");
+                log::info!("registered global hotkey: {trigger}");
             }
-            Err(err) => tracing::warn!("quake hotkey '{trigger}': {err}"),
+            Err(err) => log::warn!("quake hotkey '{trigger}': {err}"),
         }
     }
     if !registered {

@@ -13,9 +13,9 @@ pub enum ClipboardType {
 // `ClipboardType` enum above, so the rest is gated behind the `clipboard`
 // feature.
 #[cfg(feature = "clipboard")]
-use raw_window_handle::RawDisplayHandle;
+use log::warn;
 #[cfg(feature = "clipboard")]
-use tracing::warn;
+use raw_window_handle::RawDisplayHandle;
 
 #[cfg(feature = "clipboard")]
 use copypasta::nop_clipboard::NopClipboardContext;
@@ -91,6 +91,13 @@ impl Default for Clipboard {
 
 #[cfg(feature = "clipboard")]
 impl Clipboard {
+    /// Whether there is a primary selection to write: on X11 and Wayland,
+    /// not on macOS and Windows, nor with the no-op clipboard. A caller
+    /// builds the text to write only when there is.
+    pub fn has_selection(&self) -> bool {
+        self.selection.is_some()
+    }
+
     pub fn set(&mut self, ty: ClipboardType, text: impl Into<String>) {
         let clipboard = match (ty, &mut self.selection) {
             (ClipboardType::Selection, Some(provider)) => provider,
@@ -116,5 +123,16 @@ impl Clipboard {
             }
             Ok(text) => text,
         }
+    }
+}
+
+#[cfg(all(test, feature = "clipboard"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_no_op_clipboard_has_no_primary_selection() {
+        let clipboard = Clipboard::new_nop();
+        assert!(!clipboard.has_selection());
     }
 }

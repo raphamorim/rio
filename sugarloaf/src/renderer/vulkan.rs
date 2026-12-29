@@ -186,7 +186,7 @@ impl VulkanRenderer {
             .unwrap_or(false);
 
         if bootstrap_visible {
-            tracing::info!("Vulkan bootstrap rect enabled (RIO_VULKAN_BOOTSTRAP set)");
+            log::info!("Vulkan bootstrap rect enabled (RIO_VULKAN_BOOTSTRAP set)");
         }
 
         // Quad pipeline construction.

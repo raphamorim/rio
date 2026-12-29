@@ -819,7 +819,7 @@ mod tests {
 
         // Create 1 line of scrollback.
         for _ in 0..20 {
-            term.newline();
+            term.linefeed();
         }
 
         let mut cursor = ViModeCursor::new(Pos::new(Line(0), Column(0)));
@@ -840,7 +840,7 @@ mod tests {
 
         // Create 40 lines of scrollback.
         for _ in 0..59 {
-            term.newline();
+            term.linefeed();
         }
 
         let mut cursor = ViModeCursor::new(Pos::new(Line(19), Column(0)));
@@ -864,7 +864,7 @@ mod tests {
 
         // Create 40 lines of scrollback.
         for _ in 0..59 {
-            term.newline();
+            term.linefeed();
         }
 
         let mut cursor = ViModeCursor::new(Pos::new(Line(-40), Column(0)));

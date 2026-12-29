@@ -29,7 +29,7 @@ use crate::config::colors::ColorRgb;
 use rio_graphics::{ColorType, GraphicData, GraphicId, MAX_GRAPHIC_DIMENSIONS};
 
 use crate::performer::parser::Params;
-use tracing::trace;
+use log::trace;
 
 /// Type for color registers.
 #[derive(Copy, Clone, Default, Debug, PartialEq, Eq)]

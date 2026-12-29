@@ -1,5 +1,8 @@
 #![allow(clippy::single_match)]
 
+#[path = "util/logger.rs"]
+mod logger;
+
 // Limit this example to only compatible platforms.
 #[cfg(any(
     windows_platform,
@@ -60,7 +63,7 @@ fn main() -> std::process::ExitCode {
 
     let mut event_loop = EventLoop::new().unwrap();
 
-    tracing_subscriber::fmt::init();
+    logger::init();
 
     let mut app = PumpDemo::default();
 

@@ -8,7 +8,7 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::{fmt, mem};
 
-use ::tracing::{error, info};
+use ::log::{error, info};
 use cursor_icon::CursorIcon;
 #[cfg(not(any(android_platform, ios_platform)))]
 use raw_window_handle::{DisplayHandle, HasDisplayHandle};
@@ -37,8 +37,8 @@ use rio_window::platform::startup_notify::{
     WindowExtStartupNotify,
 };
 
-#[path = "util/tracing.rs"]
-mod tracing;
+#[path = "util/logger.rs"]
+mod logger;
 
 /// The amount of points to around the window for drag resize direction calculations.
 const BORDER_SIZE: f64 = 20.;
@@ -47,7 +47,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     #[cfg(web_platform)]
     console_error_panic_hook::set_once();
 
-    tracing::init();
+    logger::init();
 
     let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
     let _event_loop_proxy = event_loop.create_proxy();

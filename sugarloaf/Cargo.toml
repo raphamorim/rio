@@ -44,7 +44,7 @@ targets = [
 # downstream crate (`frontends/rioterm/Cargo.toml`).
 wgpu = { workspace = true, optional = true }
 bytemuck = { workspace = true }
-tracing = { workspace = true }
+log = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 image_rs = { workspace = true }
 rio-graphics = { workspace = true, features = ["glyph"] }

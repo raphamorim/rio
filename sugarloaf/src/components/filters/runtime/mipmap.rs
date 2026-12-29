@@ -4,8 +4,8 @@
 // https://github.com/SnowflakePowered/librashader/blob/master/LICENSE.md
 
 use librashader_common::map::FastHashMap;
+use log::debug;
 use std::borrow::Cow;
-use tracing::debug;
 
 pub struct MipmapGen {
     shader: wgpu::ShaderModule,

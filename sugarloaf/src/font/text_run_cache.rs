@@ -1,7 +1,7 @@
+use log::debug;
 use std::hash::Hasher;
 use std::mem::MaybeUninit;
 use std::sync::Arc;
-use tracing::debug;
 use wyhash::WyHash;
 
 /// Number of buckets (power of 2 for fast modulo via bitmask)

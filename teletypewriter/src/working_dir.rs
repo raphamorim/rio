@@ -72,7 +72,7 @@ pub fn resolve_working_dir(dir: &Option<String>) -> Option<String> {
     match check_working_dir(dir.as_deref()?) {
         Ok(dir) => dir,
         Err(why) => {
-            tracing::warn!("working-dir {why}; inheriting the current directory");
+            log::warn!("working-dir {why}; inheriting the current directory");
             None
         }
     }
@@ -113,7 +113,7 @@ pub fn resolve_host_working_dir(dir: &Option<String>) -> Option<String> {
     match checked {
         Ok(dir) => dir,
         Err(why) => {
-            tracing::warn!("working-dir {why}; inheriting the current directory");
+            log::warn!("working-dir {why}; inheriting the current directory");
             None
         }
     }

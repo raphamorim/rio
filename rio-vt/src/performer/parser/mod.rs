@@ -17,8 +17,12 @@
 
 use std::str;
 
+mod checkpoint;
+mod continuation;
 mod params;
 
+pub use checkpoint::StringKind;
+pub(crate) use continuation::Continuation;
 pub use params::{Params, ParamsIter};
 
 const MAX_INTERMEDIATES: usize = 4;
@@ -198,7 +202,7 @@ impl Parser {
 
         while i != bytes.len() {
             match self.state {
-                State::Ground => i += self.advance_ground(performer, &bytes[i..]),
+                State::Ground => i += self.advance_ground_fused(performer, &bytes[i..]),
                 State::CsiParam => {
                     i += self.advance_csi_param_run(performer, &bytes[i..])
                 }
@@ -225,6 +229,203 @@ impl Parser {
                 }
             }
         }
+    }
+
+    /// The previous `advance`, the oracle for `fastpath_tests`.
+    #[cfg(test)]
+    fn advance_reference<P: Perform>(&mut self, performer: &mut P, bytes: &[u8]) {
+        let mut i = 0;
+        if self.partial_utf8_len != 0 {
+            i += self.advance_partial_utf8(performer, bytes);
+        }
+        while i != bytes.len() {
+            match self.state {
+                State::Ground => i += self.advance_ground(performer, &bytes[i..]),
+                State::CsiParam => {
+                    i += self.advance_csi_param_run(performer, &bytes[i..])
+                }
+                State::OscString => {
+                    i += self.advance_osc_string_run(performer, &bytes[i..])
+                }
+                State::ApcString => {
+                    i += self.advance_apc_string_run(performer, &bytes[i..])
+                }
+                State::SosString => {
+                    i += self.advance_sos_string_run(performer, &bytes[i..])
+                }
+                State::PmString => {
+                    i += self.advance_pm_string_run(performer, &bytes[i..])
+                }
+                State::DcsPassthrough => {
+                    i += self.advance_dcs_passthrough_run(performer, &bytes[i..])
+                }
+                _ => {
+                    let byte = bytes[i];
+                    self.change_state(performer, byte);
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    /// Ground state, including escapes that return to ground, without
+    /// going back through `advance`.
+    #[inline]
+    fn advance_ground_fused<P: Perform>(
+        &mut self,
+        performer: &mut P,
+        bytes: &[u8],
+    ) -> usize {
+        let mut i = 0;
+        while i < bytes.len() {
+            let n = find_non_printable(&bytes[i..]);
+            if n != 0 {
+                // SAFETY: every byte in 0x20..=0x7E is valid 1-byte UTF-8.
+                let chunk = unsafe { str::from_utf8_unchecked(&bytes[i..i + n]) };
+                performer.print_str(chunk);
+                i += n;
+                if i == bytes.len() {
+                    break;
+                }
+            }
+
+            let byte = bytes[i];
+            if byte == 0x1B {
+                self.reset_params();
+                if bytes.get(i + 1) == Some(&b'[') {
+                    self.state = State::CsiEntry;
+                    i += 2;
+                    i += self.advance_csi_fast(performer, &bytes[i..]);
+                } else {
+                    self.state = State::Escape;
+                    i += 1;
+                    i += self.advance_escape_inline(performer, &bytes[i..]);
+                }
+                if self.state != State::Ground {
+                    return i;
+                }
+            } else if byte < 0x80 {
+                performer.execute(byte);
+                i += 1;
+            } else if let Some(n) = single_codepoint_before_esc(&bytes[i..]) {
+                let cp = utf8_decode_valid(&bytes[i..i + n]);
+                if (0x80..=0x9F).contains(&cp) {
+                    performer.execute(cp as u8);
+                } else {
+                    performer.print_codepoints(&[cp]);
+                }
+                i += n;
+            } else {
+                match memchr::memchr(0x1B, &bytes[i..]) {
+                    Some(n) => {
+                        self.ground_dispatch(performer, &bytes[i..i + n]);
+                        i += n;
+                    }
+                    None => {
+                        return i + self.advance_ground_no_esc(performer, &bytes[i..])
+                    }
+                }
+            }
+        }
+        i
+    }
+
+    /// `Escape` and `EscapeIntermediate` through the per-byte handlers;
+    /// stops at any other state.
+    #[inline(never)]
+    fn advance_escape_inline<P: Perform>(
+        &mut self,
+        performer: &mut P,
+        bytes: &[u8],
+    ) -> usize {
+        let mut i = 0;
+        while i < bytes.len() {
+            match self.state {
+                State::Escape => {
+                    let byte = bytes[i];
+                    i += 1;
+                    if byte == b'[' {
+                        self.reset_params();
+                        self.state = State::CsiEntry;
+                        i += self.advance_csi_fast(performer, &bytes[i..]);
+                    } else {
+                        self.advance_esc(performer, byte);
+                    }
+                }
+                State::EscapeIntermediate => {
+                    self.advance_esc_intermediate(performer, bytes[i]);
+                    i += 1;
+                }
+                _ => break,
+            }
+        }
+        i
+    }
+
+    /// `CsiEntry`, `CsiParam` and `CsiIntermediate` with the same
+    /// transitions as the per-byte handlers. Any other byte stops the loop
+    /// with the state written back for the generic machine.
+    #[inline(always)]
+    fn advance_csi_fast<P: Perform>(&mut self, performer: &mut P, bytes: &[u8]) -> usize {
+        let mut state = self.state;
+        let mut param = self.param;
+        let mut full = self.params.is_full();
+        let mut i = 0;
+        while i < bytes.len() {
+            let byte = bytes[i];
+            match byte {
+                0x30..=0x39 if state != State::CsiIntermediate => {
+                    if full {
+                        self.ignoring = true;
+                    } else {
+                        param = param
+                            .saturating_mul(10)
+                            .saturating_add((byte - b'0') as u16);
+                    }
+                    state = State::CsiParam;
+                }
+                0x3B if state != State::CsiIntermediate => {
+                    if full {
+                        self.ignoring = true;
+                    } else {
+                        self.params.push(param);
+                        param = 0;
+                        full = self.params.is_full();
+                    }
+                    state = State::CsiParam;
+                }
+                0x3A if state != State::CsiIntermediate => {
+                    if full {
+                        self.ignoring = true;
+                    } else {
+                        self.params.extend(param);
+                        param = 0;
+                        full = self.params.is_full();
+                    }
+                    state = State::CsiParam;
+                }
+                0x3C..=0x3F if state == State::CsiEntry => {
+                    self.action_collect(byte);
+                    state = State::CsiParam;
+                }
+                0x20..=0x2F => {
+                    self.action_collect(byte);
+                    state = State::CsiIntermediate;
+                }
+                0x40..=0x7E => {
+                    self.param = param;
+                    self.action_csi_dispatch(performer, byte);
+                    return i + 1;
+                }
+                0x00..=0x17 | 0x19 | 0x1C..=0x1F => performer.execute(byte),
+                0x7F => (),
+                _ => break,
+            }
+            i += 1;
+        }
+        self.state = state;
+        self.param = param;
+        i
     }
 
     /// Consume a run of bytes while in `CsiParam`, accumulating digit
@@ -429,7 +630,10 @@ impl Parser {
     #[inline(always)]
     fn advance_dcs_passthrough<P: Perform>(&mut self, performer: &mut P, byte: u8) {
         match byte {
-            0x00..=0x17 | 0x19 | 0x1C..=0x7E => performer.put(byte),
+            // Bytes from 0x80 up are payload, 0x9C (8-bit ST) included: a
+            // DCS carries UTF-8 ("Ü" is C3 9C), which C1 controls would cut
+            // short. It ends with ESC \ (7-bit ST), or CAN or SUB.
+            0x00..=0x17 | 0x19 | 0x1C..=0x7E | 0x80..=0xFF => performer.put(byte),
             0x18 | 0x1A => {
                 performer.unhook();
                 performer.execute(byte);
@@ -441,11 +645,6 @@ impl Parser {
                 self.state = State::Escape
             }
             0x7F => (),
-            0x9C => {
-                performer.unhook();
-                self.state = State::Ground
-            }
-            _ => (),
         }
     }
 
@@ -627,7 +826,9 @@ impl Parser {
                 self.state = State::Ground
             }
             0x18 | 0x1A => {
-                self.osc_end(performer, byte);
+                // Cancelled: nothing is dispatched.
+                self.osc_raw.clear();
+                self.osc_num_params = 0;
                 performer.execute(byte);
                 self.state = State::Ground
             }
@@ -863,7 +1064,7 @@ impl Parser {
 
     fn osc_end<P: Perform>(&mut self, performer: &mut P, byte: u8) {
         if self.osc_raw.overflowed {
-            tracing::warn!("discarding OSC sequence over {MAX_OSC_BYTES} bytes");
+            log::warn!("discarding OSC sequence over {MAX_OSC_BYTES} bytes");
         } else {
             self.push_osc_param();
             self.osc_dispatch(performer, byte);
@@ -898,13 +1099,8 @@ impl Parser {
         performer.osc_dispatch(&slices[..self.osc_num_params], byte == 0x07);
     }
 
-    /// Advance the parser state from ground.
-    ///
-    /// Single-pass shape: `memchr` finds the next ESC, then
-    /// [`Self::ground_dispatch`] walks the prefix, decoding non-ASCII runs
-    /// through `simdutf` with inline Maximal-Subpart U+FFFD replacement for
-    /// invalid UTF-8. The separate `validate` pass the previous shape ran
-    /// is gone — validation is fused into the decode call.
+    /// The previous ground handler, used by `advance_reference`.
+    #[cfg(test)]
     #[inline]
     fn advance_ground<P: Perform>(&mut self, performer: &mut P, bytes: &[u8]) -> usize {
         // Find the next escape character.
@@ -950,6 +1146,27 @@ impl Parser {
         } else {
             num_bytes
         }
+    }
+
+    /// Ground bytes without ESC; a trailing partial UTF-8 sequence is
+    /// stashed for the next call.
+    #[inline]
+    fn advance_ground_no_esc<P: Perform>(
+        &mut self,
+        performer: &mut P,
+        bytes: &[u8],
+    ) -> usize {
+        let process_len = trim_valid_partial_utf8(bytes);
+        self.ground_dispatch(performer, &bytes[..process_len]);
+
+        if process_len < bytes.len() {
+            let partial = &bytes[process_len..];
+            let dst_start = self.partial_utf8_len;
+            let dst_end = dst_start + partial.len();
+            self.partial_utf8[dst_start..dst_end].copy_from_slice(partial);
+            self.partial_utf8_len = dst_end;
+        }
+        bytes.len()
     }
 
     /// Advance the parser while processing a partial utf8 codepoint.
@@ -1208,6 +1425,48 @@ impl Parser {
     }
 }
 
+/// Length of a well-formed multi-byte UTF-8 sequence at the start of
+/// `bytes` that is immediately followed by ESC.
+#[inline(always)]
+fn single_codepoint_before_esc(bytes: &[u8]) -> Option<usize> {
+    let lead = bytes[0];
+    let n = match lead {
+        0xC2..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF4 => 4,
+        _ => return None,
+    };
+    if bytes.get(n) != Some(&0x1B) {
+        return None;
+    }
+    let (lo, hi) = match lead {
+        0xE0 => (0xA0, 0xBF),
+        0xED => (0x80, 0x9F),
+        0xF0 => (0x90, 0xBF),
+        0xF4 => (0x80, 0x8F),
+        _ => (0x80, 0xBF),
+    };
+    if !(lo..=hi).contains(&bytes[1]) {
+        return None;
+    }
+    if bytes[2..n].iter().all(|&b| (b & 0xC0) == 0x80) {
+        Some(n)
+    } else {
+        None
+    }
+}
+
+/// Decode a sequence already checked by [`single_codepoint_before_esc`].
+#[inline(always)]
+fn utf8_decode_valid(bytes: &[u8]) -> u32 {
+    let b = |k: usize| (bytes[k] & 0x3F) as u32;
+    match bytes.len() {
+        2 => ((bytes[0] & 0x1F) as u32) << 6 | b(1),
+        3 => ((bytes[0] & 0x0F) as u32) << 12 | b(1) << 6 | b(2),
+        _ => ((bytes[0] & 0x07) as u32) << 18 | b(1) << 12 | b(2) << 6 | b(3),
+    }
+}
+
 /// Position of the first byte outside printable ASCII (`0x20..=0x7E`),
 /// via a SWAR scan (eight bytes per iteration, little-endian). An
 /// early-exit iterator scan does not vectorize; this does the range
@@ -1298,9 +1557,8 @@ fn find_string_c0(bytes: &[u8]) -> usize {
 }
 
 /// First index whose byte ends a DCS passthrough run. The put class is
-/// `0x00..=0x17 | 0x19 | 0x1C..=0x7E`; everything else (CAN, SUB, ESC,
-/// DEL, and all bytes above 0x7E) is a terminator or ignored and goes
-/// through the per-byte state machine.
+/// everything but CAN, SUB, ESC and DEL, which end the string or are
+/// ignored and go through the per-byte state machine.
 fn find_dcs_boundary(bytes: &[u8]) -> usize {
     const LO: u64 = 0x0101_0101_0101_0101;
     const HI: u64 = 0x8080_8080_8080_8080;
@@ -1317,17 +1575,16 @@ fn find_dcs_boundary(bytes: &[u8]) -> usize {
     let len = bytes.len();
     while i + 8 <= len {
         let w = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
-        let ge80 = w & HI;
         let x = w ^ (LO * 0x7F);
         let eq7f = x.wrapping_sub(LO) & !x & HI;
-        let stop = ge80 | eq7f | eq(w, 0x18) | eq(w, 0x1A) | eq(w, 0x1B);
+        let stop = eq7f | eq(w, 0x18) | eq(w, 0x1A) | eq(w, 0x1B);
         if stop != 0 {
             return i + (stop.trailing_zeros() as usize) / 8;
         }
         i += 8;
     }
     while i < len {
-        if matches!(bytes[i], 0x18 | 0x1A | 0x1B | 0x7F) || bytes[i] >= 0x80 {
+        if matches!(bytes[i], 0x18 | 0x1A | 0x1B | 0x7F) {
             return i;
         }
         i += 1;
@@ -1624,6 +1881,9 @@ pub trait Perform {
     /// encountered.
     fn apc_end(&mut self) {}
 }
+
+#[cfg(test)]
+mod fastpath_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2377,13 +2637,14 @@ mod tests {
 
     #[test]
     fn dcs_reset() {
-        const INPUT: &[u8] = b"\x1b[3;1\x1bP1$tx\x9c";
+        const INPUT: &[u8] = b"\x1b[3;1\x1bP1$tx\x1b\\";
         let mut dispatcher = Dispatcher::default();
         let mut parser = Parser::default();
 
         parser.advance(&mut dispatcher, INPUT);
 
-        assert_eq!(dispatcher.dispatched.len(), 3);
+        // (The ST's `\` is an escape of its own.)
+        assert_eq!(dispatcher.dispatched.len(), 4);
         match &dispatcher.dispatched[0] {
             Sequence::DcsHook(params, intermediates, ignore, _) => {
                 assert_eq!(intermediates, b"$");
@@ -2398,13 +2659,14 @@ mod tests {
 
     #[test]
     fn parse_dcs() {
-        const INPUT: &[u8] = b"\x1bP0;1|17/ab\x9c";
+        const INPUT: &[u8] = b"\x1bP0;1|17/ab\x1b\\";
         let mut dispatcher = Dispatcher::default();
         let mut parser = Parser::default();
 
         parser.advance(&mut dispatcher, INPUT);
 
-        assert_eq!(dispatcher.dispatched.len(), 7);
+        // (The ST's `\` is an escape of its own.)
+        assert_eq!(dispatcher.dispatched.len(), 8);
         match &dispatcher.dispatched[0] {
             Sequence::DcsHook(params, _, _, c) => {
                 assert_eq!(params, &[[0], [1]]);

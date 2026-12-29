@@ -5,12 +5,12 @@
 use crate::ansi::sixel;
 use crate::config::colors::ColorRgb;
 use crate::crosswords::grid::Dimensions;
+use log::debug;
 use parking_lot::Mutex;
 use rio_graphics::{GraphicData, GraphicId};
 use rustc_hash::FxHashMap;
 use std::mem;
 use std::sync::Arc;
-use tracing::debug;
 
 #[derive(Debug, Clone)]
 pub struct UpdateQueues {
@@ -1145,7 +1145,7 @@ impl Graphics {
         required_bytes: usize,
         used_ids: &std::collections::HashSet<u64>,
     ) -> bool {
-        use tracing::debug;
+        use log::debug;
 
         if self.total_bytes + required_bytes <= self.total_limit {
             return true; // No eviction needed

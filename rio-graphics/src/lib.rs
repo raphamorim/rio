@@ -442,7 +442,7 @@ impl GraphicData {
         width = cmp::min(width, MAX_GRAPHIC_DIMENSIONS[0]);
         height = cmp::min(height, MAX_GRAPHIC_DIMENSIONS[1]);
 
-        tracing::trace!("Resize new graphic to width={}, height={}", width, height,);
+        log::trace!("Resize new graphic to width={}, height={}", width, height,);
 
         // Create a new DynamicImage to resize the graphic.
         let dynimage = match self.color_type {

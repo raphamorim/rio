@@ -44,7 +44,7 @@ impl XConnection {
             self.flush_requests()?;
             Ok(true)
         } else {
-            tracing::error!(
+            log::error!(
                 "Could not select XKB events: The XKB extension is not initialized!"
             );
             Ok(false)

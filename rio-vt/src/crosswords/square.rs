@@ -133,16 +133,23 @@ bitflags! {
     pub struct CellFlags: u8 {
  /// Soft-wrap continuation marker on the last cell of a wrapped line.
         const WRAPLINE         = 1 << 0;
- /// Cell carries graphics data (sixel / iTerm2 inline image piece).
- /// Look up the actual graphic in `Grid::extras_table` via `extras_id`.
-        // Bit 1 is reserved (was the per-cell graphics flag before
-        // sixel/iTerm2 moved to placements).
-        const RESERVED_GRAPHICS = 1 << 1;
+        const SEMANTIC_INPUT   = 1 << 1;
  /// Cell carries hyperlink metadata. Lookup via extras_id.
         const HYPERLINK        = 1 << 2;
- /// Cell carries multi-codepoint grapheme cluster. Lookup via extras_id.
+ /// Cell carries zero-width marks, stored in its row's `marks`.
         const GRAPHEME         = 1 << 3;
+        const SEMANTIC_PROMPT  = 1 << 4;
+ /// Written under DECSCA 1: selective erase (DECSED, DECSEL) skips it.
+        const PROTECTED        = 1 << 5;
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+pub enum SemanticContent {
+    #[default]
+    Output,
+    Input,
+    Prompt,
 }
 
 /// Counter for hyperlinks without explicit ID.
@@ -166,16 +173,23 @@ impl Hyperlink {
     pub fn uri(&self) -> &str {
         &self.inner.uri
     }
+
+    /// The link came without an id (OSC 8's `id=`), and rio made one up.
+    pub(crate) fn has_implicit_id(&self) -> bool {
+        self.inner.implicit
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct HyperlinkInner {
     id: String,
     uri: String,
+    implicit: bool,
 }
 
 impl HyperlinkInner {
     pub fn new<T: ToString>(id: Option<T>, uri: T) -> Self {
+        let implicit = id.is_none();
         let id = match id {
             Some(id) => id.to_string(),
             None => {
@@ -190,6 +204,7 @@ impl HyperlinkInner {
         Self {
             id,
             uri: uri.to_string(),
+            implicit,
         }
     }
 }
@@ -199,9 +214,15 @@ pub type ExtrasId = u16;
 
 /// Storage for the rare per-cell data that used to live inside `CellExtra`.
 /// Allocated only for cells that need it; pooled in a `Vec` on the grid.
+///
+/// Zero-width marks are not here: they live in the row's `marks`,
+/// keyed by column and gated by `CellFlags::GRAPHEME`.
+///
+/// TODO: move hyperlinks and glyph bindings out of the cell into a map
+/// keyed by cell position as well and drop the 16-bit `extras_id`,
+/// freeing 16 bits of the cell for new fields.
 #[derive(Default, Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Extras {
-    pub zerowidth: Vec<char>,
     pub hyperlink: Option<Hyperlink>,
     /// The Glyph Protocol registration this block codepoint was printed
     /// with, as its registry version (spec §6.3). The cell draws that
@@ -212,7 +233,7 @@ pub struct Extras {
 impl Extras {
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.zerowidth.is_empty() && self.hyperlink.is_none() && self.glyph.is_none()
+        self.hyperlink.is_none() && self.glyph.is_none()
     }
 }
 
@@ -254,6 +275,55 @@ impl Square {
         Square(template.0 | cp)
     }
 
+    /// The cell's byte when it is plain ASCII text in style `style`: a
+    /// narrow codepoint cell with no extras, no link, no grapheme (the
+    /// soft-wrap marker aside), holding a printable ASCII character or
+    /// nothing (a space). One mask and compare, for serializers whose
+    /// cells mostly look like that.
+    #[inline(always)]
+    pub(crate) fn ascii_in_style(self, style: StyleId) -> Option<u8> {
+        self.ascii_in(style, None)
+    }
+
+    /// [`Self::ascii_in_style`], for a cell in the link whose extras id is
+    /// `link` (its extras holding that link and nothing else), or in none.
+    #[inline(always)]
+    pub(crate) fn ascii_in(self, style: StyleId, link: Option<ExtrasId>) -> Option<u8> {
+        const WRAPLINE_BIT: u64 = (CellFlags::WRAPLINE.bits() as u64) << CELL_FLAGS_SHIFT;
+        const LINK_BIT: u64 = (CellFlags::HYPERLINK.bits() as u64) << CELL_FLAGS_SHIFT;
+        let rest = self.0 & !(CODEPOINT_MASK | WRAPLINE_BIT);
+        let mut want = (style as u64) << STYLE_ID_SHIFT;
+        if let Some(id) = link {
+            want |= ((id as u64) << EXTRAS_ID_SHIFT) | LINK_BIT;
+        }
+        if rest != want {
+            return None;
+        }
+        match self.0 & CODEPOINT_MASK {
+            0 => Some(b' '),
+            cp @ 0x20..=0x7e => Some(cp as u8),
+            _ => None,
+        }
+    }
+
+    /// Whether the cell is text in `style` and `link` as for
+    /// [`Self::ascii_in`]: any character, with or without marks, of any
+    /// width.
+    #[inline(always)]
+    pub(crate) fn is_text_in(self, style: StyleId, link: Option<ExtrasId>) -> bool {
+        const MARKS_BIT: u64 = (CellFlags::GRAPHEME.bits() as u64) << CELL_FLAGS_SHIFT;
+        Square(self.0 & !(CODEPOINT_MASK | WIDE_MASK | MARKS_BIT))
+            .ascii_in(style, link)
+            .is_some()
+    }
+
+    /// The cell's byte when it is plain ASCII text in any style: like
+    /// [`Self::ascii_in_style`], for text without attributes.
+    #[inline(always)]
+    pub(crate) fn ascii(self) -> Option<u8> {
+        self.ascii_in_style(self.style_id())
+    }
+
     /// Read the underlying packed bits. Used by render hot loops that want
     /// to extract multiple fields from a single cell load — calling the
     /// individual accessors would otherwise reload the cell from memory
@@ -266,7 +336,7 @@ impl Square {
     /// The cell's base character only.
     ///
     /// This is **not** the cell's full text: combining marks, ZWJ joiners and
-    /// variation selectors live in [`Extras::zerowidth`], so reading only this
+    /// variation selectors live in the row's `marks`, so reading only this
     /// silently drops them. Use `Grid::cell_text` when you want the text.
     #[inline]
     pub fn c(self) -> char {
@@ -323,6 +393,30 @@ impl Square {
         let mut cur = self.cell_flags();
         cur.remove(f);
         self.set_cell_flags(cur);
+    }
+
+    #[inline]
+    pub fn semantic_content(self) -> SemanticContent {
+        let flags = self.cell_flags();
+        if flags.contains(CellFlags::SEMANTIC_PROMPT) {
+            SemanticContent::Prompt
+        } else if flags.contains(CellFlags::SEMANTIC_INPUT) {
+            SemanticContent::Input
+        } else {
+            SemanticContent::Output
+        }
+    }
+
+    #[inline]
+    pub fn set_semantic_content(&mut self, content: SemanticContent) {
+        let mut flags = self.cell_flags();
+        flags.remove(CellFlags::SEMANTIC_INPUT | CellFlags::SEMANTIC_PROMPT);
+        match content {
+            SemanticContent::Output => {}
+            SemanticContent::Input => flags.insert(CellFlags::SEMANTIC_INPUT),
+            SemanticContent::Prompt => flags.insert(CellFlags::SEMANTIC_PROMPT),
+        }
+        self.set_cell_flags(flags);
     }
 
     #[inline]
@@ -505,12 +599,26 @@ impl Square {
 
     #[inline]
     pub fn has_grapheme(self) -> bool {
-        self.contains_cell_flag(CellFlags::GRAPHEME)
+        self.contains_cell_flag(CellFlags::GRAPHEME) && !self.is_bg_only()
     }
 
     #[inline]
     pub fn has_hyperlink(self) -> bool {
         self.contains_cell_flag(CellFlags::HYPERLINK)
+    }
+
+    #[inline]
+    pub fn is_protected(self) -> bool {
+        self.contains_cell_flag(CellFlags::PROTECTED)
+    }
+
+    #[inline]
+    pub fn set_protected(&mut self, on: bool) {
+        if on {
+            self.insert_cell_flag(CellFlags::PROTECTED);
+        } else {
+            self.remove_cell_flag(CellFlags::PROTECTED);
+        }
     }
 }
 
@@ -534,7 +642,15 @@ impl GridSquare for Square {
             && self.style_id() == DEFAULT_STYLE_ID
             && self.extras_id().is_none()
             && !self.contains_cell_flag(CellFlags::WRAPLINE)
+            && !self.contains_cell_flag(CellFlags::GRAPHEME)
             && matches!(self.wide(), Wide::Narrow)
+    }
+
+    #[inline]
+    fn is_fill(&self) -> bool {
+        self.0 & (CELL_FLAGS_MASK | WIDE_MASK) == 0
+            && (self.is_bg_only()
+                || (self.c() == '\0' && self.extras_id_checked().is_none()))
     }
 
     #[inline]
@@ -553,22 +669,34 @@ pub trait LineLength {
     fn line_length(&self) -> Column;
 }
 
-impl LineLength for Row<Square> {
+impl LineLength for [Square] {
     fn line_length(&self) -> Column {
         let mut length = Column(0);
 
-        if self[Column(self.len() - 1)].wrapline() {
+        if self[self.len() - 1].wrapline() {
             return Column(self.len());
         }
 
-        for (index, cell) in self[..].iter().rev().enumerate() {
-            if cell.c() != '\0' || cell.has_extras() {
+        for (index, cell) in self.iter().rev().enumerate() {
+            if cell.c() != '\0' || cell.has_extras() || cell.has_grapheme() {
                 length = Column(self.len() - index);
                 break;
             }
         }
 
         length
+    }
+}
+
+impl LineLength for crate::crosswords::grid::view::RowRef<'_, Square> {
+    fn line_length(&self) -> Column {
+        self.cells().line_length()
+    }
+}
+
+impl LineLength for Row<Square> {
+    fn line_length(&self) -> Column {
+        self.inner.line_length()
     }
 }
 

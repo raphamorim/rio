@@ -555,7 +555,7 @@ impl<T: 'static> EventLoop<T> {
                 }
             }
             other => {
-                tracing::warn!("unhandled event: {:?}", other);
+                log::warn!("unhandled event: {:?}", other);
             }
         }
     }

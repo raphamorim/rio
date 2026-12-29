@@ -218,7 +218,7 @@ pub fn configure_window(winit_window: &Window, config: &Config) {
                 "ctrl" | "control" => mask |= ModifiersState::CONTROL,
                 "alt" | "option" => mask |= ModifiersState::ALT,
                 "super" | "cmd" | "command" => mask |= ModifiersState::SUPER,
-                other => tracing::warn!(
+                other => log::warn!(
                     "ignoring unknown forward-to-ime-modifier-mask value: {other:?}"
                 ),
             }

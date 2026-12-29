@@ -1,5 +1,6 @@
 use crate::event_imp::{self as event, Event, Evented, PollOpt, Ready};
 use crate::{sys, Token};
+use log::trace;
 use std::cell::UnsafeCell;
 #[cfg(unix)]
 use std::os::unix::io::AsRawFd;
@@ -13,7 +14,6 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use std::{fmt, io, ptr};
 use std::{mem, ops};
-use tracing::trace;
 
 // Poll is backed by two readiness queues. The first is a system readiness queue
 // represented by `sys::Selector`. The system readiness queue handles events

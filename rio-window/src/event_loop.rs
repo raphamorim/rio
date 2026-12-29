@@ -114,8 +114,6 @@ impl<T> EventLoopBuilder<T> {
     )]
     #[inline]
     pub fn build(&mut self) -> Result<EventLoop<T>, EventLoopError> {
-        let _span = tracing::debug_span!("rio_window::EventLoopBuilder::build").entered();
-
         if EVENT_LOOP_CREATED.swap(true, Ordering::Relaxed) {
             return Err(EventLoopError::RecreationAttempt);
         }
@@ -230,8 +228,6 @@ impl<T> EventLoop<T> {
     where
         F: FnMut(Event<T>, &ActiveEventLoop),
     {
-        let _span = tracing::debug_span!("rio_window::EventLoop::run").entered();
-
         self.event_loop.run(event_handler)
     }
 
@@ -296,12 +292,6 @@ impl<T> EventLoop<T> {
     ///
     /// [`DeviceEvent`]: crate::event::DeviceEvent
     pub fn listen_device_events(&self, allowed: DeviceEvents) {
-        let _span = tracing::debug_span!(
-            "rio_window::EventLoop::listen_device_events",
-            allowed = ?allowed
-        )
-        .entered();
-
         self.event_loop
             .window_target()
             .p
@@ -332,12 +322,6 @@ impl<T> EventLoop<T> {
         &self,
         window_attributes: WindowAttributes,
     ) -> Result<Window, OsError> {
-        let _span = tracing::debug_span!(
-            "rio_window::EventLoop::create_window",
-            window_attributes = ?window_attributes
-        )
-        .entered();
-
         let window = platform_impl::Window::new(
             &self.event_loop.window_target().p,
             window_attributes,
@@ -410,12 +394,6 @@ impl ActiveEventLoop {
         &self,
         window_attributes: WindowAttributes,
     ) -> Result<Window, OsError> {
-        let _span = tracing::debug_span!(
-            "rio_window::ActiveEventLoop::create_window",
-            window_attributes = ?window_attributes
-        )
-        .entered();
-
         let window = platform_impl::Window::new(&self.p, window_attributes)?;
         Ok(Window { window })
     }
@@ -425,20 +403,12 @@ impl ActiveEventLoop {
         &self,
         custom_cursor: CustomCursorSource,
     ) -> CustomCursor {
-        let _span =
-            tracing::debug_span!("rio_window::ActiveEventLoop::create_custom_cursor",)
-                .entered();
-
         self.p.create_custom_cursor(custom_cursor)
     }
 
     /// Returns the list of all the monitors available on the system.
     #[inline]
     pub fn available_monitors(&self) -> impl Iterator<Item = MonitorHandle> {
-        let _span =
-            tracing::debug_span!("rio_window::ActiveEventLoop::available_monitors",)
-                .entered();
-
         #[allow(clippy::useless_conversion)] // false positive on some platforms
         self.p
             .available_monitors()
@@ -466,9 +436,6 @@ impl ActiveEventLoop {
     /// **Wayland / Web:** Always returns `None`.
     #[inline]
     pub fn primary_monitor(&self) -> Option<MonitorHandle> {
-        let _span = tracing::debug_span!("rio_window::ActiveEventLoop::primary_monitor",)
-            .entered();
-
         self.p
             .primary_monitor()
             .map(|inner| MonitorHandle { inner })
@@ -486,12 +453,6 @@ impl ActiveEventLoop {
     ///
     /// [`DeviceEvent`]: crate::event::DeviceEvent
     pub fn listen_device_events(&self, allowed: DeviceEvents) {
-        let _span = tracing::debug_span!(
-            "rio_window::ActiveEventLoop::listen_device_events",
-            allowed = ?allowed
-        )
-        .entered();
-
         self.p.listen_device_events(allowed);
     }
 
@@ -520,8 +481,6 @@ impl ActiveEventLoop {
     ///
     /// See [`LoopExiting`][Event::LoopExiting].
     pub fn exit(&self) {
-        let _span = tracing::debug_span!("rio_window::ActiveEventLoop::exit",).entered();
-
         self.p.exit()
     }
 
@@ -615,9 +574,6 @@ impl<T: 'static> EventLoopProxy<T> {
     ///
     /// [`UserEvent(event)`]: Event::UserEvent
     pub fn send_event(&self, event: T) -> Result<(), EventLoopClosed<T>> {
-        let _span =
-            tracing::debug_span!("rio_window::EventLoopProxy::send_event",).entered();
-
         self.event_loop_proxy.send_event(event)
     }
 }

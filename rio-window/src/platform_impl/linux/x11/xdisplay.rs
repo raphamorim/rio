@@ -121,9 +121,7 @@ impl XConnection {
 
         let xsettings_screen = Self::new_xsettings_screen(&xcb, default_screen);
         if xsettings_screen.is_none() {
-            tracing::warn!(
-                "error setting XSETTINGS; Xft options won't reload automatically"
-            )
+            log::warn!("error setting XSETTINGS; Xft options won't reload automatically")
         }
 
         // Start getting the XRender formats.

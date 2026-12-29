@@ -5,7 +5,7 @@ use super::*;
 use crate::dpi::validate_scale_factor;
 use crate::platform_impl::platform::x11::{monitor, VideoModeHandle};
 
-use tracing::warn;
+use log::warn;
 use x11rb::protocol::randr::{self, ConnectionExt as _};
 
 /// Represents values of `WINIT_HIDPI_FACTOR`.
@@ -49,7 +49,7 @@ impl XConnection {
                 Ok(Some(dpi)) => return Some(dpi),
                 Ok(None) => {}
                 Err(err) => {
-                    tracing::warn!("failed to fetch XSettings: {err}");
+                    log::warn!("failed to fetch XSettings: {err}");
                 }
             }
         }

@@ -139,6 +139,7 @@ pub struct ContextManagerConfig {
     pub title: rio_backend::config::title::Title,
     pub keyboard: rio_backend::config::keyboard::Keyboard,
     pub scrollback_history_limit: usize,
+    pub scrollback_compression: bool,
     pub grapheme_clustering: bool,
     /// The configured palette, handed to every terminal so it answers
     /// color queries itself.
@@ -331,6 +332,7 @@ impl<T: EventListener + Clone + std::marker::Send + 'static> ContextManager<T> {
             config.scrollback_history_limit,
         );
         terminal.set_grapheme_clustering(config.grapheme_clustering);
+        terminal.set_compress_when_quiet(config.scrollback_compression);
         terminal.set_default_colors(config.colors);
         // The application answers `q;grapheme=` by shaping the cluster
         // with the grid rasterizer (`GlyphProtocolGraphemeQuery`).
@@ -359,7 +361,7 @@ impl<T: EventListener + Clone + std::marker::Send + 'static> ContextManager<T> {
         #[cfg(not(target_os = "windows"))]
         {
             if config.use_fork {
-                tracing::info!("rio -> teletypewriter: create_pty_with_fork");
+                log::info!("rio -> teletypewriter: create_pty_with_fork");
                 pty = match create_pty_with_fork(
                     shell_program,
                     shell_args,
@@ -372,12 +374,12 @@ impl<T: EventListener + Clone + std::marker::Send + 'static> ContextManager<T> {
                 ) {
                     Ok(created_pty) => created_pty,
                     Err(err) => {
-                        tracing::error!("{err:?}");
+                        log::error!("{err:?}");
                         return Err(Box::new(err));
                     }
                 }
             } else {
-                tracing::info!("rio -> teletypewriter: create_pty_with_spawn");
+                log::info!("rio -> teletypewriter: create_pty_with_spawn");
                 pty = match create_pty_with_spawn(
                     shell_program,
                     shell_args.to_vec(),
@@ -390,7 +392,7 @@ impl<T: EventListener + Clone + std::marker::Send + 'static> ContextManager<T> {
                 ) {
                     Ok(created_pty) => created_pty,
                     Err(err) => {
-                        tracing::error!("{err:?}");
+                        log::error!("{err:?}");
                         return Err(Box::new(err));
                     }
                 }
@@ -416,7 +418,7 @@ impl<T: EventListener + Clone + std::marker::Send + 'static> ContextManager<T> {
             ) {
                 Ok(created_pty) => created_pty,
                 Err(err) => {
-                    tracing::error!("{err:?}");
+                    log::error!("{err:?}");
                     return Err(Box::new(err));
                 }
             }
@@ -485,7 +487,7 @@ impl<T: EventListener + Clone + std::marker::Send + 'static> ContextManager<T> {
         ) {
             Ok(context) => context,
             Err(err_message) => {
-                tracing::error!("{:?}", err_message);
+                log::error!("{:?}", err_message);
 
                 event_proxy.send_event(
                     RioEvent::ReportToAssistant(RioError {
@@ -610,7 +612,7 @@ impl<T: EventListener + Clone + std::marker::Send + 'static> ContextManager<T> {
             terminal.configure_charset(CharsetIndex::G0, StandardCharset::Ascii);
             terminal.set_active_charset(CharsetIndex::G0);
             terminal.carriage_return();
-            terminal.linefeed();
+            terminal.index();
             terminal.input_str("Process exited. Press any key to close the terminal.");
             for mode in [
                 NamedPrivateMode::ShowCursor,
@@ -1494,7 +1496,7 @@ impl<T: EventListener + Clone + std::marker::Send + 'static> ContextManager<T> {
                 self.sync_current_route();
             }
             Err(..) => {
-                tracing::error!("not able to create a new context");
+                log::error!("not able to create a new context");
             }
         }
     }
@@ -1531,6 +1533,7 @@ impl<T: EventListener + Clone + std::marker::Send + 'static> ContextManager<T> {
             title: config.title,
             keyboard: config.keyboard,
             scrollback_history_limit: config.scrollback_history_limit,
+            scrollback_compression: config.scrollback_compression,
             grapheme_clustering: config.grapheme_clustering,
             colors: rio_backend::config::colors::term::List::from(&config.colors),
             cursor_shape: config.cursor.shape,
@@ -1556,7 +1559,7 @@ impl<T: EventListener + Clone + std::marker::Send + 'static> ContextManager<T> {
                 self.sync_current_route();
             }
             Err(..) => {
-                tracing::error!("not able to create a new context");
+                log::error!("not able to create a new context");
             }
         }
     }
@@ -1601,12 +1604,12 @@ impl<T: EventListener + Clone + std::marker::Send + 'static> ContextManager<T> {
                 cloned_config.working_dir = working_dir;
             }
 
-            let mut dimension = self.current().dimension;
-
-            // If current has splits then shouldn't use that dimension
-            if self.current_grid().len() > 1 {
-                dimension = self.current_grid().grid_dimension();
-            }
+            // The grid's own dimension, not the current panel's: after
+            // the layout pass a panel's width and height are already
+            // inside the window margins, and the new grid takes the
+            // margins off again, which left a gap at the bottom of a
+            // new tab until the next resize.
+            let dimension = self.current_grid().grid_dimension();
 
             match ContextManager::create_context(
                 self.event_proxy.clone(),
@@ -1631,7 +1634,7 @@ impl<T: EventListener + Clone + std::marker::Send + 'static> ContextManager<T> {
                     }
                 }
                 Err(..) => {
-                    tracing::error!("not able to create a new context");
+                    log::error!("not able to create a new context");
                 }
             }
         }
@@ -1759,13 +1762,13 @@ pub mod test {
             let mut terminal = ctx.terminal.lock();
             assert!(terminal.screen_lines() >= 4);
             for line in 0..terminal.screen_lines() as i32 {
-                terminal.grid[Line(line)].dirty = false;
+                terminal.grid.header_mut(Line(line)).set_dirty(false);
             }
         }
         fn dirty_rows(ctx: &Context<VoidListener>) -> Vec<i32> {
             let terminal = ctx.terminal.lock();
             (0..terminal.screen_lines() as i32)
-                .filter(|&line| terminal.grid[Line(line)].dirty)
+                .filter(|&line| terminal.grid.header(Line(line)).dirty())
                 .collect()
         }
         clear_rows(ctx);
@@ -1912,6 +1915,31 @@ pub mod test {
         context_manager.add_context(should_redirect, 0);
         assert_eq!(context_manager.capacity, 5);
         assert_eq!(context_manager.current_index, 2);
+    }
+
+    // A new tab is as tall as the window's content area: the current
+    // panel's dimension is already inside the margins, so building the
+    // next grid from it must not take them off a second time.
+    #[test]
+    fn a_new_tab_fills_the_content_area_inside_the_margins() {
+        let window_id: WindowId = WindowId::from(0);
+        let mut cm =
+            ContextManager::start_with_capacity(5, VoidListener {}, window_id).unwrap();
+        let margin = Margin::new(76.0, 0.0, 20.0, 0.0);
+        let grid = &mut cm.contexts[0];
+        grid.resize(1200.0, 800.0);
+        grid.update_scaled_margin(margin);
+        grid.resize(1200.0, 800.0);
+
+        cm.add_context(false, 0);
+
+        let heights: Vec<f32> = cm
+            .contexts_mut()
+            .iter_mut()
+            .map(|g| g.contexts_mut().values().next().unwrap().layout_rect[3])
+            .collect();
+        assert_eq!(heights[1], heights[0]);
+        assert!(heights[0] > 0.0);
     }
 
     // A new tab or split takes the configured cursor, not the current

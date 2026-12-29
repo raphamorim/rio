@@ -358,6 +358,23 @@ impl WgpuGridRenderer {
         self.bg_dirty = true;
     }
 
+    pub fn scroll_rows(&mut self, start: u32, end: u32, delta: i32) -> bool {
+        let moved = super::scroll_cpu_rows(
+            &mut self.bg_cpu[0],
+            &mut self.fg_rows,
+            self.cols,
+            self.rows,
+            start,
+            end,
+            delta,
+        );
+        if moved && delta != 0 {
+            self.bg_dirty = true;
+            self.fg_dirty = true;
+        }
+        moved
+    }
+
     pub fn clear_row(&mut self, row: u32) {
         let idx = (row as usize) + 1;
         if let Some(slot) = self.fg_rows.get_mut(idx) {

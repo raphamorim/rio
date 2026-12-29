@@ -336,7 +336,7 @@ impl Deref for Child {
 impl Drop for Child {
     fn drop(&mut self) {
         if let Err(error) = self.terminate() {
-            tracing::warn!(%error, "failed to terminate PTY child");
+            log::warn!("failed to terminate PTY child: {error}");
         }
     }
 }

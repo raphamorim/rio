@@ -413,7 +413,7 @@ pub fn create_termp(utf8: bool) -> libc::termios {
     // read as "0 baud", so it is set everywhere.
     unsafe {
         if libc::cfsetspeed(&mut term, libc::B230400) != 0 {
-            tracing::warn!(
+            log::warn!(
                 "cfsetspeed(B230400) failed; pty output queue stays at the minimum"
             );
         }
@@ -602,7 +602,7 @@ pub fn create_pty_with_spawn(
     let uses_default_shell = shell.is_none();
     let shell_program = shell.unwrap_or(&user.shell);
 
-    tracing::info!("spawn {:?} {:?}", shell_program, args);
+    log::info!("spawn {:?} {:?}", shell_program, args);
 
     let mut builder = {
         #[cfg(target_os = "macos")]
@@ -838,11 +838,11 @@ pub fn create_pty_with_fork(
     };
 
     let shell_program = shell.unwrap_or_else(|| {
-        tracing::info!("no shell configured, will retrieve from env");
+        log::info!("no shell configured, will retrieve from env");
         &user.shell
     });
 
-    tracing::info!("fork {:?}", shell_program);
+    log::info!("fork {:?}", shell_program);
 
     let signals = Signals::new([sigconsts::SIGCHLD])?;
 
@@ -869,7 +869,7 @@ pub fn create_pty_with_fork(
         id if id > 0 => {
             let file = unsafe { File::from_raw_fd(main) };
             if let Err(err) = set_cloexec(main) {
-                tracing::warn!("failed to set close-on-exec on the pty: {err}");
+                log::warn!("failed to set close-on-exec on the pty: {err}");
             }
             // TODO: Currently we fork the process and don't wait to know if led to failure
             // Whenever it happens it will just simply shut down the teletyperwriter

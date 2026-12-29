@@ -36,7 +36,7 @@ pub fn parse(params: &[&[u8]]) -> Option<(GraphicData, u8)> {
     let buffer = match simd_base64::decode(contents) {
         Some(buffer) => buffer,
         None => {
-            tracing::warn!("Can't decode iTerm2 base64 image payload");
+            log::warn!("Can't decode iTerm2 base64 image payload");
             return None;
         }
     };
@@ -53,7 +53,7 @@ pub fn parse(params: &[&[u8]]) -> Option<(GraphicData, u8)> {
         let image = match image_rs::load_from_memory(&buffer) {
             Ok(image) => image,
             Err(err) => {
-                tracing::warn!("Can't load image: {}", err);
+                log::warn!("Can't load image: {}", err);
                 return None;
             }
         };

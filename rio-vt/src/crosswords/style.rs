@@ -310,7 +310,7 @@ impl StyleSet {
             }
             None => {
                 if self.styles.len() >= u16::MAX as usize {
-                    tracing::warn!(
+                    log::warn!(
                         "StyleSet hit u16::MAX styles ({}); falling back to default",
                         self.styles.len()
                     );

@@ -73,7 +73,7 @@ smol_str = "0.3.7"
 futures = "0.3.34"
 zbus = "4.4.0"
 bitflags = "2.9.0"
-tracing = "0.1.41"
+log = "0.4.35"
 objc = { package = "objc-rs", version = "0.3.2" }
 memmap2 = "0.9.11"
 url = "2.5.4"

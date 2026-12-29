@@ -45,30 +45,44 @@ pub(super) enum PaletteReset {
     Indices(Vec<u8>),
 }
 
-/// Parse an OSC 133 semantic prompt sequence into the row mark it
-/// should set, if any. `A` and `P` mark the cursor row as a prompt
-/// (`P;k=c` / `P;k=s` as a continuation). `C` and `D` set no row mark
-/// and are dispatched separately as command start and end; the
-/// remaining subcommands (`B`, `I`, `L`, `N`) and all `key=value`
-/// options are accepted and ignored, matching the spec's leniency.
-pub(super) fn parse_semantic_prompt(
+/// Parse an OSC 133 semantic prompt sequence into its effect on the
+/// semantic state. `A` and `N` start a prompt; `P` does too, as a
+/// continuation for `k=c` / `k=s`. `B` and `I` start input, `C` output,
+/// and `D` ends the command. `A`, `N` and `L` first move to a fresh line.
+/// Other options are accepted and ignored, matching the spec's leniency.
+pub(super) fn parse_semantic_mark(
     params: &[&[u8]],
-) -> Option<crate::crosswords::grid::row::SemanticPrompt> {
+) -> Option<crate::crosswords::semantic::SemanticMark> {
     use crate::crosswords::grid::row::SemanticPrompt;
+    use crate::crosswords::semantic::SemanticMark;
 
     let subcommand = *params.get(1)?.first()?;
     match subcommand {
-        b'A' => Some(SemanticPrompt::Prompt),
+        b'A' | b'N' => Some(SemanticMark::Prompt {
+            kind: SemanticPrompt::Prompt,
+            fresh_line: true,
+        }),
         b'P' => {
             for option in &params[2..] {
                 if let Some(kind) = option.strip_prefix(b"k=") {
                     if kind == b"c" || kind == b"s" {
-                        return Some(SemanticPrompt::PromptContinuation);
+                        return Some(SemanticMark::Prompt {
+                            kind: SemanticPrompt::PromptContinuation,
+                            fresh_line: false,
+                        });
                     }
                 }
             }
-            Some(SemanticPrompt::Prompt)
+            Some(SemanticMark::Prompt {
+                kind: SemanticPrompt::Prompt,
+                fresh_line: false,
+            })
         }
+        b'B' => Some(SemanticMark::Input { until_eol: false }),
+        b'I' => Some(SemanticMark::Input { until_eol: true }),
+        b'C' => Some(SemanticMark::Output),
+        b'D' => Some(SemanticMark::CommandEnd),
+        b'L' => Some(SemanticMark::FreshLine),
         _ => None,
     }
 }
@@ -186,11 +200,11 @@ pub(super) const MAX_TITLE_BYTES: usize = 255;
 /// version of what the program meant.
 pub(super) fn parse_title(params: &[&[u8]]) -> Option<String> {
     let Some(title) = params.get(1).copied() else {
-        tracing::warn!("ignoring OSC title without a payload");
+        log::warn!("ignoring OSC title without a payload");
         return None;
     };
     if title.len() > MAX_TITLE_BYTES {
-        tracing::warn!(
+        log::warn!(
             "ignoring OSC title of {} bytes (limit {MAX_TITLE_BYTES})",
             title.len()
         );
@@ -199,7 +213,7 @@ pub(super) fn parse_title(params: &[&[u8]]) -> Option<String> {
     match simd_utf8::from_utf8_fast(title) {
         Ok(title) => Some(title.to_owned()),
         Err(_) => {
-            tracing::warn!("ignoring OSC title with invalid UTF-8");
+            log::warn!("ignoring OSC title with invalid UTF-8");
             None
         }
     }
@@ -263,7 +277,7 @@ pub(super) fn parse_current_directory(param: &[u8]) -> Option<Option<String>> {
     if dir.is_none() {
         // Debug, not warn: a broken shell integration repeats this at
         // every prompt. The non-local host case warns on its own.
-        tracing::debug!("ignoring malformed OSC 7 payload {:?}", text_lossy(param));
+        log::debug!("ignoring malformed OSC 7 payload {:?}", text_lossy(param));
     }
     dir.map(Some)
 }
@@ -295,7 +309,7 @@ fn parse_directory_url(param: &[u8]) -> Option<String> {
         std::borrow::Cow::Borrowed(host)
     };
     if !host_is_local(&host) {
-        tracing::warn!("ignoring OSC 7 for non-local host {host:?}");
+        log::warn!("ignoring OSC 7 for non-local host {host:?}");
         return None;
     }
 
@@ -504,13 +518,13 @@ pub(super) fn parse_hyperlink(
 ) -> Option<Option<Hyperlink>> {
     let len = link_params.len() + 1 + uri.len();
     if len > MAX_HYPERLINK_BYTES {
-        tracing::debug!("ignoring OSC 8 of {len} bytes (limit {MAX_HYPERLINK_BYTES})");
+        log::debug!("ignoring OSC 8 of {len} bytes (limit {MAX_HYPERLINK_BYTES})");
         return None;
     }
     if uri.is_empty() {
         let id_sent = hyperlink_id_bytes(link_params).is_some();
         if id_sent {
-            tracing::debug!("ignoring OSC 8 with an id and no URI");
+            log::debug!("ignoring OSC 8 with an id and no URI");
         }
         return (!id_sent).then_some(None);
     }
@@ -761,7 +775,7 @@ pub(super) fn parse_conemu_working_directory(params: &[&[u8]]) -> Option<Option<
         return Some(None);
     }
     if !is_absolute_path(path) {
-        tracing::debug!("ignoring OSC 9;9 with non-absolute path {path:?}");
+        log::debug!("ignoring OSC 9;9 with non-absolute path {path:?}");
         return None;
     }
     Some(Some(path.to_string()))

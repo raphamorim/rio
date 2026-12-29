@@ -116,7 +116,7 @@ fn resolve_working_dir(path: &str) -> Option<String> {
     match resolved {
         Ok(path) => Some(path),
         Err(e) => {
-            tracing::warn!(
+            log::warn!(
                 "Failed to set working directory '{path}': {e}. Using default instead."
             );
             None

@@ -1,5 +1,8 @@
 #![allow(clippy::single_match)]
 
+#[path = "util/logger.rs"]
+mod logger;
+
 // Limit this example to only compatible platforms.
 #[cfg(any(windows_platform, macos_platform, x11_platform, wayland_platform,))]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -76,7 +79,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    tracing_subscriber::fmt::init();
+    logger::init();
 
     let mut event_loop = EventLoop::new().unwrap();
 

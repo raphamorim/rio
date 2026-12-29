@@ -42,12 +42,10 @@ cursor-icon = "1.1.0"
 dpi = { version = "0.1.1" }
 raw-window-handle = { workspace = true }
 smol_str = { workspace = true }
-tracing = { version = "0.1.40", default-features = false }
+log = { workspace = true }
 
 [dev-dependencies]
 image = { version = "0.25.0", default-features = false, features = ["png"] }
-tracing = { version = "0.1.40", default-features = false, features = ["log"] }
-tracing-subscriber = { version = "0.3.18", features = ["env-filter"] }
 softbuffer = { version = "0.4.0", default-features = false, features = [
     "x11",
     "x11-dlopen",
@@ -273,7 +271,6 @@ concurrent-queue = { version = "2", default-features = false }
 
 [target.'cfg(target_family = "wasm")'.dev-dependencies]
 console_error_panic_hook = "0.1"
-tracing-web = "0.1"
 
 [[example]]
 doc-scrape-examples = true

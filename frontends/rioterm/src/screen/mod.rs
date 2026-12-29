@@ -25,7 +25,7 @@ use crate::crosswords::{
 };
 use crate::hints::HintState;
 use crate::layout::ContextDimension;
-use crate::mouse::{calculate_mouse_position, Mouse};
+use crate::mouse::{calculate_mouse_position, Mouse, PressTarget};
 use crate::renderer::island::{self, TabStripLayout, ISLAND_HEIGHT};
 use crate::renderer::{utils::padding_top_from_config, Renderer};
 use crate::selection::{Selection, SelectionType};
@@ -64,6 +64,8 @@ const MAX_SEARCH_HISTORY_SIZE: usize = 255;
 pub struct Screen<'screen> {
     bindings: crate::bindings::KeyBindings,
     mouse_bindings: Vec<MouseBinding>,
+    /// Where a finished selection is copied, from `copy-on-select`.
+    copy_on_select: rio_backend::config::selection::CopyOnSelect,
     pub modifiers: Modifiers,
     pub mouse: Mouse,
     pub touchpurpose: TouchPurpose,
@@ -159,6 +161,7 @@ impl Screen<'_> {
         config: &rio_backend::config::Config,
         event_proxy: EventProxy,
         font_library: &rio_backend::sugarloaf::font::FontLibrary,
+        gpu: &rio_backend::sugarloaf::GpuInstance,
         open_url: Option<String>,
     ) -> Result<Screen<'screen>, Box<dyn Error>> {
         let size = window_properties.size;
@@ -233,6 +236,7 @@ impl Screen<'_> {
             // `window.opacity < 1` does. Fixed at surface creation; a
             // live-reloaded opacity change takes effect on restart.
             prefer_alpha_capable_adapter: !window_should_be_opaque(config),
+            gpu: gpu.clone(),
         };
 
         let mut sugarloaf: Sugarloaf = match Sugarloaf::new(
@@ -281,6 +285,7 @@ impl Screen<'_> {
             title: config.title.clone(),
             keyboard: config.keyboard.clone(),
             scrollback_history_limit: config.scrollback_history_limit,
+            scrollback_compression: config.scrollback_compression,
             grapheme_clustering: config.grapheme_clustering,
             colors: rio_backend::config::colors::term::List::from(&config.colors),
             cursor_shape: config.cursor.shape,
@@ -343,6 +348,7 @@ impl Screen<'_> {
         }
 
         Ok(Screen {
+            copy_on_select: config.copy_on_select,
             search_state: SearchState::default(),
             hint_state: HintState::new(config.hints.alphabet.clone()),
             hints_config: config
@@ -533,6 +539,7 @@ impl Screen<'_> {
         font_library: &rio_backend::sugarloaf::font::FontLibrary,
         should_update_font_library: bool,
     ) {
+        self.copy_on_select = config.copy_on_select;
         let num_tabs = self.ctx().len();
         let padding_y_top = padding_top_from_config(
             &config.navigation,
@@ -574,9 +581,16 @@ impl Screen<'_> {
         // them the new one.
         let colors = rio_backend::config::colors::term::List::from(&config.colors);
         self.context_manager.config.colors = colors;
+        self.context_manager.config.scrollback_compression =
+            config.scrollback_compression;
         for grid in self.context_manager.contexts_mut() {
             for item in grid.contexts_mut().values_mut() {
-                item.val.terminal.lock().set_default_colors(colors);
+                let mut terminal = item.val.terminal.lock();
+                terminal.set_default_colors(colors);
+                // On or off: the reader looks at the flag the next time it's
+                // quiet (turning it on is noticed after the next output or
+                // resize).
+                terminal.set_compress_when_quiet(config.scrollback_compression);
             }
         }
         if let Some(mut island) = old_island {
@@ -1125,6 +1139,9 @@ impl Screen<'_> {
                     }
                     Act::Copy => {
                         self.copy_selection(ClipboardType::Clipboard, clipboard);
+                    }
+                    Act::CopyLastCommandOutput => {
+                        self.copy_last_command_output(clipboard);
                     }
                     Act::SelectAll => {
                         self.select_all();
@@ -1949,6 +1966,29 @@ impl Screen<'_> {
         clipboard.set(ty, text);
     }
 
+    /// Writes the selection to the primary selection if `copy-on-select`
+    /// includes it.
+    fn copy_selection_to_primary(&mut self, clipboard: &mut Clipboard) {
+        // Where there is no primary selection (macOS, Windows) the text is
+        // not built, which for a large selection is not free.
+        if self.copy_on_select.primary() && clipboard.has_selection() {
+            self.copy_selection(ClipboardType::Selection, clipboard);
+        }
+    }
+
+    pub fn copy_last_command_output(&mut self, clipboard: &mut Clipboard) {
+        let terminal = self.context_manager.current_mut().terminal.lock();
+        let text = terminal
+            .last_command_output()
+            .and_then(|output| terminal.command_output_text(&output))
+            .filter(|s| !s.is_empty());
+        drop(terminal);
+
+        if let Some(text) = text {
+            clipboard.set(ClipboardType::Clipboard, text);
+        }
+    }
+
     #[inline]
     pub fn select_all(&mut self) {
         let current = self.context_manager.current_mut();
@@ -1982,7 +2022,7 @@ impl Screen<'_> {
         side: Side,
         clipboard: &mut Clipboard,
     ) {
-        self.copy_selection(ClipboardType::Selection, clipboard);
+        self.copy_selection_to_primary(clipboard);
         let current = self.context_manager.current_mut();
         let mut terminal = current.terminal.lock();
         let selection = Selection::new(ty, point, side);
@@ -2013,7 +2053,7 @@ impl Screen<'_> {
             Some(selection) if !selection.is_empty() => {
                 selection.ty = ty;
                 drop(terminal);
-                self.copy_selection(ClipboardType::Selection, clipboard);
+                self.copy_selection_to_primary(clipboard);
             }
             _ => {
                 let pos = terminal.vi_mode_cursor.pos;
@@ -2447,9 +2487,9 @@ impl Screen<'_> {
             let main_fd = *self.ctx().current().main_fd;
             let shell_pid = &self.ctx().current().shell_pid;
             match teletypewriter::spawn_daemon(program, args, main_fd, *shell_pid) {
-                Ok(_) => tracing::debug!("Launched {} with args {:?}", program, args),
+                Ok(_) => log::debug!("Launched {} with args {:?}", program, args),
                 Err(_) => {
-                    tracing::warn!("Unable to launch {} with args {:?}", program, args)
+                    log::warn!("Unable to launch {} with args {:?}", program, args)
                 }
             }
         }
@@ -2457,9 +2497,9 @@ impl Screen<'_> {
         #[cfg(windows)]
         {
             match teletypewriter::spawn_daemon(program, args) {
-                Ok(_) => tracing::debug!("Launched {} with args {:?}", program, args),
+                Ok(_) => log::debug!("Launched {} with args {:?}", program, args),
                 Err(_) => {
-                    tracing::warn!("Unable to launch {} with args {:?}", program, args)
+                    log::warn!("Unable to launch {} with args {:?}", program, args)
                 }
             }
         }
@@ -2495,7 +2535,9 @@ impl Screen<'_> {
     /// Reads mouse.raw_y to compute scroll direction.
     /// Scrolls 1 line per tick.
     pub fn selection_scroll_tick(&mut self) {
-        if self.mouse.left_button_state != rio_window::event::ElementState::Pressed {
+        // The timer outlives the drag by a tick at most: a press that is
+        // not moving the selection any more, or never was, scrolls nothing.
+        if !self.mouse.is_selecting() {
             return;
         }
 
@@ -2838,7 +2880,7 @@ impl Screen<'_> {
 
     #[cfg(target_os = "macos")]
     pub fn start_window_drag(&mut self, window: &rio_window::window::Window) {
-        self.mouse.left_button_state = ElementState::Released;
+        self.mouse.release_lost(MouseButton::Left);
         let _ = window.drag_window();
     }
 
@@ -3170,6 +3212,21 @@ impl Screen<'_> {
         false
     }
 
+    /// A left press that went to the grid ends: the selection it made or
+    /// extended becomes the primary selection, so middle click pastes it.
+    /// A press that went anywhere else (a tab, the search bar, the
+    /// application) leaves PRIMARY alone, so it doesn't take it back from
+    /// another application. A no-op where there is no primary selection.
+    pub fn copy_selection_of_press(
+        &mut self,
+        press: PressTarget,
+        clipboard: &mut Clipboard,
+    ) {
+        if press == PressTarget::Grid {
+            self.copy_selection_to_primary(clipboard);
+        }
+    }
+
     #[inline]
     pub fn on_left_click(&mut self, point: Pos, clipboard: &mut Clipboard) {
         let side = self.mouse.square_side;
@@ -3291,7 +3348,7 @@ impl Screen<'_> {
             let end = *focused_match.end();
             self.start_selection(SelectionType::Simple, start, Side::Left, clipboard);
             self.update_selection(end, Side::Right);
-            self.copy_selection(ClipboardType::Selection, clipboard);
+            self.copy_selection_to_primary(clipboard);
         }
 
         self.search_state.dfas = None;
@@ -3485,8 +3542,11 @@ impl Screen<'_> {
         self.get_mode().intersects(Mode::MOUSE_MOTION)
     }
 
+    /// Tell the application about a press, release or motion; whether
+    /// anything was sent. Nothing is for a pointer in the scrollback, nor
+    /// for a release or a motion under X10.
     #[inline]
-    pub fn mouse_report(&mut self, button: u8, state: ElementState) {
+    pub fn mouse_report(&mut self, button: u8, state: ElementState) -> bool {
         let terminal = self.ctx().current().terminal.lock();
         let display_offset = terminal.display_offset();
         let mode = terminal.mode();
@@ -3496,7 +3556,7 @@ impl Screen<'_> {
 
         // Assure the mouse pos is not in the scrollback.
         if pos.row < 0 {
-            return;
+            return false;
         }
 
         // X10 reports presses of the left, middle and right buttons only, and
@@ -3506,15 +3566,15 @@ impl Screen<'_> {
         // dropped rather than falling back to local scrolling, since the
         // protocol still owns the wheel while it is active.
         if mode.contains(Mode::MOUSE_REPORT_X10) {
-            if state == ElementState::Pressed && button <= 2 {
-                if mode.contains(Mode::SGR_MOUSE) {
-                    self.sgr_mouse_report(pos, button, state);
-                } else {
-                    self.normal_mouse_report(pos, button);
-                }
+            if state != ElementState::Pressed || button > 2 {
+                return false;
             }
-
-            return;
+            if mode.contains(Mode::SGR_MOUSE) {
+                self.sgr_mouse_report(pos, button, state);
+            } else {
+                self.normal_mouse_report(pos, button);
+            }
+            return true;
         }
 
         // Calculate modifiers value.
@@ -3538,6 +3598,7 @@ impl Screen<'_> {
         } else {
             self.normal_mouse_report(pos, button + mods);
         }
+        true
     }
 
     #[inline]
@@ -3596,7 +3657,7 @@ impl Screen<'_> {
                     self.mark_dirty();
                 }
             }
-            self.mouse.left_button_state = ElementState::Released;
+            self.mouse.focus_lost();
         }
 
         // Which pane, if any, is focused from a program's view is the
@@ -4344,6 +4405,7 @@ impl Screen<'_> {
                     /// Per-row decision: walk `visible_rows` and
                     /// rebuild rows whose `dirty` bit is set.
                     Dirty,
+                    Scroll(rio_backend::event::ScrollDamage),
                 }
                 let rows_to_rebuild = if force_full {
                     RowsToRebuild::All
@@ -4352,6 +4414,16 @@ impl Screen<'_> {
                         rio_backend::event::TerminalDamage::Full => RowsToRebuild::All,
                         rio_backend::event::TerminalDamage::Partial => {
                             RowsToRebuild::Dirty
+                        }
+                        rio_backend::event::TerminalDamage::Scroll(_)
+                            if p.preedit_line.is_some()
+                                || p.focused_match.is_some()
+                                || (p.is_active && self.last_preedit_row.is_some()) =>
+                        {
+                            RowsToRebuild::All
+                        }
+                        rio_backend::event::TerminalDamage::Scroll(scroll) => {
+                            RowsToRebuild::Scroll(scroll)
                         }
                         rio_backend::event::TerminalDamage::CursorOnly
                         | rio_backend::event::TerminalDamage::Noop => RowsToRebuild::None,
@@ -4513,21 +4585,29 @@ impl Screen<'_> {
                         #[allow(clippy::needless_range_loop)]
                         for y in 0..p.visible_rows.len() {
                             rebuild_row(p, y, grid, rasterizer);
-                            p.visible_rows[y].dirty = false;
+                            p.visible_rows[y].set_dirty(false);
                         }
                     }
-                    RowsToRebuild::Dirty => {
+                    RowsToRebuild::Dirty | RowsToRebuild::Scroll(_) => {
+                        let rotated = match rows_to_rebuild {
+                            RowsToRebuild::Scroll(scroll) => grid.scroll_rows(
+                                scroll.start as u32,
+                                scroll.end as u32,
+                                scroll.delta,
+                            ),
+                            _ => true,
+                        };
                         // Walk the snapshot rows; rebuild + clear the
                         // per-row dirty bit. Set by `snapshot_visible`
                         // for rows it copied this frame; cleared here
                         // so next frame starts clean.
                         #[allow(clippy::needless_range_loop)]
                         for y in 0..p.visible_rows.len() {
-                            if !p.visible_rows[y].dirty {
+                            if !p.visible_rows[y].dirty() && rotated {
                                 continue;
                             }
                             rebuild_row(p, y, grid, rasterizer);
-                            p.visible_rows[y].dirty = false;
+                            p.visible_rows[y].set_dirty(false);
                         }
                     }
                 }
@@ -4548,7 +4628,7 @@ impl Screen<'_> {
                     {
                         if row < p.visible_rows.len() {
                             rebuild_row(p, row, grid, rasterizer);
-                            p.visible_rows[row].dirty = false;
+                            p.visible_rows[row].set_dirty(false);
                         }
                     }
                     self.last_preedit_row = current;
@@ -4826,7 +4906,7 @@ impl Screen<'_> {
 
         // Validate dimensions before calculation
         if cell_width <= 0.0 || cell_height <= 0.0 {
-            tracing::warn!(
+            log::warn!(
                 "Invalid cell dimensions for IME cursor positioning: {}x{}",
                 cell_width,
                 cell_height
@@ -4846,7 +4926,7 @@ impl Screen<'_> {
 
         // Validate final coordinates
         if pixel_x.is_nan() || pixel_y.is_nan() || pixel_x < 0.0 || pixel_y < 0.0 {
-            tracing::warn!("Invalid IME cursor coordinates: ({}, {})", pixel_x, pixel_y);
+            log::warn!("Invalid IME cursor coordinates: ({}, {})", pixel_x, pixel_y);
             return;
         }
 
@@ -5048,7 +5128,10 @@ impl Screen<'_> {
                 }
                 let any = !dirty_lines.is_empty();
                 for line in dirty_lines {
-                    terminal.grid[rio_backend::crosswords::pos::Line(line)].dirty = true;
+                    terminal
+                        .grid
+                        .header_mut(rio_backend::crosswords::pos::Line(line))
+                        .set_dirty(true);
                 }
                 drop(terminal);
 
@@ -5145,7 +5228,7 @@ fn shell_execute_open(target: &str) {
     // that appears to do nothing at all.
     let code = result as isize;
     if code <= 32 {
-        tracing::warn!("ShellExecuteW could not open {target}: code {code}");
+        log::warn!("ShellExecuteW could not open {target}: code {code}");
     }
 }
 

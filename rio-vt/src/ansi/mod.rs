@@ -48,7 +48,23 @@ impl From<CursorShape> for char {
     }
 }
 
-#[derive(Debug)]
+/// The kind of character protection selected last (DECSCA, SPA, EPA).
+///
+/// DEC protection (DECSCA 1) only guards cells from the selective erases
+/// (DECSED, DECSEL). ISO protection (SPA) guards them from every erase,
+/// and keeps doing so after EPA, until DECSCA or a reset says otherwise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProtectedMode {
+    /// Not protecting (DECSCA 0, EPA).
+    #[default]
+    Off,
+    /// Protecting from every erase (SPA).
+    Iso,
+    /// Protecting from the selective erases (DECSCA 1).
+    Dec,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub enum ClearMode {
     /// Clear below cursor.
     Below,
@@ -68,7 +84,7 @@ pub enum TabulationClearMode {
     All,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum LineClearMode {
     /// Clear right of cursor.
     Right,

@@ -350,7 +350,7 @@ impl FontLibrary {
         let is_emoji = font_data.is_emoji;
         let new_id = lib.inner.len();
         lib.insert(font_data);
-        tracing::debug!(
+        log::debug!(
             "CoreText cascade discovered {} for U+{:04X}, registered as font_id {}",
             ps_name,
             ch as u32,
@@ -412,7 +412,7 @@ impl FontLibrary {
         let is_emoji = font_data.is_emoji;
         let new_id = lib.inner.len();
         lib.insert(font_data);
-        tracing::debug!(
+        log::debug!(
             "system cascade discovered {} for U+{:04X}, registered as font_id {}",
             ps_name,
             ch as u32,
@@ -1794,7 +1794,7 @@ pub type SugarloafFont = fonts::SugarloafFont;
 pub type SugarloafFonts = fonts::SugarloafFonts;
 
 #[cfg(not(target_arch = "wasm32"))]
-use tracing::{info, warn};
+use log::{info, warn};
 
 enum FindResult {
     Found(FontData),
@@ -1909,7 +1909,9 @@ pub fn select_color_bitmap(
         }
         (_, 32, 2 | 5 | 7) => None,
         (_, bit_depth, format) => {
-            tracing::warn!(glyph_id, bit_depth, format, "unsupported color strike");
+            log::warn!(
+                "unsupported color strike: glyph_id={glyph_id} bit_depth={bit_depth} format={format}"
+            );
             None
         }
     }
@@ -1924,7 +1926,7 @@ pub fn normalize_color_bitmap(image: &mut swash::scale::image::Image) {
         Source::ColorBitmap(StrikeWith::BestFit) => true,
         Source::ColorBitmap(StrikeWith::ExactSize) => false,
         Source::ColorBitmap(mode) => {
-            tracing::error!(?mode, "unexpected Swash color bitmap selection mode");
+            log::error!("unexpected Swash color bitmap selection mode: {mode:?}");
             return;
         }
         _ => return,
@@ -1932,7 +1934,7 @@ pub fn normalize_color_bitmap(image: &mut swash::scale::image::Image) {
     let byte_len = image.data.len();
     let (pixels, remainder) = image.data.as_chunks_mut::<4>();
     if !remainder.is_empty() {
-        tracing::error!(byte_len, "Swash color bitmap is not RGBA-aligned");
+        log::error!("Swash color bitmap is not RGBA-aligned: byte_len={byte_len}");
         return;
     }
     for pixel in pixels {
@@ -2346,7 +2348,7 @@ fn find_font(
                                 matched,
                             ) {
                                 Ok(d) => {
-                                    tracing::info!(
+                                    log::info!(
                                         "Font '{}' found in {}",
                                         family,
                                         path.display()
@@ -2354,7 +2356,7 @@ fn find_font(
                                     return FindResult::Found(d);
                                 }
                                 Err(err_message) => {
-                                    tracing::info!(
+                                    log::info!(
                                         "Failed to load font '{query:?}', {err_message}"
                                     );
                                     return FindResult::NotFound(font_spec);
@@ -2364,10 +2366,7 @@ fn find_font(
                     }
                     Some((crate::font::loader::Source::Binary(font_data), index)) => {
                         // Binary source - use data directly
-                        tracing::debug!(
-                            "Using binary font data, {} bytes",
-                            font_data.len()
-                        );
+                        log::debug!("Using binary font data, {} bytes", font_data.len());
                         // Convert Arc<Vec<u8>> to SharedData
                         match FontData::from_data(
                             font_data,
@@ -2379,11 +2378,11 @@ fn find_font(
                             matched,
                         ) {
                             Ok(d) => {
-                                tracing::info!("Font '{}' loaded from memory", family);
+                                log::info!("Font '{}' loaded from memory", family);
                                 return FindResult::Found(d);
                             }
                             Err(err_message) => {
-                                tracing::info!(
+                                log::info!(
                                     "Failed to load font '{query:?}' from memory, {err_message}"
                                 );
                                 return FindResult::NotFound(font_spec);
@@ -2391,7 +2390,7 @@ fn find_font(
                         }
                     }
                     None => {
-                        tracing::warn!("face_source returned None for font ID");
+                        log::warn!("face_source returned None for font ID");
                     }
                 }
             }

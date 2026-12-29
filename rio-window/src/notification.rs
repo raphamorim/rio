@@ -124,7 +124,7 @@ impl Notification {
                 .spawn(move || crate::platform_impl::notification::show(&self));
 
             if let Err(err) = spawned {
-                tracing::warn!("failed to spawn notification thread: {err}");
+                log::warn!("failed to spawn notification thread: {err}");
             }
         }
     }

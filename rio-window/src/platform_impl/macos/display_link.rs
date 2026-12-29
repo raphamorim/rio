@@ -183,7 +183,7 @@ impl DisplayLink {
                 return Err("Failed to set callback for CVDisplayLink");
             }
 
-            tracing::info!(
+            log::info!(
                 "CVDisplayLink created with GCD for window {:?} on display {}",
                 window_id,
                 display_id
@@ -206,7 +206,7 @@ impl DisplayLink {
     /// Start VSync-synchronized rendering
     pub fn start(&self) -> Result<(), &'static str> {
         if self.is_running.get() {
-            tracing::debug!(
+            log::debug!(
                 "Display link already running for window {:?}",
                 self.user_data.window_id
             );
@@ -227,7 +227,7 @@ impl DisplayLink {
                 Err("Failed to start CVDisplayLink")
             } else {
                 self.is_running.set(true);
-                tracing::info!(
+                log::info!(
                     "CVDisplayLink started - VSync callbacks active for window {:?}",
                     self.user_data.window_id
                 );
@@ -239,7 +239,7 @@ impl DisplayLink {
     /// Stop VSync-synchronized rendering
     pub fn stop(&self) -> Result<(), &'static str> {
         if !self.is_running.get() {
-            tracing::debug!(
+            log::debug!(
                 "Display link already stopped for window {:?}",
                 self.user_data.window_id
             );
@@ -260,7 +260,7 @@ impl DisplayLink {
             if result != 0 {
                 Err("Failed to stop CVDisplayLink")
             } else {
-                tracing::info!(
+                log::info!(
                     "CVDisplayLink stopped for window {:?}",
                     self.user_data.window_id
                 );
@@ -305,7 +305,7 @@ unsafe extern "C" fn display_link_callback(
         let user_data = &*(user_info as *const DisplayLinkUserData);
 
         // Extract timing information for debugging
-        if tracing::enabled!(tracing::Level::TRACE) {
+        if log::log_enabled!(log::Level::Trace) {
             let _current_host_time = (*current_time).host_time;
             let _output_host_time = (*output_time).host_time;
             let refresh_period = (*output_time).video_refresh_period;
@@ -315,7 +315,7 @@ unsafe extern "C" fn display_link_callback(
                 60.0
             };
 
-            tracing::trace!(
+            log::trace!(
                 "VSync callback on CVDisplayLink thread: window={:?}, refresh_rate={:.1}Hz",
                 user_data.window_id,
                 refresh_rate

@@ -59,6 +59,7 @@ impl PrivateMode {
             9 => Self::Named(NamedPrivateMode::ReportX10MouseClicks),
             12 => Self::Named(NamedPrivateMode::BlinkingCursor),
             25 => Self::Named(NamedPrivateMode::ShowCursor),
+            69 => Self::Named(NamedPrivateMode::LeftRightMarginMode),
             1000 => Self::Named(NamedPrivateMode::ReportMouseClicks),
             1002 => Self::Named(NamedPrivateMode::ReportCellMouseMotion),
             1003 => Self::Named(NamedPrivateMode::ReportAllMouseMotion),
@@ -103,7 +104,7 @@ pub enum NamedPrivateMode {
     ///
     /// * set margins to default positions
     /// * erases all data in page memory
-    /// * resets DECLRMM to unavailable
+    /// * resets DECLRMM ([`Self::LeftRightMarginMode`]) to unavailable
     /// * clears data from the status line (if set to host-writable)
     ColumnMode = 3,
     Origin = 6,
@@ -116,6 +117,12 @@ pub enum NamedPrivateMode {
     ReportX10MouseClicks = 9,
     BlinkingCursor = 12,
     ShowCursor = 25,
+    /// Left and right margin mode (DECLRMM).
+    ///
+    /// While set, `CSI Pl ; Pr s` sets the left and right margins
+    /// (DECSLRM) instead of saving the cursor. Resetting it puts the
+    /// margins back at the screen edges.
+    LeftRightMarginMode = 69,
     ReportMouseClicks = 1000,
     ReportCellMouseMotion = 1002,
     ReportAllMouseMotion = 1003,

@@ -175,7 +175,7 @@ pub fn register_fonts_in_dir(dir: &std::path::Path) {
             )
         };
         if !ok {
-            tracing::debug!(
+            log::debug!(
                 "CTFontManagerRegisterFontsForURL skipped {}",
                 path.display()
             );

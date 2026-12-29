@@ -12,6 +12,7 @@ pub mod layout;
 pub mod navigation;
 pub mod platform;
 pub mod renderer;
+pub mod selection;
 pub mod theme;
 pub mod title;
 pub mod window;
@@ -30,6 +31,7 @@ use crate::config::renderer::Renderer;
 use crate::config::title::Title;
 use crate::config::window::Window;
 use colors::Colors;
+use log::warn;
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::PathBuf;
@@ -37,7 +39,6 @@ use std::{default::Default, fs::File};
 #[cfg(feature = "renderer")]
 use sugarloaf::font::fonts::SugarloafFonts;
 use theme::{AdaptiveColors, AdaptiveTheme, AppearanceTheme, Theme};
-use tracing::warn;
 
 /// `program` of `None` means no program was configured, so the user's default
 /// shell is used (and, on macOS, started as a login shell).
@@ -239,8 +240,11 @@ pub struct Config {
     /// program's DECSET/DECRST still wins at runtime.
     #[serde(default = "default_bool_true", rename = "grapheme-clustering")]
     pub grapheme_clustering: bool,
-    #[serde(default = "bool::default", rename = "copy-on-select")]
-    pub copy_on_select: bool,
+    /// Where a finished selection is copied: `none`, `primary` (the default),
+    /// `clipboard` or `both`. A bool is the short form: `true` is `primary`
+    /// (`clipboard` where there is no primary selection), `false` is `none`.
+    #[serde(default, rename = "copy-on-select")]
+    pub copy_on_select: selection::CopyOnSelect,
     #[serde(
         default = "bool::default",
         rename = "hide-mouse-cursor-when-typing",
@@ -267,6 +271,12 @@ pub struct Config {
         rename = "scrollback-history-limit"
     )]
     pub scrollback_history_limit: usize,
+    /// Compress the scrollback of a terminal once its output has paused for
+    /// a second. It reads the same, takes a fraction of the memory, and is
+    /// decoded when scrolled back to. The history limit counts lines either
+    /// way.
+    #[serde(default = "default_bool_true", rename = "scrollback-compression")]
+    pub scrollback_compression: bool,
     #[serde(default = "effects::Effects::default")]
     pub effects: effects::Effects,
 }
@@ -335,7 +345,7 @@ pub fn config_file_content() -> String {
 pub fn create_config_file(path: Option<PathBuf>) {
     let default_file_path = path.clone().unwrap_or(config_file_path());
     if default_file_path.exists() {
-        tracing::info!(
+        log::info!(
             "configuration file already exists at {}",
             default_file_path.display()
         );
@@ -346,32 +356,27 @@ pub fn create_config_file(path: Option<PathBuf>) {
         let default_dir_path = config_dir_path();
         match std::fs::create_dir_all(&default_dir_path) {
             Ok(_) => {
-                tracing::info!(
-                    "configuration path created {}",
-                    default_dir_path.display()
-                );
+                log::info!("configuration path created {}", default_dir_path.display());
             }
             Err(err_message) => {
-                tracing::error!("could not create config directory: {err_message}");
+                log::error!("could not create config directory: {err_message}");
             }
         }
     }
 
     match File::create(&default_file_path) {
         Err(err_message) => {
-            tracing::error!(
+            log::error!(
                 "could not create config file {}: {err_message}",
                 default_file_path.display()
             )
         }
         Ok(mut created_file) => {
-            tracing::info!("configuration file created {}", default_file_path.display());
+            log::info!("configuration file created {}", default_file_path.display());
 
             if let Err(err_message) = writeln!(created_file, "{}", config_file_content())
             {
-                tracing::error!(
-                    "could not update config file with defaults: {err_message}"
-                )
+                log::error!("could not update config file with defaults: {err_message}")
             }
         }
     }
@@ -773,7 +778,7 @@ impl Default for Config {
             paste_bracketed_safe: true,
             hold: false,
             grapheme_clustering: true,
-            copy_on_select: false,
+            copy_on_select: selection::CopyOnSelect::default(),
             hide_cursor_when_typing: false,
             draw_bold_text_with_light_colors: false,
             hints: Hints::default(),
@@ -781,6 +786,7 @@ impl Default for Config {
             notify_on_command_finish: NotifyOnCommandFinish::default(),
             enable_scroll_bar: true,
             scrollback_history_limit: default_scrollback_history_limit(),
+            scrollback_compression: true,
             effects: effects::Effects::default(),
         }
     }
@@ -1475,6 +1481,15 @@ mod tests {
 
         let scroll = scroll_config("scroll-partial-multiplier", "multiplier = 5.0");
         assert_eq!((scroll.multiplier, scroll.divider), (5.0, 1.0));
+    }
+
+    #[test]
+    fn test_scrollback_compression() {
+        let on = create_temporary_config("compression-default", "");
+        assert!(on.scrollback_compression);
+        let off =
+            create_temporary_config("compression-off", "scrollback-compression = false");
+        assert!(!off.scrollback_compression);
     }
 
     #[test]

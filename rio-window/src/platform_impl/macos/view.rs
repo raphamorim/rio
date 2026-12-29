@@ -362,7 +362,7 @@ declare_class!(
                 // Leave the Preedit state
                 self.ivars().ime_state.set(ImeState::Ground);
             } else {
-                tracing::warn!("Expected to have IME enabled when receiving unmarkText");
+                log::warn!("Expected to have IME enabled when receiving unmarkText");
             }
         }
 
@@ -401,7 +401,7 @@ declare_class!(
 
             // Validate coordinates before creating rect
             if position.x.is_nan() || position.y.is_nan() || size.width.is_nan() || size.height.is_nan() {
-                tracing::warn!("Invalid IME coordinates in firstRectForCharacterRange");
+                log::warn!("Invalid IME coordinates in firstRectForCharacterRange");
                 // Return a default rect at origin with minimal size
                 let default_rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1.0, 1.0));
                 return self.window()
@@ -761,7 +761,7 @@ declare_class!(
             self.mouse_click(event, ElementState::Released);
         }
 
-        // No tracing on these because that would be overly verbose
+        // No logging on these because that would be overly verbose
 
         #[method(mouseMoved:)]
         fn mouse_moved(&self, event: &NSEvent) {
@@ -1075,7 +1075,7 @@ impl WinitView {
             || position.x < 0.0
             || position.y < 0.0
         {
-            tracing::warn!("Invalid IME cursor position: {:?}", position);
+            log::warn!("Invalid IME cursor position: {:?}", position);
             return;
         }
 
@@ -1084,7 +1084,7 @@ impl WinitView {
             || size.width <= 0.0
             || size.height <= 0.0
         {
-            tracing::warn!("Invalid IME cursor size: {:?}", size);
+            log::warn!("Invalid IME cursor size: {:?}", size);
             return;
         }
 

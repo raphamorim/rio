@@ -44,12 +44,12 @@ pub fn start_theme_monitor(waker: Ping) {
         .name("rio-theme-monitor".into())
         .spawn(move || {
             if let Err(err) = run(&waker) {
-                tracing::warn!("theme monitor exited: {err}");
+                log::warn!("theme monitor exited: {err}");
             }
         });
 
     if let Err(err) = spawned {
-        tracing::warn!("failed to spawn theme monitor: {err}");
+        log::warn!("failed to spawn theme monitor: {err}");
     }
 }
 
