@@ -656,7 +656,10 @@ impl Window {
     /// ## Platform-specific
     ///
     /// **Wayland:** - forgets the pending frame callback so the next redraw is not held back.
-    /// Other platforms do nothing.
+    /// **X11:** - does nothing.
+    ///
+    /// Only available on Unix platforms other than macOS and Android.
+    #[cfg(free_unix)]
     #[inline]
     pub fn cancel_present_notify(&self) {
         self.window

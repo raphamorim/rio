@@ -46,8 +46,8 @@ pub struct VkInstance {
     debug_messenger: Option<DebugMessenger>,
     /// Keeps `libvulkan` loaded until the instance is destroyed.
     entry: Entry,
-    /// The instance enabled `VK_EXT_surface_maintenance1`, so a device
-    /// may offer `VK_EXT_swapchain_maintenance1` (present fences).
+    /// `VK_EXT_surface_maintenance1` is enabled on the instance. Present
+    /// fences also need `VK_EXT_swapchain_maintenance1` on the device.
     surface_maintenance: bool,
 }
 
@@ -194,6 +194,15 @@ impl std::ops::Deref for VkShared {
 /// swapchain image's worth of memory.
 pub const FRAMES_IN_FLIGHT: usize = 3;
 
+/// A swapchain replaced by a resize, kept until nothing can still use it.
+struct RetiredSwapchain {
+    swapchain: vk::SwapchainKHR,
+    views: Vec<vk::ImageView>,
+    /// Frames to wait for before its images are free of the frames that
+    /// were in flight when it was retired.
+    frames_left: usize,
+}
+
 /// One set of synchronisation objects + a command pool & pre-allocated
 /// primary buffer, reused each time the same slot comes around. The
 /// `in_flight` fence is signalled by the submit that uses this slot so
@@ -221,8 +230,7 @@ pub struct VulkanContext {
     // Per-frame state.
     frame_index: usize,
     frames: [FrameSync; FRAMES_IN_FLIGHT],
-    frames_submitted: u64,
-    retired: Vec<(vk::SwapchainKHR, Vec<vk::ImageView>, u64)>,
+    retired: Vec<RetiredSwapchain>,
     present_fences: bool,
     presenting: Vec<(vk::SwapchainKHR, vk::Fence)>,
     spare_fences: Vec<vk::Fence>,
@@ -378,7 +386,6 @@ impl VulkanContext {
             needs_recreate: false,
             frame_index: 0,
             frames,
-            frames_submitted: 0,
             retired: Vec::new(),
             present_fences,
             presenting: Vec::new(),
@@ -436,7 +443,11 @@ impl VulkanContext {
             old,
         );
 
-        self.retired.push((old, old_views, self.frames_submitted));
+        self.retired.push(RetiredSwapchain {
+            swapchain: old,
+            views: old_views,
+            frames_left: FRAMES_IN_FLIGHT,
+        });
         if !self.present_fences {
             unsafe {
                 let _ = self.shared.device_wait_idle();
@@ -473,6 +484,11 @@ impl VulkanContext {
             self.shared
                 .wait_for_fences(&[self.frames[slot].in_flight], true, u64::MAX)
                 .expect("wait_for_fences");
+        }
+        // That wait finished one more of the frames that could still be
+        // drawing to a retired swapchain's images.
+        for retired in &mut self.retired {
+            retired.frames_left = retired.frames_left.saturating_sub(1);
         }
         self.poll_present_fences();
         self.destroy_retired(false);
@@ -536,6 +552,12 @@ impl VulkanContext {
     /// surface, the swapchain is rebuilt before the next frame, and the
     /// frame is lost.
     pub fn present_frame(&mut self, frame: VulkanFrame) -> bool {
+        let presented = self.submit_and_present(frame);
+        self.frame_index = (self.frame_index + 1) % FRAMES_IN_FLIGHT;
+        presented
+    }
+
+    fn submit_and_present(&mut self, frame: VulkanFrame) -> bool {
         let sync = &self.frames[frame.slot];
         unsafe {
             self.shared
@@ -606,8 +628,6 @@ impl VulkanContext {
                     self.spare_fences.push(fence);
                 }
             }
-            self.frame_index = (self.frame_index + 1) % FRAMES_IN_FLIGHT;
-            self.frames_submitted += 1;
             presented
         }
     }
@@ -629,22 +649,21 @@ impl VulkanContext {
         if self.retired.is_empty() {
             return;
         }
-        let submitted = self.frames_submitted;
         let shared = &self.shared;
         let loader = &self.swapchain_loader;
         let presenting = &self.presenting;
-        self.retired.retain(|(swapchain, views, at)| {
+        self.retired.retain(|retired| {
             if !all
-                && (submitted < at + FRAMES_IN_FLIGHT as u64
-                    || presenting.iter().any(|(sc, _)| sc == swapchain))
+                && (retired.frames_left > 0
+                    || presenting.iter().any(|(sc, _)| *sc == retired.swapchain))
             {
                 return true;
             }
             unsafe {
-                for &view in views {
+                for &view in &retired.views {
                     shared.destroy_image_view(view, None);
                 }
-                loader.destroy_swapchain(*swapchain, None);
+                loader.destroy_swapchain(retired.swapchain, None);
             }
             false
         });

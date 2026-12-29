@@ -54,7 +54,9 @@ pub struct Application<'a> {
 /// millisecond, then every non-zero unit from the largest down, as in
 /// `1h 2m 3s`, `6s 200ms` or `1h 3s`.
 /// Hands a frame's present notices to the window: the frame callback is
-/// asked for before the present, and given up if the present failed.
+/// asked for before the present, and given up if the present failed. Only
+/// Wayland has a frame callback; the other platforms have nothing to do.
+#[cfg(all(unix, not(target_os = "macos")))]
 fn notify_window(
     window: &rio_window::window::Window,
     notice: rio_backend::sugarloaf::PresentNotice,
@@ -64,6 +66,13 @@ fn notify_window(
         PresentNotice::Before => window.pre_present_notify(),
         PresentNotice::Failed => window.cancel_present_notify(),
     }
+}
+
+#[cfg(not(all(unix, not(target_os = "macos"))))]
+fn notify_window(
+    _window: &rio_window::window::Window,
+    _notice: rio_backend::sugarloaf::PresentNotice,
+) {
 }
 
 fn format_duration(duration: std::time::Duration) -> String {

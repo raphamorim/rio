@@ -150,9 +150,6 @@ impl Inner {
         self.canvas.borrow().request_animation_frame();
     }
 
-    pub fn cancel_present_notify(&self) {}
-
-    #[inline]
     pub fn pre_present_notify(&self) {}
 
     pub fn outer_position(&self) -> Result<PhysicalPosition<i32>, NotSupportedError> {
