@@ -1038,6 +1038,7 @@ impl Sugarloaf<'_> {
             None => {
                 // Swapchain was recreated this turn — skip drawing,
                 // try again next frame.
+                self.renderer.frame_dropped = true;
                 self.reset();
                 return;
             }
@@ -1126,7 +1127,10 @@ impl Sugarloaf<'_> {
         }
         vkr::cmd_release_image_to_present(&device, cmd, frame.image);
 
-        ctx.present_frame(frame);
+        if !ctx.present_frame(frame) {
+            // The swapchain was out of date: the frame is lost.
+            self.renderer.frame_dropped = true;
+        }
 
         self.reset();
     }
@@ -1142,9 +1146,18 @@ impl Sugarloaf<'_> {
             _ => return,
         };
 
+        ctx.configure_if_needed();
         let frame = match ctx.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame)
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
+            wgpu::CurrentSurfaceTexture::Outdated => {
+                ctx.reconfigure();
+                // This frame's damage is gone: draw it again once the
+                // surface is configured.
+                self.renderer.frame_dropped = true;
+                self.reset();
+                return;
+            }
             _ => {
                 self.reset();
                 return;

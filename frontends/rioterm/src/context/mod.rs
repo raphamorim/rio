@@ -1063,22 +1063,9 @@ impl<T: EventListener + Clone + std::marker::Send + 'static> ContextManager<T> {
     }
 
     /// End the divider drag, however it ends: the button released, the
-    /// window lost focus. The dragged grid sends the winsizes it held
-    /// back; every grid does when that grid cannot be found any more.
-    /// Returns whether a drag was in progress.
+    /// window lost focus. Returns whether a drag was in progress.
     pub fn end_border_drag(&mut self) -> bool {
-        let Some(drag) = self.border_drag.take() else {
-            return false;
-        };
-        match self.tab_index_for_grid(drag.grid) {
-            Some(tab) => self.contexts[tab].end_border_resize(),
-            None => {
-                for context_grid in self.contexts.iter_mut() {
-                    context_grid.end_border_resize();
-                }
-            }
-        }
-        true
+        self.border_drag.take().is_some()
     }
 
     #[inline]
@@ -1277,6 +1264,18 @@ impl<T: EventListener + Clone + std::marker::Send + 'static> ContextManager<T> {
             .enumerate()
             .filter(|(i, _)| *i != current)
             .find_map(|(_, grid)| grid.get_by_route_id(route_id))
+    }
+
+    /// Whether a pane's program has not been told its latest winsize.
+    pub fn winsize_stale(&self) -> bool {
+        self.contexts.iter().any(|grid| grid.winsize_stale())
+    }
+
+    /// Tell the programs in the panes their latest winsize.
+    pub fn send_winsizes(&mut self) {
+        for grid in &mut self.contexts {
+            grid.send_winsizes();
+        }
     }
 
     #[inline]
@@ -1982,6 +1981,20 @@ pub mod test {
 
         manager.split(0, false);
         check(&manager);
+    }
+
+    // A pane's winsize is stale until it is sent.
+    #[test]
+    fn a_winsize_is_stale_until_it_is_sent() {
+        let mut manager =
+            ContextManager::start_with_capacity(1, VoidListener {}, WindowId::from(0))
+                .unwrap();
+        assert!(!manager.winsize_stale());
+
+        manager.current_mut().dimension.width += 1000.0;
+        assert!(manager.winsize_stale());
+        manager.send_winsizes();
+        assert!(!manager.winsize_stale());
     }
 
     #[test]

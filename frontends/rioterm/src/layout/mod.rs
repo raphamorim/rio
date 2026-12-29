@@ -221,8 +221,9 @@ pub struct ContextGridItem<T: EventListener> {
     /// The grid last pushed into the terminal: columns, lines and cell
     /// size, the only things its reflow depends on.
     applied_grid: Option<GridKey>,
-    /// A pixel-only winsize held back during a divider drag.
-    winsize_pending: bool,
+    /// The winsize last sent to the PTY, which also carries the pixel
+    /// size.
+    applied_winsize: Option<rio_backend::event::WindowSize>,
 }
 
 /// What a terminal's reflow depends on.
@@ -245,7 +246,9 @@ impl<T: rio_backend::event::EventListener> ContextGridItem<T> {
         Self {
             applied_rect: [0.0, 0.0, dimension.width, dimension.height],
             applied_grid: Some(grid_key(&dimension)),
-            winsize_pending: false,
+            applied_winsize: Some(crate::renderer::utils::terminal_dimensions(
+                &dimension,
+            )),
             val: context,
             layout_rect: [0.0; 4],
         }
@@ -254,14 +257,10 @@ impl<T: rio_backend::event::EventListener> ContextGridItem<T> {
     /// Push the panel's layout into its terminal and PTY.
     ///
     /// A panel whose rect did not move is left alone. One whose grid
-    /// changed is reflowed and told its new winsize. One whose size
-    /// changed only in pixels keeps its grid and gets the winsize now,
-    /// or, `mid_drag`, once the pointer lets go: the pixel fields reach
-    /// the child as a SIGWINCH, and a drag would otherwise raise one
-    /// per pixel in both panels beside the divider.
-    fn push_layout(&mut self, mid_drag: bool) {
+    /// changed is reflowed; a pixel-only change leaves the terminal
+    /// alone. The PTY is told separately, see [`Self::send_winsize`].
+    fn push_layout(&mut self) {
         let moved = self.applied_rect != self.layout_rect;
-        let resized = self.applied_rect[2..] != self.layout_rect[2..];
         self.applied_rect = self.layout_rect;
         let key = grid_key(&self.val.dimension);
         let reflowed = self.applied_grid != Some(key);
@@ -281,26 +280,23 @@ impl<T: rio_backend::event::EventListener> ContextGridItem<T> {
                 .terminal
                 .lock()
                 .resize::<ContextDimension>(self.val.dimension);
-            self.send_winsize();
-        } else if resized || self.winsize_pending {
-            if mid_drag {
-                self.winsize_pending = true;
-            } else {
-                self.send_winsize();
-            }
         }
     }
 
-    fn send_winsize(&mut self) {
-        let winsize = crate::renderer::utils::terminal_dimensions(&self.val.dimension);
-        let _ = self.val.messenger.send_resize(winsize);
-        self.winsize_pending = false;
+    fn winsize_stale(&self) -> bool {
+        self.applied_winsize
+            != Some(crate::renderer::utils::terminal_dimensions(
+                &self.val.dimension,
+            ))
     }
 
-    /// Send a winsize held back during a drag.
-    fn flush_winsize(&mut self) {
-        if self.winsize_pending {
-            self.send_winsize();
+    /// Tell the PTY the panel's winsize, columns, lines and pixels, when
+    /// it differs from the last one sent.
+    fn send_winsize(&mut self) {
+        let winsize = crate::renderer::utils::terminal_dimensions(&self.val.dimension);
+        if self.applied_winsize != Some(winsize) {
+            self.applied_winsize = Some(winsize);
+            let _ = self.val.messenger.send_resize(winsize);
         }
     }
 
@@ -441,6 +437,18 @@ impl<T: rio_backend::event::EventListener> ContextGrid<T> {
         self.inner
             .values_mut()
             .find(|item| item.val.route_id == route_id)
+    }
+
+    /// Whether a panel's winsize is behind its layout.
+    pub fn winsize_stale(&self) -> bool {
+        self.inner.values().any(|item| item.winsize_stale())
+    }
+
+    /// Send every panel whose winsize is behind its layout.
+    pub fn send_winsizes(&mut self) {
+        for item in self.inner.values_mut() {
+            item.send_winsize();
+        }
     }
 
     #[inline]
@@ -614,7 +622,7 @@ impl<T: rio_backend::event::EventListener> ContextGrid<T> {
             }
         }
 
-        self.apply_taffy_layout(true);
+        self.apply_taffy_layout();
     }
 
     /// Get separator lines between adjacent panels for rendering.
@@ -1237,7 +1245,7 @@ impl<T: rio_backend::event::EventListener> ContextGrid<T> {
 
     /// Lay the tree out and push the result to the panels it moved;
     /// see [`ContextGridItem::push_layout`] for what each one gets.
-    fn apply_taffy_layout(&mut self, mid_drag: bool) -> bool {
+    fn apply_taffy_layout(&mut self) -> bool {
         if self.compute_layout().is_err() {
             return false;
         }
@@ -1247,17 +1255,9 @@ impl<T: rio_backend::event::EventListener> ContextGrid<T> {
             item.val.dimension.margin = Margin::all(0.0);
             item.val.dimension.update_width(width);
             item.val.dimension.update_height(height);
-            item.push_layout(mid_drag);
+            item.push_layout();
         }
         true
-    }
-
-    /// The pointer let go of a divider: panels whose pixel size moved
-    /// during the drag get their final winsize now.
-    pub fn end_border_resize(&mut self) {
-        for item in self.inner.values_mut() {
-            item.flush_winsize();
-        }
     }
 
     #[inline]
@@ -1577,7 +1577,7 @@ impl<T: rio_backend::event::EventListener> ContextGrid<T> {
         }
 
         // Always apply Taffy layout for consistent positioning
-        self.apply_taffy_layout(false);
+        self.apply_taffy_layout();
     }
 
     /// Resize grid - always uses Taffy for consistent layout
@@ -1589,7 +1589,7 @@ impl<T: rio_backend::event::EventListener> ContextGrid<T> {
         let _ = self.try_update_size(new_width, new_height);
 
         // Apply layout - works for both single and multi-panel
-        self.apply_taffy_layout(false);
+        self.apply_taffy_layout();
     }
 
     #[inline]
@@ -1710,7 +1710,7 @@ impl<T: rio_backend::event::EventListener> ContextGrid<T> {
             if self.panel_count() == 1 {
                 self.reset_panel_styles_to_flexible();
             }
-            self.apply_taffy_layout(false);
+            self.apply_taffy_layout();
         }
         Some(removed)
     }
@@ -1725,7 +1725,7 @@ impl<T: rio_backend::event::EventListener> ContextGrid<T> {
             let new_context = ContextGridItem::new(context);
             self.inner.insert(new_node, new_context);
             self.shape += 1;
-            self.apply_taffy_layout(false);
+            self.apply_taffy_layout();
             self.current = new_node;
         }
     }
@@ -1741,25 +1741,25 @@ impl<T: rio_backend::event::EventListener> ContextGrid<T> {
             let new_context = ContextGridItem::new(context);
             self.inner.insert(new_node, new_context);
             self.shape += 1;
-            self.apply_taffy_layout(false);
+            self.apply_taffy_layout();
             self.current = new_node;
         }
     }
 
     pub fn move_divider_up(&mut self, amount: f32) -> bool {
-        self.resize_divider(false, true, amount) && self.apply_taffy_layout(false)
+        self.resize_divider(false, true, amount) && self.apply_taffy_layout()
     }
 
     pub fn move_divider_down(&mut self, amount: f32) -> bool {
-        self.resize_divider(false, false, amount) && self.apply_taffy_layout(false)
+        self.resize_divider(false, false, amount) && self.apply_taffy_layout()
     }
 
     pub fn move_divider_left(&mut self, amount: f32) -> bool {
-        self.resize_divider(true, true, amount) && self.apply_taffy_layout(false)
+        self.resize_divider(true, true, amount) && self.apply_taffy_layout()
     }
 
     pub fn move_divider_right(&mut self, amount: f32) -> bool {
-        self.resize_divider(true, false, amount) && self.apply_taffy_layout(false)
+        self.resize_divider(true, false, amount) && self.apply_taffy_layout()
     }
 
     /// Hide the panel set by clearing per-panel image overlays. The

@@ -3832,7 +3832,7 @@ impl Screen<'_> {
             &mut self.sugarloaf,
             &self.context_manager.current().dimension,
         );
-        self.sugarloaf.render();
+        self.sugarloaf.render_with_grids(&mut []);
     }
 
     pub fn execute_palette_action(
@@ -4765,11 +4765,7 @@ impl Screen<'_> {
             }
 
             if should_present {
-                if frame_grids.is_empty() {
-                    self.sugarloaf.render();
-                } else {
-                    self.sugarloaf.render_with_grids(&mut frame_grids);
-                }
+                self.sugarloaf.render_with_grids(&mut frame_grids);
                 // A dropped frame (no drawable, e.g. right after wake)
                 // already consumed this frame's damage; without a retry
                 // the content is lost until unrelated PTY traffic.

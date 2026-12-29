@@ -50,6 +50,19 @@ pub struct Application<'a> {
     quake_previous_app: Option<i32>,
 }
 
+/// The least time between two winsizes sent to the programs in a window.
+const WINSIZE_INTERVAL: Duration = Duration::from_millis(25);
+
+/// Asks the compositor for a frame callback before a frame is drawn.
+/// Only Wayland has one; the other platforms have nothing to do.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn pre_present_notify(window: &rio_window::window::Window) {
+    window.pre_present_notify();
+}
+
+#[cfg(not(all(unix, not(target_os = "macos"))))]
+fn pre_present_notify(_window: &rio_window::window::Window) {}
+
 /// A command's running time for a notification: rounded to the
 /// millisecond, then every non-zero unit from the largest down, as in
 /// `1h 2m 3s`, `6s 200ms` or `1h 3s`.
@@ -2467,11 +2480,32 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
             WindowEvent::RedrawRequested => {
                 route.begin_render();
 
+                // A resize drag changes a pane's winsize every few
+                // milliseconds, and each change is a SIGWINCH for its
+                // program. Send the newest one, then hold the next back
+                // for `WINSIZE_INTERVAL`; the frame the timer asks for
+                // sends the last one.
+                let route_id = route.window.screen.ctx().current_route();
+                let timer_id = TimerId::new(Topic::Winsize, route_id);
+                if route.window.screen.ctx().winsize_stale()
+                    && !self.scheduler.scheduled(timer_id)
+                {
+                    route.window.screen.ctx_mut().send_winsizes();
+                    let event = EventPayload::new(
+                        RioEventType::Rio(RioEvent::RenderRoute(route_id)),
+                        window_id,
+                    );
+                    self.scheduler
+                        .schedule(event, WINSIZE_INTERVAL, false, timer_id);
+                }
+
                 match route.path {
                     RoutePath::Welcome => {
+                        pre_present_notify(&route.window.winit_window);
                         route.window.screen.render_welcome();
                     }
                     RoutePath::Terminal => {
+                        pre_present_notify(&route.window.winit_window);
                         if let Some(window_update) = route.window.screen.render() {
                             use crate::context::renderable::{
                                 BackgroundState, WindowUpdate,
