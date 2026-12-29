@@ -10,6 +10,7 @@
 
 - Selecting text with the mouse now copies it to the primary selection when you release the button, so middle click pastes it, in Rio or elsewhere. It was written only when the next selection began, so middle click pasted nothing or an older selection.
 - `copy-on-select` chooses where a finished selection is copied: `none`, `primary` (the default), `clipboard` or `both`. A bool is the short form: `true` is `primary` (`clipboard` on macOS and Windows) and `false` is `none`. `copy-on-select = true` used to copy to the clipboard, so use `clipboard` or `both` to keep that on Linux.
+- A mouse press now owns its drag and its release. A program that asked for mouse reports is sent a drag or a release only for a press it was sent: a press in the scrollback, or one that a tab, the search bar, the scrollbar or a divider took, no longer leaves it a drag or a release with no press. A selection made with Shift held is still copied when Shift is released before the button, and a press taken by the chrome no longer copies an older selection to the clipboard on release. A click that jitters by a pixel or two no longer selects, and copies, the character under it: a drag starts once the pointer has moved more than two pixels. A release that never arrives (a dialog took the pointer, the window lost focus) leaves nothing for the next press. On a touch screen, dragging a finger now extends the selection it started, and lifting it copies the selection the same way a mouse release does.
 
 ## 0.6.0 (2026-12-26)
 

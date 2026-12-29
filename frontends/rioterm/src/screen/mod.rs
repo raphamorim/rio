@@ -25,7 +25,7 @@ use crate::crosswords::{
 };
 use crate::hints::HintState;
 use crate::layout::ContextDimension;
-use crate::mouse::{calculate_mouse_position, Mouse};
+use crate::mouse::{calculate_mouse_position, Mouse, PressTarget};
 use crate::renderer::island::{self, TabStripLayout, ISLAND_HEIGHT};
 use crate::renderer::{utils::padding_top_from_config, Renderer};
 use crate::selection::{Selection, SelectionType};
@@ -1969,7 +1969,9 @@ impl Screen<'_> {
     /// Writes the selection to the primary selection if `copy-on-select`
     /// includes it.
     fn copy_selection_to_primary(&mut self, clipboard: &mut Clipboard) {
-        if self.copy_on_select.primary() {
+        // Where there is no primary selection (macOS, Windows) the text is
+        // not built, which for a large selection is not free.
+        if self.copy_on_select.primary() && clipboard.has_selection() {
             self.copy_selection(ClipboardType::Selection, clipboard);
         }
     }
@@ -2533,7 +2535,9 @@ impl Screen<'_> {
     /// Reads mouse.raw_y to compute scroll direction.
     /// Scrolls 1 line per tick.
     pub fn selection_scroll_tick(&mut self) {
-        if self.mouse.left_button_state != rio_window::event::ElementState::Pressed {
+        // The timer outlives the drag by a tick at most: a press that is
+        // not moving the selection any more, or never was, scrolls nothing.
+        if !self.mouse.is_selecting() {
             return;
         }
 
@@ -2876,7 +2880,7 @@ impl Screen<'_> {
 
     #[cfg(target_os = "macos")]
     pub fn start_window_drag(&mut self, window: &rio_window::window::Window) {
-        self.mouse.left_button_state = ElementState::Released;
+        self.mouse.release_lost(MouseButton::Left);
         let _ = window.drag_window();
     }
 
@@ -3208,13 +3212,17 @@ impl Screen<'_> {
         false
     }
 
-    /// On a left release, makes the selection that press made or extended
-    /// the primary selection, so middle click pastes it. A press that made
-    /// none (a tab click) leaves PRIMARY alone, so it doesn't take it back
-    /// from another application. A no-op where there is no primary selection.
-    /// Every left release calls it, so the flag never outlives its press.
-    pub fn copy_pending_selection(&mut self, clipboard: &mut Clipboard) {
-        if std::mem::take(&mut self.mouse.selection_pending) {
+    /// A left press that went to the grid ends: the selection it made or
+    /// extended becomes the primary selection, so middle click pastes it.
+    /// A press that went anywhere else (a tab, the search bar, the
+    /// application) leaves PRIMARY alone, so it doesn't take it back from
+    /// another application. A no-op where there is no primary selection.
+    pub fn copy_selection_of_press(
+        &mut self,
+        press: PressTarget,
+        clipboard: &mut Clipboard,
+    ) {
+        if press == PressTarget::Grid {
             self.copy_selection_to_primary(clipboard);
         }
     }
@@ -3222,7 +3230,6 @@ impl Screen<'_> {
     #[inline]
     pub fn on_left_click(&mut self, point: Pos, clipboard: &mut Clipboard) {
         let side = self.mouse.square_side;
-        self.mouse.selection_pending = self.mouse.click_state != ClickState::None;
 
         match self.mouse.click_state {
             ClickState::Click => {
@@ -3535,8 +3542,11 @@ impl Screen<'_> {
         self.get_mode().intersects(Mode::MOUSE_MOTION)
     }
 
+    /// Tell the application about a press, release or motion; whether
+    /// anything was sent. Nothing is for a pointer in the scrollback, nor
+    /// for a release or a motion under X10.
     #[inline]
-    pub fn mouse_report(&mut self, button: u8, state: ElementState) {
+    pub fn mouse_report(&mut self, button: u8, state: ElementState) -> bool {
         let terminal = self.ctx().current().terminal.lock();
         let display_offset = terminal.display_offset();
         let mode = terminal.mode();
@@ -3546,7 +3556,7 @@ impl Screen<'_> {
 
         // Assure the mouse pos is not in the scrollback.
         if pos.row < 0 {
-            return;
+            return false;
         }
 
         // X10 reports presses of the left, middle and right buttons only, and
@@ -3556,15 +3566,15 @@ impl Screen<'_> {
         // dropped rather than falling back to local scrolling, since the
         // protocol still owns the wheel while it is active.
         if mode.contains(Mode::MOUSE_REPORT_X10) {
-            if state == ElementState::Pressed && button <= 2 {
-                if mode.contains(Mode::SGR_MOUSE) {
-                    self.sgr_mouse_report(pos, button, state);
-                } else {
-                    self.normal_mouse_report(pos, button);
-                }
+            if state != ElementState::Pressed || button > 2 {
+                return false;
             }
-
-            return;
+            if mode.contains(Mode::SGR_MOUSE) {
+                self.sgr_mouse_report(pos, button, state);
+            } else {
+                self.normal_mouse_report(pos, button);
+            }
+            return true;
         }
 
         // Calculate modifiers value.
@@ -3588,6 +3598,7 @@ impl Screen<'_> {
         } else {
             self.normal_mouse_report(pos, button + mods);
         }
+        true
     }
 
     #[inline]
@@ -3646,7 +3657,7 @@ impl Screen<'_> {
                     self.mark_dirty();
                 }
             }
-            self.mouse.left_button_state = ElementState::Released;
+            self.mouse.focus_lost();
         }
 
         // Which pane, if any, is focused from a program's view is the

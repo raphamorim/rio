@@ -50,9 +50,32 @@ pub struct Mouse {
     /// its release) and follows the link only when the release lands
     /// on the same hint.
     pub hint_click_latched: Option<crate::hints::HintMatch>,
-    /// The left press being held made or extended a selection that its
-    /// release copies to the primary selection.
-    pub selection_pending: bool,
+    /// Where the held press on the grid began, until its drag starts: see
+    /// [`Self::drag_has_started`].
+    drag_origin: Option<(f64, f64)>,
+    /// Where the press of each button went.
+    left_press: PressTarget,
+    middle_press: PressTarget,
+    right_press: PressTarget,
+}
+
+/// Where a press went. Its drag and its release follow it there, whatever
+/// the modifiers and the mouse mode say by then.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PressTarget {
+    /// No press is held, or the chrome took it (a tab, the search bar, the
+    /// scrollbar, a divider), or it was a click on a hint. Nothing follows
+    /// such a press onto the grid: it extends no selection and its release
+    /// copies nothing.
+    #[default]
+    Nowhere,
+    /// The grid. A left or right press that is held and moves extends the
+    /// selection, and its release copies what it leaves.
+    Grid,
+    /// The application, which was sent the press. It is sent the drag and
+    /// the release too, so it never sees one without the other, and the
+    /// press never selects.
+    Application,
 }
 
 impl Default for Mouse {
@@ -75,7 +98,10 @@ impl Default for Mouse {
             raw_y: 0.0,
             last_cell: None,
             hint_click_latched: None,
-            selection_pending: false,
+            drag_origin: None,
+            left_press: PressTarget::Nowhere,
+            middle_press: PressTarget::Nowhere,
+            right_press: PressTarget::Nowhere,
         }
     }
 }
@@ -93,6 +119,139 @@ impl Mouse {
     pub fn set_multiplier_and_divider(&mut self, multiplier: f64, divider: f64) {
         self.multiplier = multiplier;
         self.divider = divider;
+    }
+
+    /// Whether `button` is held; the buttons that are not tracked read
+    /// released.
+    pub fn button_state(&self, button: MouseButton) -> ElementState {
+        match button {
+            MouseButton::Left => self.left_button_state,
+            MouseButton::Middle => self.middle_button_state,
+            MouseButton::Right => self.right_button_state,
+            _ => ElementState::Released,
+        }
+    }
+
+    /// `button` is pressed or released.
+    pub fn set_button_state(&mut self, button: MouseButton, state: ElementState) {
+        match button {
+            MouseButton::Left => self.left_button_state = state,
+            MouseButton::Middle => self.middle_button_state = state,
+            MouseButton::Right => self.right_button_state = state,
+            _ => {}
+        }
+    }
+
+    /// Where the press of `button` went; a button that is not tracked went
+    /// nowhere.
+    pub fn press_target(&self, button: MouseButton) -> PressTarget {
+        match button {
+            MouseButton::Left => self.left_press,
+            MouseButton::Middle => self.middle_press,
+            MouseButton::Right => self.right_press,
+            _ => PressTarget::Nowhere,
+        }
+    }
+
+    /// A press begins. Nothing an earlier press of the button left behind
+    /// carries into it, not even one whose release never arrived.
+    pub fn begin_press(&mut self, button: MouseButton) {
+        self.press_lands(button, PressTarget::Nowhere);
+    }
+
+    /// The press of `button` went to the grid or to the application.
+    pub fn press_lands(&mut self, button: MouseButton, target: PressTarget) {
+        match button {
+            MouseButton::Left => self.left_press = target,
+            MouseButton::Middle => self.middle_press = target,
+            MouseButton::Right => self.right_press = target,
+            _ => {}
+        }
+        if target == PressTarget::Grid {
+            self.drag_origin = Some((self.x, self.y));
+        } else if !self.is_selecting() {
+            self.drag_origin = None;
+        }
+    }
+
+    /// Whether the held press on the grid has moved enough, `threshold` in
+    /// physical pixels, to drag a selection. A click that jitters across
+    /// the middle of a cell has not: it would select the character under
+    /// it, and copy it. Once the pointer has moved that far, the drag has
+    /// started for as long as the press is held.
+    pub fn drag_has_started(&mut self, threshold: f64) -> bool {
+        let Some((x, y)) = self.drag_origin else {
+            return true;
+        };
+        if (self.x - x).hypot(self.y - y) <= threshold {
+            return false;
+        }
+        self.drag_origin = None;
+        true
+    }
+
+    /// Where the press of `button` went, asked once, by its release: the
+    /// release follows the press there and ends it.
+    pub fn take_press(&mut self, button: MouseButton) -> PressTarget {
+        let target = self.press_target(button);
+        self.begin_press(button);
+        target
+    }
+
+    /// Whether a held press on the grid moves the selection: the left
+    /// button or the right one, which extends it.
+    pub fn is_selecting(&self) -> bool {
+        [MouseButton::Left, MouseButton::Right]
+            .into_iter()
+            .any(|b| {
+                self.button_state(b) == ElementState::Pressed
+                    && self.press_target(b) == PressTarget::Grid
+            })
+    }
+
+    /// Whether `button` is held by a press the application was sent: its
+    /// motion is reported as a drag.
+    pub fn is_dragging_for_application(&self, button: MouseButton) -> bool {
+        self.button_state(button) == ElementState::Pressed
+            && self.press_target(button) == PressTarget::Application
+    }
+
+    /// Whether any tracked button is held.
+    pub fn any_button_held(&self) -> bool {
+        [MouseButton::Left, MouseButton::Middle, MouseButton::Right]
+            .into_iter()
+            .any(|b| self.button_state(b) == ElementState::Pressed)
+    }
+
+    /// The release of `button` arrived where the terminal could not act on
+    /// it (a dialog or another route took the pointer): the button reads
+    /// released and its press is over, or the next release would follow a
+    /// press that is not its own.
+    pub fn release_lost(&mut self, button: MouseButton) {
+        self.set_button_state(button, ElementState::Released);
+        self.begin_press(button);
+    }
+
+    /// The window lost focus: every button reads released, or the next
+    /// motion after refocus would read as a held button. A release that
+    /// still arrives follows its press as usual, so the presses stay where
+    /// they went; one that never arrives is forgotten by the next press of
+    /// its button.
+    pub fn focus_lost(&mut self) {
+        for button in [MouseButton::Left, MouseButton::Middle, MouseButton::Right] {
+            self.set_button_state(button, ElementState::Released);
+        }
+    }
+}
+
+/// The code a press or release of `button` is reported with; none for the
+/// buttons the mouse protocols cannot carry.
+pub fn report_code(button: MouseButton) -> Option<u8> {
+    match button {
+        MouseButton::Left => Some(0),
+        MouseButton::Middle => Some(1),
+        MouseButton::Right => Some(2),
+        _ => None,
     }
 }
 
@@ -178,6 +337,198 @@ pub fn calculate_side_by_pos(
 #[cfg(test)]
 pub mod test {
     use super::*;
+
+    fn held(mouse: &mut Mouse, button: MouseButton, target: PressTarget) {
+        mouse.begin_press(button);
+        mouse.set_button_state(button, ElementState::Pressed);
+        mouse.press_lands(button, target);
+    }
+
+    // A press the chrome took lands nowhere: it moves no selection and is
+    // reported as no drag, and neither does a button that is not held.
+    #[test]
+    fn a_held_press_acts_where_it_landed() {
+        let mut mouse = Mouse::default();
+        mouse.set_button_state(MouseButton::Left, ElementState::Pressed);
+        assert!(!mouse.is_selecting(), "taken by the chrome");
+        assert!(!mouse.is_dragging_for_application(MouseButton::Left));
+
+        held(&mut mouse, MouseButton::Left, PressTarget::Grid);
+        assert!(mouse.is_selecting());
+        assert!(!mouse.is_dragging_for_application(MouseButton::Left));
+
+        held(&mut mouse, MouseButton::Left, PressTarget::Application);
+        assert!(
+            !mouse.is_selecting(),
+            "the application's press never selects"
+        );
+        assert!(mouse.is_dragging_for_application(MouseButton::Left));
+
+        mouse.set_button_state(MouseButton::Left, ElementState::Released);
+        assert!(!mouse.is_selecting());
+        assert!(!mouse.is_dragging_for_application(MouseButton::Left));
+    }
+
+    // The right button extends a selection like the left one, and only
+    // from a press on the grid.
+    #[test]
+    fn a_right_press_on_the_grid_extends_the_selection() {
+        let mut mouse = Mouse::default();
+        held(&mut mouse, MouseButton::Right, PressTarget::Grid);
+        assert!(mouse.is_selecting());
+        held(&mut mouse, MouseButton::Right, PressTarget::Nowhere);
+        assert!(!mouse.is_selecting());
+        // The middle button never selects.
+        held(&mut mouse, MouseButton::Middle, PressTarget::Grid);
+        assert!(!mouse.is_selecting());
+    }
+
+    // A click that jitters by a pixel or two has not started a drag, so it
+    // selects nothing; moving past the threshold starts it, for as long as
+    // the press is held.
+    #[test]
+    fn a_click_that_jitters_does_not_start_a_drag() {
+        let mut mouse = Mouse {
+            x: 50.0,
+            y: 10.0,
+            ..Default::default()
+        };
+        held(&mut mouse, MouseButton::Left, PressTarget::Grid);
+
+        mouse.x = 51.0;
+        assert!(!mouse.drag_has_started(2.0), "one pixel is a jitter");
+        mouse.x = 52.0;
+        assert!(!mouse.drag_has_started(2.0), "the threshold itself is not");
+        mouse.x = 53.0;
+        assert!(mouse.drag_has_started(2.0));
+
+        mouse.x = 50.0;
+        assert!(
+            mouse.drag_has_started(2.0),
+            "back near the start, still dragging"
+        );
+    }
+
+    // The next press waits for its own drag, and a button that is not a
+    // press on the grid has no gate.
+    #[test]
+    fn each_press_on_the_grid_waits_for_its_own_drag() {
+        let mut mouse = Mouse {
+            x: 50.0,
+            ..Default::default()
+        };
+        held(&mut mouse, MouseButton::Left, PressTarget::Grid);
+        mouse.x = 60.0;
+        assert!(mouse.drag_has_started(2.0));
+        mouse.set_button_state(MouseButton::Left, ElementState::Released);
+        mouse.take_press(MouseButton::Left);
+
+        held(&mut mouse, MouseButton::Left, PressTarget::Grid);
+        assert!(
+            !mouse.drag_has_started(2.0),
+            "a new press, from where it is"
+        );
+
+        held(&mut mouse, MouseButton::Left, PressTarget::Nowhere);
+        assert!(mouse.drag_has_started(2.0), "nothing to wait for");
+    }
+
+    // The release asks where its press went once, and ends it: the next
+    // release of the button follows no press.
+    #[test]
+    fn a_release_takes_its_press() {
+        let mut mouse = Mouse::default();
+        held(&mut mouse, MouseButton::Left, PressTarget::Grid);
+        held(&mut mouse, MouseButton::Middle, PressTarget::Application);
+        assert_eq!(mouse.take_press(MouseButton::Left), PressTarget::Grid);
+        assert_eq!(mouse.take_press(MouseButton::Left), PressTarget::Nowhere);
+        assert_eq!(
+            mouse.press_target(MouseButton::Middle),
+            PressTarget::Application,
+            "another button's press is untouched"
+        );
+    }
+
+    // A new press starts from nowhere, even when the last release of the
+    // button never arrived, and leaves the other buttons' presses alone.
+    #[test]
+    fn a_press_leaves_nothing_of_the_last_one_behind() {
+        let mut mouse = Mouse::default();
+        held(&mut mouse, MouseButton::Left, PressTarget::Grid);
+        held(&mut mouse, MouseButton::Middle, PressTarget::Application);
+
+        mouse.begin_press(MouseButton::Right);
+        assert_eq!(mouse.press_target(MouseButton::Left), PressTarget::Grid);
+        assert_eq!(
+            mouse.press_target(MouseButton::Middle),
+            PressTarget::Application
+        );
+
+        mouse.begin_press(MouseButton::Left);
+        assert_eq!(mouse.press_target(MouseButton::Left), PressTarget::Nowhere);
+    }
+
+    // A release that arrived where the terminal could not act on it ends
+    // that button's press entirely.
+    #[test]
+    fn a_lost_release_ends_the_press() {
+        let mut mouse = Mouse::default();
+        held(&mut mouse, MouseButton::Left, PressTarget::Grid);
+        held(&mut mouse, MouseButton::Right, PressTarget::Application);
+
+        mouse.release_lost(MouseButton::Right);
+        assert_eq!(mouse.right_button_state, ElementState::Released);
+        assert_eq!(mouse.take_press(MouseButton::Right), PressTarget::Nowhere);
+        assert!(mouse.is_selecting(), "the left press is untouched");
+
+        mouse.release_lost(MouseButton::Left);
+        assert!(!mouse.is_selecting());
+        assert_eq!(mouse.take_press(MouseButton::Left), PressTarget::Nowhere);
+    }
+
+    // Focus loss releases every button, but the release can still arrive
+    // and follows its press as usual.
+    #[test]
+    fn focus_loss_releases_the_buttons_and_keeps_the_presses() {
+        let mut mouse = Mouse::default();
+        held(&mut mouse, MouseButton::Left, PressTarget::Grid);
+        held(&mut mouse, MouseButton::Middle, PressTarget::Application);
+        assert!(mouse.any_button_held());
+
+        mouse.focus_lost();
+        assert!(!mouse.any_button_held());
+        assert!(!mouse.is_selecting(), "released, so no longer selecting");
+        assert!(!mouse.is_dragging_for_application(MouseButton::Middle));
+        assert_eq!(mouse.take_press(MouseButton::Left), PressTarget::Grid);
+        assert_eq!(
+            mouse.take_press(MouseButton::Middle),
+            PressTarget::Application
+        );
+    }
+
+    // The buttons the protocols carry have a code; the others have none
+    // and are tracked nowhere.
+    #[test]
+    fn only_three_buttons_are_reported_and_tracked() {
+        assert_eq!(report_code(MouseButton::Left), Some(0));
+        assert_eq!(report_code(MouseButton::Middle), Some(1));
+        assert_eq!(report_code(MouseButton::Right), Some(2));
+        assert_eq!(report_code(MouseButton::Back), None);
+        assert_eq!(report_code(MouseButton::Other(7)), None);
+
+        let mut mouse = Mouse::default();
+        mouse.press_lands(MouseButton::Forward, PressTarget::Application);
+        assert_eq!(
+            mouse.press_target(MouseButton::Forward),
+            PressTarget::Nowhere
+        );
+        mouse.set_button_state(MouseButton::Back, ElementState::Pressed);
+        assert_eq!(
+            mouse.button_state(MouseButton::Back),
+            ElementState::Released
+        );
+        assert!(!mouse.any_button_held());
+    }
 
     fn mk_mouse(x: f64, y: f64) -> Mouse {
         Mouse {
