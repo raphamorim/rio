@@ -167,6 +167,9 @@ fn on_touch_motion(
                     .screen
                     .mouse
                     .press_lands(MouseButton::Left, PressTarget::Grid);
+                // The first motion moves the selection even if the finger
+                // is still over the cell the mouse last was.
+                route.window.screen.mouse.last_cell = None;
                 let display_offset = route.window.screen.display_offset();
                 route.window.screen.on_left_click(
                     route.window.screen.mouse_position(display_offset),
@@ -218,8 +221,15 @@ fn on_touch_motion(
             let display_offset = route.window.screen.display_offset();
             let point = route.window.screen.mouse_position(display_offset);
             let side = route.window.screen.side_by_pos(x);
-            route.window.screen.update_selection(point, side);
-            route.window.screen.context_manager.request_render();
+            // Touch events arrive faster than the finger crosses a cell;
+            // the selection only changes when the cell or its side does,
+            // as on the mouse path.
+            let mouse = &mut route.window.screen.mouse;
+            if mouse.last_cell != Some(point) || mouse.square_side != side {
+                mouse.last_cell = Some(point);
+                mouse.square_side = side;
+                route.window.screen.update_selection(point, side);
+            }
             log::info!("select motion");
         }
         TouchPurpose::Invalid(_) => (),
