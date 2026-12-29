@@ -1284,11 +1284,11 @@ impl<T: EventListener + Clone + std::marker::Send + 'static> ContextManager<T> {
             return None;
         }
         let now = Instant::now();
-        if let Some(wait) = self
-            .winsize_sent
-            .and_then(|sent| WINSIZE_INTERVAL.checked_sub(now - sent))
-        {
-            return Some(wait);
+        if let Some(sent) = self.winsize_sent {
+            let elapsed = now - sent;
+            if elapsed < WINSIZE_INTERVAL {
+                return Some(WINSIZE_INTERVAL - elapsed);
+            }
         }
         self.winsize_sent = Some(now);
         for grid in &mut self.contexts {

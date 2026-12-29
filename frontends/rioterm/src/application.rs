@@ -50,9 +50,6 @@ pub struct Application<'a> {
     quake_previous_app: Option<i32>,
 }
 
-/// A command's running time for a notification: rounded to the
-/// millisecond, then every non-zero unit from the largest down, as in
-/// `1h 2m 3s`, `6s 200ms` or `1h 3s`.
 /// Asks the compositor for a frame callback before a frame is drawn.
 /// Only Wayland has one; the other platforms have nothing to do.
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -63,6 +60,9 @@ fn pre_present_notify(window: &rio_window::window::Window) {
 #[cfg(not(all(unix, not(target_os = "macos"))))]
 fn pre_present_notify(_window: &rio_window::window::Window) {}
 
+/// A command's running time for a notification: rounded to the
+/// millisecond, then every non-zero unit from the largest down, as in
+/// `1h 2m 3s`, `6s 200ms` or `1h 3s`.
 fn format_duration(duration: std::time::Duration) -> String {
     use std::fmt::Write as _;
 
