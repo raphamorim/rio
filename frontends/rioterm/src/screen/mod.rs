@@ -3540,10 +3540,10 @@ impl Screen<'_> {
         self.get_mode().intersects(Mode::MOUSE_MOTION)
     }
 
-    #[inline]
     /// Tell the application about a press, release or motion; whether
     /// anything was sent. Nothing is for a pointer in the scrollback, nor
     /// for a release or a motion under X10.
+    #[inline]
     pub fn mouse_report(&mut self, button: u8, state: ElementState) -> bool {
         let terminal = self.ctx().current().terminal.lock();
         let display_offset = terminal.display_offset();
