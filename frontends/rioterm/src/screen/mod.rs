@@ -1969,7 +1969,9 @@ impl Screen<'_> {
     /// Writes the selection to the primary selection if `copy-on-select`
     /// includes it.
     fn copy_selection_to_primary(&mut self, clipboard: &mut Clipboard) {
-        if self.copy_on_select.primary() {
+        // Where there is no primary selection (macOS, Windows) the text is
+        // not built, which for a large selection is not free.
+        if self.copy_on_select.primary() && clipboard.has_selection() {
             self.copy_selection(ClipboardType::Selection, clipboard);
         }
     }
