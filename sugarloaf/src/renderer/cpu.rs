@@ -699,7 +699,7 @@ fn fill_translucent_simd(
         // 256-bit chunks first.
         let (chunks8, tail) = row.as_chunks_mut::<8>();
         for chunk in chunks8 {
-            let dst = u32x8::new([
+            let dst = u32x8::from_array([
                 chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6],
                 chunk[7],
             ]);
@@ -711,7 +711,7 @@ fn fill_translucent_simd(
         // 128-bit tail.
         let (chunks4, rest) = tail.as_chunks_mut::<4>();
         for chunk in chunks4 {
-            let dst = u32x4::new([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            let dst = u32x4::from_array([chunk[0], chunk[1], chunk[2], chunk[3]]);
             let out = blend_over_simd_const_src_x4(src_v4, inv_v4, dst);
             let arr = out.to_array();
             *chunk = arr;
@@ -827,8 +827,8 @@ fn draw_glyph(
         let (dst_chunks, dst_tail) = dst_row.as_chunks_mut::<4>();
         let (src_chunks, src_tail) = src_row.as_chunks::<4>();
         for (dchunk, schunk) in dst_chunks.iter_mut().zip(src_chunks) {
-            let dst = u32x4::new([dchunk[0], dchunk[1], dchunk[2], dchunk[3]]);
-            let src = u32x4::new([schunk[0], schunk[1], schunk[2], schunk[3]]);
+            let dst = u32x4::from_array([dchunk[0], dchunk[1], dchunk[2], dchunk[3]]);
+            let src = u32x4::from_array([schunk[0], schunk[1], schunk[2], schunk[3]]);
             let out = blend_over_simd_var_src_x4(src, dst);
             let arr = out.to_array();
             *dchunk = arr;
@@ -1075,7 +1075,7 @@ mod blend_alpha_tests {
             // skip the const-src kernels rely on their fill paths for.
             let var = blend_over_simd_var_src_x4(
                 u32x4::splat(src),
-                u32x4::new(dst[..4].try_into().unwrap()),
+                u32x4::from_array(dst[..4].try_into().unwrap()),
             )
             .to_array();
             assert_eq!(
@@ -1095,7 +1095,7 @@ mod blend_alpha_tests {
             let x8 = blend_over_simd_const_src_x8(
                 u32x8::splat(src),
                 u32x8::splat(inv),
-                u32x8::new(dst[..8].try_into().unwrap()),
+                u32x8::from_array(dst[..8].try_into().unwrap()),
             )
             .to_array();
             assert_eq!(&x8[..], &scalar[..], "x8 disagrees for src={src:08x}");
@@ -1103,7 +1103,7 @@ mod blend_alpha_tests {
             let x4 = blend_over_simd_const_src_x4(
                 u32x4::splat(src),
                 u32x4::splat(inv),
-                u32x4::new(dst[..4].try_into().unwrap()),
+                u32x4::from_array(dst[..4].try_into().unwrap()),
             )
             .to_array();
             assert_eq!(&x4[..], &scalar[..4], "x4 disagrees for src={src:08x}");

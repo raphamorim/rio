@@ -67,7 +67,7 @@ zeno = "0.3.3"
 swash = "0.2.10"
 futures = { workspace = true }
 tiny-skia = "0.12.0"
-wide = "1.2.0"
+wide = "1.8.0"
 
 # librashader is wgpu-only — gate the entire filter chain together.
 librashader = { version = "0.12.0", default-features = false, features = ["runtime-wgpu", "stable", "presets"], optional = true }
