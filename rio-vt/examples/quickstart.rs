@@ -24,4 +24,9 @@ fn main() {
     let line: String = (0..cols).map(|x| rows[0][Column(x)].c()).collect();
     assert!(line.starts_with("hello world"));
     println!("ok: {:?}", &line[..11]);
+
+    parser.advance(&mut term, b"\x1b]22;hand2\x1b\\");
+    println!("OSC 22 pointer: {}", term.mouse_cursor_icon().unwrap());
+    parser.advance(&mut term, b"\x1b]22;\x1b\\");
+    println!("OSC 22 fallback: {}", term.mouse_cursor_icon().unwrap());
 }

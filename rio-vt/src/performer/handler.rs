@@ -1394,10 +1394,9 @@ impl<U: Handler> Perform for Performer<'_, U> {
             },
 
             // Set mouse cursor shape.
-            b"22" if params.len() == 2 => match osc::parse_mouse_cursor_icon(params[1]) {
-                Some(icon) => self.handler.set_mouse_cursor_icon(icon),
-                None => debug!("[osc 22] unrecognized cursor icon shape"),
-            },
+            b"22" if params.len() == 2 => self
+                .handler
+                .set_mouse_cursor_icon(osc::parse_mouse_cursor_icon(params[1])),
 
             // Set text cursor style.
             b"50" => match osc::parse_cursor_shape(params) {
@@ -2524,6 +2523,38 @@ fn get_termcap_capability(name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn osc22_dispatches_pointer_shapes() {
+        #[derive(Default)]
+        struct PointerHandler(Vec<CursorIcon>);
+
+        impl Handler for PointerHandler {
+            fn set_mouse_cursor_icon(&mut self, icon: CursorIcon) {
+                self.0.push(icon);
+            }
+        }
+
+        let mut handler = PointerHandler::default();
+        let mut processor = Processor::default();
+        processor.advance(
+            &mut handler,
+            b"\x1b]22;hand2\x1b\\\x1b]22;left_ptr\x07\x1b]22;watch\x07\
+              \x1b]22;crosshair\x07\x1b]22;xterm\x07\x1b]22;\x07\x1b]22;unknown\x07",
+        );
+        assert_eq!(
+            handler.0,
+            [
+                CursorIcon::Pointer,
+                CursorIcon::Default,
+                CursorIcon::Wait,
+                CursorIcon::Crosshair,
+                CursorIcon::Text,
+                CursorIcon::Text,
+                CursorIcon::Text,
+            ]
+        );
+    }
 
     #[derive(Default)]
     struct SyncHandler {

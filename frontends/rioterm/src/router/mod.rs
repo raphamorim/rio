@@ -85,6 +85,32 @@ impl Route<'_> {
         self.window.winit_window.request_redraw();
     }
 
+    pub fn refresh_terminal_mouse_cursor(&mut self) {
+        let screen = &mut self.window.screen;
+        let renderer = &screen.renderer;
+        if self.path != RoutePath::Terminal
+            || screen.mouse.terminal_hover.is_none()
+            || screen.mouse.is_selecting()
+            || renderer.confirm_quit.is_active()
+            || renderer.confirm_paste.is_active()
+            || renderer.assistant.is_active()
+            || renderer.command_palette.is_enabled()
+            || renderer.scrollbar.is_dragging()
+            || screen.is_hovering_scrollbar()
+        {
+            return;
+        }
+        let grid = screen.context_manager.current_grid();
+        let (x, y) = (screen.mouse.x as f32, screen.mouse.y as f32);
+        if grid.find_border_at_position(x, y).is_some() {
+            return;
+        }
+        screen.mouse.terminal_hover = screen.hovered_terminal().map(|ctx| ctx.route_id);
+        self.window
+            .winit_window
+            .set_cursor(screen.mouse_cursor_icon());
+    }
+
     /// Mark the active context dirty (UI-only) and request a redraw
     /// at the next vsync. Used by overlay input paths (command palette,
     /// assistant, island rename) where the UI changed but terminal

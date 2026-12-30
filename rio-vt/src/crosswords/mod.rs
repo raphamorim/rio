@@ -647,6 +647,8 @@ where
     /// default (a config reload) change the cursor on screen, so a
     /// reload doesn't undo a program's insert-mode beam.
     cursor_is_default: bool,
+    mouse_cursor_icon: Option<cursor_icon::CursorIcon>,
+    inactive_mouse_cursor_icon: Option<cursor_icon::CursorIcon>,
     pub window_id: WindowId,
     pub route_id: usize,
     title_stack: Vec<String>,
@@ -766,6 +768,8 @@ impl<U: EventListener> Crosswords<U> {
             default_blinking_cursor: false,
             ignore_blink_mode: false,
             cursor_is_default: true,
+            mouse_cursor_icon: None,
+            inactive_mouse_cursor_icon: None,
             window_id,
             route_id,
             title_stack: Default::default(),
@@ -3692,6 +3696,18 @@ impl<U: EventListener> Crosswords<U> {
         self.grid.cursor.should_wrap = false;
     }
 
+    /// The pointer shape requested by the program on the active screen.
+    pub fn mouse_cursor_icon(&self) -> Option<cursor_icon::CursorIcon> {
+        self.mouse_cursor_icon
+    }
+
+    fn mouse_cursor_icon_changed(&self) {
+        self.event_proxy.send_event(
+            RioEvent::MouseCursorIconChanged(self.route_id),
+            self.window_id,
+        );
+    }
+
     pub fn swap_alt(&mut self) {
         if !self.mode.contains(Mode::ALT_SCREEN) {
             // Set alt screen cursor to the current primary screen cursor.
@@ -3775,6 +3791,13 @@ impl<U: EventListener> Crosswords<U> {
 
         mem::swap(&mut self.grid, &mut self.inactive_grid);
         self.mode ^= Mode::ALT_SCREEN;
+        if self.mouse_cursor_icon != self.inactive_mouse_cursor_icon {
+            mem::swap(
+                &mut self.mouse_cursor_icon,
+                &mut self.inactive_mouse_cursor_icon,
+            );
+            self.mouse_cursor_icon_changed();
+        }
         // Leaving the alt screen restores the cursor saved on entering it
         // (the primary's own, which nothing moved), origin mode with it:
         // an alt-screen program's DECOM doesn't outlive it.
@@ -4840,6 +4863,10 @@ impl<U: EventListener> Handler for Crosswords<U> {
         self.mode
             .set(Mode::GRAPHEME_CLUSTER, self.grapheme_clustering_default);
         self.sync_linefeed_mode();
+        self.inactive_mouse_cursor_icon = None;
+        if self.mouse_cursor_icon.take().is_some() {
+            self.mouse_cursor_icon_changed();
+        }
 
         self.event_proxy
             .send_event(RioEvent::CursorBlinkingChange, self.window_id);
@@ -5916,6 +5943,14 @@ impl<U: EventListener> Handler for Crosswords<U> {
     #[inline]
     fn set_horizontal_tabstop(&mut self) {
         self.tabs[self.grid.cursor.pos.col] = true;
+    }
+
+    #[inline]
+    fn set_mouse_cursor_icon(&mut self, icon: cursor_icon::CursorIcon) {
+        if self.mouse_cursor_icon != Some(icon) {
+            self.mouse_cursor_icon = Some(icon);
+            self.mouse_cursor_icon_changed();
+        }
     }
 
     #[inline]
@@ -7785,6 +7820,33 @@ mod tests {
             10,
         );
         (cw, events)
+    }
+
+    #[test]
+    fn osc22_pointer_shape_follows_the_screen_and_resets() {
+        use cursor_icon::CursorIcon;
+
+        let (mut cw, events) = make_crosswords_with_events(7);
+        let mut processor = crate::performer::handler::Processor::default();
+        for (sequence, expected) in [
+            (&b"\x1b]22;hand2\x07"[..], Some(CursorIcon::Pointer)),
+            (&b"\x1b[?1049h"[..], None),
+            (&b"\x1b]22;watch\x07"[..], Some(CursorIcon::Wait)),
+            (&b"\x1b[?1049l"[..], Some(CursorIcon::Pointer)),
+            (&b"\x1b[?1049h"[..], Some(CursorIcon::Wait)),
+            (&b"\x1bc"[..], None),
+        ] {
+            events.borrow_mut().clear();
+            processor.advance(&mut cw, sequence);
+            assert_eq!(cw.mouse_cursor_icon(), expected);
+            assert!(events
+                .borrow()
+                .iter()
+                .any(|event| matches!(event, RioEvent::MouseCursorIconChanged(7))));
+        }
+
+        processor.advance(&mut cw, b"\x1b[?1049h");
+        assert_eq!(cw.mouse_cursor_icon(), None);
     }
 
     /// The `(route_id, exit_status)` of every finished command reported.

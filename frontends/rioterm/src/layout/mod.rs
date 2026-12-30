@@ -527,6 +527,11 @@ impl<T: rio_backend::event::EventListener> ContextGrid<T> {
         None
     }
 
+    pub fn context_at_position(&self, x: f32, y: f32) -> Option<&Context<T>> {
+        let id = self.find_context_at_position(x, y)?;
+        self.inner.get(&id).map(ContextGridItem::context)
+    }
+
     /// Find a draggable border near the given mouse position (physical pixels).
     /// Returns None if no border is within the hit threshold.
     pub fn find_border_at_position(&self, x: f32, y: f32) -> Option<PanelBorder> {

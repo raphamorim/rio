@@ -2429,13 +2429,44 @@ impl Screen<'_> {
             .as_ref()
     }
 
-    /// Cursor icon for the current mouse position: a pointer over a
-    /// highlighted hint, otherwise the icon the terminal mode calls for.
+    pub fn hovered_terminal(&self) -> Option<&context::Context<EventProxy>> {
+        let (x, y) = (self.mouse.x as f32, self.mouse.y as f32);
+        if self.renderer.search.is_active() {
+            let scale = self.sugarloaf.scale_factor();
+            if self
+                .renderer
+                .search
+                .hit_test(
+                    x / scale,
+                    y / scale,
+                    self.sugarloaf.window_size().width,
+                    scale,
+                )
+                .is_ok()
+            {
+                return None;
+            }
+        }
+        self.context_manager
+            .current_grid()
+            .context_at_position(x, y)
+    }
+
+    /// Resolve the pointer over a hint, a terminal pane, or the default area.
     #[inline]
     pub fn mouse_cursor_icon(&self) -> CursorIcon {
         if self.has_highlighted_hint() {
-            CursorIcon::Pointer
-        } else if !self.modifiers.state().shift_key() && self.mouse_mode() {
+            return CursorIcon::Pointer;
+        }
+        if self.mouse.terminal_hover.is_some() && !self.mouse.is_selecting() {
+            if let Some(icon) = self
+                .hovered_terminal()
+                .and_then(|ctx| ctx.terminal.lock().mouse_cursor_icon())
+            {
+                return icon;
+            }
+        }
+        if !self.modifiers.state().shift_key() && self.mouse_mode() {
             CursorIcon::Default
         } else {
             CursorIcon::Text

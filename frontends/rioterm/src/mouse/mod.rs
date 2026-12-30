@@ -43,6 +43,8 @@ pub struct Mouse {
     /// within the same cell — replaces the old pixel-equality check
     /// that fired on every subpixel HiDPI jitter.
     pub last_cell: Option<Pos>,
+    /// The pane under the pointer after the window chrome gets first refusal.
+    pub terminal_hover: Option<usize>,
     /// The hint under an in-flight left press that bypassed mouse
     /// reporting. The release consults this latch instead of
     /// re-checking the highlight (the modifier can change mid-click,
@@ -97,6 +99,7 @@ impl Default for Mouse {
             y: 0.0,
             raw_y: 0.0,
             last_cell: None,
+            terminal_hover: None,
             hint_click_latched: None,
             drag_origin: None,
             left_press: PressTarget::Nowhere,
