@@ -839,6 +839,13 @@ impl Screen<'_> {
         mode
     }
 
+    /// The xterm `modifyOtherKeys` level the application asked for with
+    /// `CSI > 4 ; n m`.
+    #[inline]
+    fn modify_other_keys(&self) -> Option<u8> {
+        self.ctx().current().terminal.lock().modify_other_keys()
+    }
+
     #[inline]
     pub fn process_key_event(
         &mut self,
@@ -981,7 +988,20 @@ impl Screen<'_> {
             crate::bindings::ctrl_seq(&key.logical_key, text, mods)
         };
 
-        let bytes = if let Some(c0) = ctrl_c0 {
+        // xterm modifyOtherKeys level 2 reports a modified character key
+        // unambiguously, ahead of the legacy C0 byte it would collapse
+        // into. The kitty protocol wins when it is active.
+        let modify_other = if !mode.intersects(Mode::KITTY_KEYBOARD_PROTOCOL)
+            && self.modify_other_keys() == Some(2)
+        {
+            crate::bindings::modify_other_keys_seq(&key.logical_key, text, mods)
+        } else {
+            None
+        };
+
+        let bytes = if let Some(seq) = modify_other {
+            seq
+        } else if let Some(c0) = ctrl_c0 {
             if mods.alt_key() {
                 vec![b'\x1b', c0]
             } else {

@@ -933,6 +933,56 @@ fn convert(config_key_binding: ConfigKeyBinding) -> Result<KeyBinding, String> {
     })
 }
 
+/// xterm `modifyOtherKeys` level 2 (`CSI > 4 ; 2 m`): a character key held
+/// with a modifier is reported as `CSI 27 ; mods ; codepoint ~` instead of
+/// collapsing into a legacy byte, so ctrl+shift+f stays distinct from ctrl+f.
+///
+/// Reported: any modifier beyond shift, and shift+space. Shift alone on a
+/// printable key is the character itself, so capitals stay plain. The
+/// codepoint is the character typed (`F` for ctrl+shift+f), as xterm reports.
+///
+/// `None` when the key is not a single character or does not qualify, so
+/// the caller falls through to the legacy encoding.
+pub fn modify_other_keys_seq(
+    key: &Key,
+    text: &str,
+    mods: ModifiersState,
+) -> Option<Vec<u8>> {
+    let single = |s: &str| {
+        let mut chars = s.chars();
+        match (chars.next(), chars.next()) {
+            (Some(c), None) if !c.is_control() => Some(c),
+            _ => None,
+        }
+    };
+    let c = match key {
+        Key::Character(ch) => single(ch.as_str()),
+        // Space is a named key, and with ctrl held its text is a NUL.
+        Key::Named(Space) => Some(' '),
+        _ => None,
+    }
+    .or_else(|| single(text))?;
+
+    let codepoint = c as u32;
+    let beyond_shift = !(mods & !ModifiersState::SHIFT).is_empty();
+    if !beyond_shift && !(c == ' ' && mods.shift_key()) {
+        return None;
+    }
+
+    let mut param = 1;
+    for (modifier, bit) in [
+        (ModifiersState::SHIFT, 1),
+        (ModifiersState::ALT, 2),
+        (ModifiersState::CONTROL, 4),
+        (ModifiersState::SUPER, 8),
+    ] {
+        if mods.contains(modifier) {
+            param += bit;
+        }
+    }
+    Some(format!("\x1b[27;{param};{codepoint}~").into_bytes())
+}
+
 /// Legacy (non-kitty) C0 byte for a ctrl+character combo, using the
 /// same table and modifier discipline as kitty. The platform is
 /// inconsistent about synthesizing these (ctrl+6, ctrl+/), so the byte
@@ -1651,6 +1701,47 @@ mod tests {
             .iter()
             .any(|b| matches!(b.action, Action::Scroll(_)));
         assert!(has_scroll_actions);
+    }
+
+    #[test]
+    fn modify_other_keys_reports_modified_characters() {
+        let ctrl = ModifiersState::CONTROL;
+        let shift = ModifiersState::SHIFT;
+        let alt = ModifiersState::ALT;
+        let key = |s: &str| Key::Character(s.into());
+        let seq = |k: &Key, text: &str, mods| {
+            modify_other_keys_seq(k, text, mods)
+                .map(|bytes| String::from_utf8(bytes).unwrap())
+        };
+
+        // The case from the report: ctrl+shift+f no longer collapses to ctrl+f.
+        assert_eq!(
+            seq(&key("F"), "F", ctrl | shift).as_deref(),
+            Some("\x1b[27;6;70~")
+        );
+        assert_eq!(seq(&key("f"), "f", ctrl).as_deref(), Some("\x1b[27;5;102~"));
+        assert_eq!(seq(&key("8"), "8", alt).as_deref(), Some("\x1b[27;3;56~"));
+        assert_eq!(
+            seq(&key(";"), "", ctrl | ModifiersState::SUPER).as_deref(),
+            Some("\x1b[27;13;59~")
+        );
+        // Without text (Windows), the logical key supplies the character.
+        assert_eq!(seq(&key("f"), "", ctrl).as_deref(), Some("\x1b[27;5;102~"));
+        // Shift+space is reported, shift alone on a character is just typing.
+        assert_eq!(
+            seq(&Key::Named(Space), " ", shift).as_deref(),
+            Some("\x1b[27;2;32~")
+        );
+        assert_eq!(
+            seq(&Key::Named(Space), "\0", ctrl).as_deref(),
+            Some("\x1b[27;5;32~")
+        );
+        assert_eq!(seq(&Key::Named(Space), " ", ModifiersState::empty()), None);
+        assert_eq!(seq(&key("A"), "A", shift), None);
+        assert_eq!(seq(&key("a"), "a", ModifiersState::empty()), None);
+        // Named keys and multi-character text are left to the caller.
+        assert_eq!(seq(&Key::Named(Enter), "\r", ctrl), None);
+        assert_eq!(seq(&key("ab"), "ab", ctrl), None);
     }
 
     #[test]

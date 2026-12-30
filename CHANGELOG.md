@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Input and cursor
+
+- Rio honours xterm `modifyOtherKeys` level 2 (`CSI > 4 ; 2 m`), which tmux requests with `extended-keys`. A character key held with a modifier is sent as `CSI 27 ; mods ; codepoint ~`, so ctrl+shift+f is no longer the same as ctrl+f inside tmux. The kitty keyboard protocol takes precedence when a program enables it.
+
 ## 0.6.1 (2026-12-30)
 
 ### Rendering
