@@ -698,13 +698,7 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                 }
             }
             RioEventType::Rio(RioEvent::UpdateConfig) => {
-                let (mut config, config_error) =
-                    match rio_backend::config::Config::try_load() {
-                        Ok(config) => (config, None),
-                        Err(error) => {
-                            (rio_backend::config::Config::default(), Some(error))
-                        }
-                    };
+                let (mut config, config_error) = rio_backend::config::Config::try_load();
                 self.overrides.apply(&mut config);
 
                 let has_font_updates = self.config.fonts != config.fonts;
