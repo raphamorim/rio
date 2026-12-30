@@ -100,17 +100,13 @@ fn param_values<'a>(
             param = &param[5..];
         }
 
-        if let Some(separator) = param.iter().position(|&b| b == b'=') {
-            let (key, mut value) = param.split_at(separator);
-            value = &value[1..];
-
+        if let Some((key, mut value)) = param.split_once(|&b| b == b'=') {
             // Last parameter has the file contents after the first ':'.
             // Add 2 because we are skipping the first param.
             if index + 2 == params.len() {
-                if let Some(separator) = value.iter().position(|&b| b == b':') {
-                    let (a, b) = value.split_at(separator);
-                    value = a;
-                    contents = Some(&b[1..]);
+                if let Some((metadata, payload)) = value.split_once(|&b| b == b':') {
+                    value = metadata;
+                    contents = Some(payload);
                 }
             }
 

@@ -329,6 +329,7 @@ impl Default for KittyGraphicsCommand {
 /// order, comma-separated) when non-zero. When *all* of them are zero
 /// this returns `None` — per kitty spec we don't send a response
 /// without an identifier.
+#[optimize(size)]
 fn encode_response(
     image_id: u32,
     image_number: u32,

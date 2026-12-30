@@ -24,7 +24,7 @@ authors = ["Raphael Amorim <rapha850@gmail.com>"]
 edition = "2021"
 license = "MIT"
 keywords = ["graphics", "terminal", "application"]
-rust-version = "1.100.0"
+rust-version = "1.101.0"
 repository = "https://github.com/raphamorim/rio"
 homepage = "https://rioterm.com"
 documentation = "https://github.com/raphamorim/rio#readme"
@@ -82,6 +82,7 @@ dashmap = "6.2.1"
 flate2 = "1.1.9"
 
 [profile.release]
+trim-paths = "object"
 strip = "symbols"           # See split-debuginfo - allows us to drop the size by ~65%
 debug = "full"              # No one needs an undebuggable release binary
 split-debuginfo = "packed"  # generates a separate *.dwp/*.dSYM so the binary can get stripped

@@ -546,6 +546,7 @@ pub(super) fn parse_notification_body(params: &[&[u8]]) -> String {
 
 /// OSC 9;4 — ConEmu/Windows-Terminal progress reporting.
 /// Format: `9;4;<state>;<progress>` (progress optional).
+#[optimize(size)]
 pub(super) fn parse_progress_report(params: &[&[u8]]) -> Option<ProgressReport> {
     if params.len() < 3 || params[1] != b"4" {
         return None;
@@ -595,6 +596,7 @@ const PROGRAM_STATUS_MAX_DEPTH: usize = 8;
 ///
 /// `terminator_len` is 1 for BEL and 2 for `ESC \`, so the 4096-byte cap
 /// applies to the sequence exactly as it arrived.
+#[optimize(size)]
 pub(super) fn parse_program_status(
     params: &[&[u8]],
     terminator_len: usize,

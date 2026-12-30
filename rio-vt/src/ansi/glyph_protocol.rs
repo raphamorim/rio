@@ -368,7 +368,7 @@ pub fn parse_with(
     // The identifier and its `;`.
     let rest = &body[GLYPH_PROTOCOL_PREFIX.len() + 1..];
 
-    let (verb, rest) = split_once(rest, b';');
+    let (verb, rest) = rest.split_once(|&b| b == b';').unwrap_or((rest, &[]));
     let verb = trim(verb);
     if verb.len() != 1 {
         return Err(ParseError::Malformed("verb must be a single byte"));
@@ -430,7 +430,7 @@ fn parse_register(
     // Register splits control parameters from the payload at the LAST
     // `;`. Neither base64 nor `fmt=vg` text has a `;`, so this is
     // unambiguous.
-    let (control, payload_b64) = split_last(rest, b';');
+    let (control, payload_b64) = rest.rsplit_once(|&b| b == b';').unwrap_or((rest, &[]));
     let params = parse_params(control);
 
     let cp_raw = params
@@ -834,10 +834,8 @@ fn parse_params(data: &[u8]) -> Params<'_> {
         if part.is_empty() {
             continue;
         }
-        if let Some(eq) = part.iter().position(|&b| b == b'=') {
-            let k = trim(&part[..eq]);
-            let v = trim(&part[eq + 1..]);
-            out.insert(k, v);
+        if let Some((key, value)) = part.split_once(|&b| b == b'=') {
+            out.insert(trim(key), trim(value));
         }
     }
     out
@@ -896,22 +894,6 @@ fn parse_decimal_u16(raw: &[u8]) -> Option<u16> {
         }
     }
     Some(out as u16)
-}
-
-fn split_once(data: &[u8], sep: u8) -> (&[u8], &[u8]) {
-    if let Some(pos) = data.iter().position(|&b| b == sep) {
-        (&data[..pos], &data[pos + 1..])
-    } else {
-        (data, &[])
-    }
-}
-
-fn split_last(data: &[u8], sep: u8) -> (&[u8], &[u8]) {
-    if let Some(pos) = data.iter().rposition(|&b| b == sep) {
-        (&data[..pos], &data[pos + 1..])
-    } else {
-        (data, &[])
-    }
 }
 
 fn trim(data: &[u8]) -> &[u8] {
@@ -1020,6 +1002,7 @@ pub(crate) fn format_grapheme_query_unsupported(cps: &[char]) -> String {
 
 /// A `q` the terminal could not read (§5.4). Nothing is echoed: the
 /// request's target is exactly what failed to parse.
+#[optimize(size)]
 pub(crate) fn format_query_malformed() -> String {
     String::from("\x1b_25a1;q;reason=malformed_query\x1b\\")
 }
@@ -1030,6 +1013,7 @@ pub(crate) fn format_register_ok(cp: u32) -> String {
 }
 
 /// Format a register error reply.
+#[optimize(size)]
 pub(crate) fn format_register_error(cp: u32, reason: RegisterError) -> String {
     format!(
         "\x1b_25a1;r;cp={:x};status=1;reason={}\x1b\\",
@@ -1049,6 +1033,7 @@ pub(crate) fn format_clear_ok(cp: Option<u32>) -> String {
 
 /// Format a clear error reply (currently only `out_of_namespace`),
 /// echoing the `cp` that was refused.
+#[optimize(size)]
 pub(crate) fn format_clear_error_out_of_namespace(cp: u32) -> String {
     format!("\x1b_25a1;c;cp={cp:x};status=1;reason=out_of_namespace\x1b\\")
 }
