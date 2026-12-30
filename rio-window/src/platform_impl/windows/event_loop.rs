@@ -23,9 +23,9 @@ use windows_sys::Win32::Foundation::{
     GetLastError, FALSE, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_FAILED, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, MonitorFromRect, MonitorFromWindow, RedrawWindow,
-    ScreenToClient, ValidateRect, MONITORINFO, MONITOR_DEFAULTTONULL, RDW_INTERNALPAINT,
-    SC_SCREENSAVE,
+    ClientToScreen, GetMonitorInfoW, MonitorFromPoint, MonitorFromRect,
+    MonitorFromWindow, RedrawWindow, ScreenToClient, ValidateRect, MONITORINFO,
+    MONITOR_DEFAULTTONULL, RDW_INTERNALPAINT, SC_SCREENSAVE,
 };
 use windows_sys::Win32::System::Ole::RevokeDragDrop;
 use windows_sys::Win32::System::Threading::{
@@ -37,7 +37,8 @@ use windows_sys::Win32::UI::Input::Ime::{
     GCS_COMPSTR, GCS_RESULTSTR, ISC_SHOWUICOMPOSITIONWINDOW,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TME_NONCLIENT,
+    TRACKMOUSEEVENT,
 };
 use windows_sys::Win32::UI::Input::Pointer::{
     POINTER_FLAG_DOWN, POINTER_FLAG_UP, POINTER_FLAG_UPDATE,
@@ -51,26 +52,29 @@ use windows_sys::Win32::UI::Input::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
-    GetCursorPos, GetMenu, LoadCursorW, MessageBoxW, MsgWaitForMultipleObjectsEx,
-    PeekMessageW, PostMessageW, RegisterClassExW, RegisterWindowMessageA, SetCursor,
-    SetWindowPos, TranslateMessage, CREATESTRUCTW, GIDC_ARRIVAL, GIDC_REMOVAL, GWL_STYLE,
-    GWL_USERDATA, HTCAPTION, HTCLIENT, IDYES, MB_ICONQUESTION, MB_TASKMODAL, MB_YESNO,
-    MINMAXINFO, MNC_CLOSE, MSG, MWMO_INPUTAVAILABLE, NCCALCSIZE_PARAMS, PM_REMOVE,
-    PT_PEN, PT_TOUCH, QS_ALLINPUT, RI_MOUSE_HWHEEL, RI_MOUSE_WHEEL, SC_MINIMIZE,
-    SC_RESTORE, SIZE_MAXIMIZED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    WHEEL_DELTA, WINDOWPOS, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT,
-    WMSZ_RIGHT, WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT, WM_CAPTURECHANGED, WM_CLOSE,
-    WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE,
-    WM_GETMINMAXINFO, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT,
+    GetCursorPos, GetMenu, GetWindowRect, LoadCursorW, MessageBoxW,
+    MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, RegisterClassExW,
+    RegisterWindowMessageA, SetCursor, SetWindowPos, TranslateMessage, CREATESTRUCTW,
+    GIDC_ARRIVAL, GIDC_REMOVAL, GWL_STYLE, GWL_USERDATA, HTCAPTION, HTCLIENT, HTCLOSE,
+    HTMAXBUTTON, HTMINBUTTON, HTSYSMENU, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDYES,
+    MB_ICONQUESTION, MB_TASKMODAL, MB_YESNO, MINMAXINFO, MNC_CLOSE, MSG,
+    MWMO_INPUTAVAILABLE, NCCALCSIZE_PARAMS, PM_REMOVE, PT_PEN, PT_TOUCH, QS_ALLINPUT,
+    RI_MOUSE_HWHEEL, RI_MOUSE_WHEEL, SC_CLOSE, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE,
+    SIZE_MAXIMIZED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WHEEL_DELTA,
+    WINDOWPOS, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT,
+    WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT, WM_CAPTURECHANGED, WM_CLOSE, WM_CREATE,
+    WM_DESTROY, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_GETMINMAXINFO,
+    WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT,
     WM_IME_STARTCOMPOSITION, WM_INPUT, WM_INPUT_DEVICE_CHANGE, WM_KEYDOWN, WM_KEYUP,
     WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
     WM_MENUCHAR, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE,
-    WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_PAINT, WM_POINTERDOWN,
-    WM_POINTERUP, WM_POINTERUPDATE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
-    WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WM_SIZING, WM_SYSCOMMAND, WM_SYSKEYDOWN,
-    WM_SYSKEYUP, WM_TOUCH, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WM_XBUTTONDOWN,
-    WM_XBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TRANSPARENT, WS_OVERLAPPED, WS_POPUP, WS_VISIBLE,
+    WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK,
+    WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_PAINT,
+    WM_POINTERDOWN, WM_POINTERUP, WM_POINTERUPDATE, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WM_SIZING, WM_SYSCOMMAND,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TOUCH, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING,
+    WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_OVERLAPPED, WS_POPUP, WS_VISIBLE,
 };
 
 use crate::dpi::{PhysicalPosition, PhysicalSize};
@@ -84,6 +88,7 @@ use crate::event_loop::{
 };
 use crate::keyboard::ModifiersState;
 use crate::platform::pump_events::PumpStatus;
+use crate::platform::windows::UnifiedTitlebar;
 use crate::platform_impl::platform::dark_mode::try_theme;
 use crate::platform_impl::platform::dpi::{become_dpi_aware, dpi_to_scale_factor};
 use crate::platform_impl::platform::drop_handler::FileDropHandler;
@@ -1280,6 +1285,21 @@ unsafe fn public_window_callback_inner(
     let callback = || match msg {
         WM_NCCALCSIZE => {
             let window_flags = userdata.window_state_lock().window_flags;
+            if wparam != 0 && window_flags.has_unified_titlebar() {
+                // Keep the frame on the other sides, so the system still
+                // resizes, shadows and snaps the window, and take the top.
+                let params = unsafe { &mut *(lparam as *mut NCCALCSIZE_PARAMS) };
+                let window_rect = params.rgrc[0];
+                let ret = unsafe { DefWindowProcW(window, msg, wparam, lparam) };
+                let client = &mut params.rgrc[0];
+                client.top = window_rect.top;
+                if util::is_maximized(window) {
+                    // A maximized window hangs its frame off the monitor.
+                    client.top += client.left - window_rect.left;
+                }
+                result = ProcResult::Value(ret);
+                return;
+            }
             if wparam == 0 || window_flags.contains(WindowFlags::MARKER_DECORATIONS) {
                 result = ProcResult::DefWindowProc(wparam);
                 return;
@@ -1335,6 +1355,138 @@ unsafe fn public_window_callback_inner(
             state.set_window_flags_in_place(|f| {
                 f.remove(WindowFlags::MARKER_IN_SIZE_MOVE)
             });
+            result = ProcResult::Value(0);
+        }
+
+        WM_NCHITTEST => {
+            let (flags, titlebar, drag_start, scale_factor) = {
+                let state = userdata.window_state_lock();
+                (
+                    state.window_flags,
+                    state.unified_titlebar,
+                    state.titlebar_drag_start,
+                    state.scale_factor,
+                )
+            };
+            let Some(titlebar) = titlebar.filter(|_| flags.has_unified_titlebar()) else {
+                result = ProcResult::DefWindowProc(wparam);
+                return;
+            };
+            let mut hit = unsafe { DefWindowProcW(window, msg, wparam, lparam) };
+            if hit == HTCLIENT as isize {
+                let resizable =
+                    flags.contains(WindowFlags::RESIZABLE) && !util::is_maximized(window);
+                if let Some(titlebar_hit) = unsafe {
+                    titlebar_hit_test(
+                        window,
+                        titlebar,
+                        drag_start,
+                        scale_factor,
+                        resizable,
+                        lparam,
+                    )
+                } {
+                    hit = titlebar_hit as isize;
+                }
+            }
+            result = ProcResult::Value(hit);
+        }
+
+        WM_NCMOUSEMOVE => {
+            use crate::event::WindowEvent::{CursorLeft, CursorMoved};
+
+            let over_button = is_titlebar_button(wparam)
+                && userdata
+                    .window_state_lock()
+                    .window_flags
+                    .has_unified_titlebar();
+            let was_over_button = mem::replace(
+                &mut userdata.window_state_lock().titlebar_button_hover,
+                over_button,
+            );
+            if !over_button {
+                if was_over_button {
+                    userdata.send_event(Event::WindowEvent {
+                        window_id: RootWindowId(WindowId(window)),
+                        event: CursorLeft {
+                            device_id: DEVICE_ID,
+                        },
+                    });
+                }
+                result = ProcResult::DefWindowProc(wparam);
+                return;
+            }
+
+            if !was_over_button {
+                unsafe {
+                    TrackMouseEvent(&mut TRACKMOUSEEVENT {
+                        cbSize: mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE | TME_NONCLIENT,
+                        hwndTrack: window,
+                        dwHoverTime: HOVER_DEFAULT,
+                    })
+                };
+            }
+            let point = unsafe { client_point(window, lparam) };
+            let position = PhysicalPosition::new(point.x as f64, point.y as f64);
+            let moved = {
+                let mut state = userdata.window_state_lock();
+                state.mouse.last_position.replace(position) != Some(position)
+            };
+            if moved || !was_over_button {
+                userdata.send_event(Event::WindowEvent {
+                    window_id: RootWindowId(WindowId(window)),
+                    event: CursorMoved {
+                        device_id: DEVICE_ID,
+                        position,
+                    },
+                });
+            }
+            result = ProcResult::Value(0);
+        }
+
+        WM_NCMOUSELEAVE => {
+            use crate::event::WindowEvent::CursorLeft;
+
+            let was_over_button =
+                mem::take(&mut userdata.window_state_lock().titlebar_button_hover);
+            if was_over_button {
+                userdata.send_event(Event::WindowEvent {
+                    window_id: RootWindowId(WindowId(window)),
+                    event: CursorLeft {
+                        device_id: DEVICE_ID,
+                    },
+                });
+            }
+            result = ProcResult::DefWindowProc(wparam);
+        }
+
+        // The default handling of these presses paints the classic buttons
+        // over the client area, so the click is tracked here.
+        WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK
+            if is_titlebar_button(wparam)
+                && userdata
+                    .window_state_lock()
+                    .window_flags
+                    .has_unified_titlebar() =>
+        {
+            userdata.window_state_lock().titlebar_button_pressed = Some(wparam as u32);
+            result = ProcResult::Value(0);
+        }
+
+        WM_NCLBUTTONUP => {
+            let pressed = userdata.window_state_lock().titlebar_button_pressed.take();
+            if pressed != Some(wparam as u32) {
+                result = ProcResult::DefWindowProc(wparam);
+                return;
+            }
+            let command = match wparam as u32 {
+                HTMINBUTTON => SC_MINIMIZE,
+                HTMAXBUTTON if util::is_maximized(window) => SC_RESTORE,
+                HTMAXBUTTON => SC_MAXIMIZE,
+                _ => SC_CLOSE,
+            };
+            unsafe { PostMessageW(window, WM_SYSCOMMAND, command as WPARAM, lparam) };
             result = ProcResult::Value(0);
         }
 
@@ -1788,6 +1940,7 @@ unsafe fn public_window_callback_inner(
             let cursor_moved;
             {
                 let mut w = userdata.window_state_lock();
+                w.titlebar_button_hover = false;
                 let mouse_was_inside_window =
                     w.mouse.cursor_flags().contains(CursorFlags::IN_WINDOW);
 
@@ -1865,6 +2018,11 @@ unsafe fn public_window_callback_inner(
                 w.mouse
                     .set_cursor_flags(window, |f| f.set(CursorFlags::IN_WINDOW, false))
                     .ok();
+                // It left for a title bar button, still inside the window.
+                if w.titlebar_button_hover {
+                    result = ProcResult::Value(0);
+                    return;
+                }
             }
 
             userdata.send_event(Event::WindowEvent {
@@ -2923,6 +3081,85 @@ fn get_pointer_move_kind(
     }
 }
 
+/// Screen coordinates packed in `lparam`, relative to the client area.
+unsafe fn client_point(window: HWND, lparam: LPARAM) -> POINT {
+    let mut point = POINT {
+        x: super::get_x_lparam(lparam as u32) as i32,
+        y: super::get_y_lparam(lparam as u32) as i32,
+    };
+    unsafe { ScreenToClient(window, &mut point) };
+    point
+}
+
+#[inline]
+fn is_titlebar_button(hit: WPARAM) -> bool {
+    matches!(hit as u32, HTMINBUTTON | HTMAXBUTTON | HTCLOSE)
+}
+
+/// The part of a unified title bar at a client-area point, or `None` where the
+/// application handles the pointer. `frame` is the width of the resize border,
+/// zero when the window can't be resized; `titlebar` is in physical pixels.
+fn unified_titlebar_part(
+    (x, y): (i32, i32),
+    client_width: i32,
+    frame: i32,
+    titlebar: UnifiedTitlebar,
+    drag_start: f64,
+) -> Option<u32> {
+    if y < frame {
+        return Some(if x < frame {
+            HTTOPLEFT
+        } else if x >= client_width - frame {
+            HTTOPRIGHT
+        } else {
+            HTTOP
+        });
+    }
+    if y as f64 >= titlebar.height || !(0..client_width).contains(&x) {
+        return None;
+    }
+    match ((client_width - 1 - x) as f64 / titlebar.button_width) as u32 {
+        0 => Some(HTCLOSE),
+        1 => Some(HTMAXBUTTON),
+        2 => Some(HTMINBUTTON),
+        _ if (x as f64) < titlebar.icon_width => Some(HTSYSMENU),
+        _ if x as f64 >= drag_start => Some(HTCAPTION),
+        _ => None,
+    }
+}
+
+unsafe fn titlebar_hit_test(
+    window: HWND,
+    titlebar: UnifiedTitlebar,
+    drag_start: f64,
+    scale_factor: f64,
+    resizable: bool,
+    lparam: LPARAM,
+) -> Option<u32> {
+    let mut client: RECT = unsafe { mem::zeroed() };
+    let mut outer: RECT = unsafe { mem::zeroed() };
+    let mut origin = POINT { x: 0, y: 0 };
+    unsafe {
+        GetClientRect(window, &mut client);
+        GetWindowRect(window, &mut outer);
+        ClientToScreen(window, &mut origin);
+    }
+    let point = unsafe { client_point(window, lparam) };
+    // The top has no frame of its own: use the width of the left one.
+    let frame = if resizable { origin.x - outer.left } else { 0 };
+    unified_titlebar_part(
+        (point.x, point.y),
+        client.right,
+        frame,
+        UnifiedTitlebar {
+            height: titlebar.height * scale_factor,
+            button_width: titlebar.button_width * scale_factor,
+            icon_width: titlebar.icon_width * scale_factor,
+        },
+        drag_start,
+    )
+}
+
 /// Show a modal Yes/No `MessageBoxW` parented to `hwnd`. Returns
 /// `true` if the user confirmed the close. Mirrors macOS's NSAlert
 /// in `app_delegate.rs:applicationShouldTerminate`.
@@ -2948,4 +3185,46 @@ unsafe fn confirm_close_native(hwnd: HWND) -> bool {
         )
     };
     response == IDYES as i32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unified_titlebar_parts() {
+        // An 800px wide window at 1x, with an 8px frame.
+        let titlebar = UnifiedTitlebar {
+            height: 38.0,
+            button_width: 46.0,
+            icon_width: 36.0,
+        };
+        let part = |x, y| unified_titlebar_part((x, y), 800, 8, titlebar, 300.0);
+        assert_eq!(part(799, 20), Some(HTCLOSE));
+        assert_eq!(part(754, 20), Some(HTCLOSE));
+        assert_eq!(part(753, 20), Some(HTMAXBUTTON));
+        assert_eq!(part(707, 20), Some(HTMINBUTTON));
+        assert_eq!(part(662, 20), Some(HTMINBUTTON));
+        // Free strip drags the window; tabs, and what is below the strip,
+        // belong to the application.
+        assert_eq!(part(661, 20), Some(HTCAPTION));
+        assert_eq!(part(300, 20), Some(HTCAPTION));
+        assert_eq!(part(299, 20), None);
+        assert_eq!(part(500, 38), None);
+        assert_eq!(part(780, 38), None);
+        assert_eq!(part(35, 20), Some(HTSYSMENU));
+        assert_eq!(part(36, 20), None);
+        assert_eq!(part(10, 38), None);
+
+        // The resize border wins over the buttons, as on a native title bar.
+        assert_eq!(part(3, 3), Some(HTTOPLEFT));
+        assert_eq!(part(400, 7), Some(HTTOP));
+        assert_eq!(part(797, 3), Some(HTTOPRIGHT));
+
+        // Maximized: no border, the buttons reach the corner.
+        assert_eq!(
+            unified_titlebar_part((799, 0), 800, 0, titlebar, 300.0),
+            Some(HTCLOSE)
+        );
+    }
 }

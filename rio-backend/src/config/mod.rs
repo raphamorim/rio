@@ -637,6 +637,9 @@ impl Config {
             if let Some(macos_unified) = window_overwrite.macos_use_unified_titlebar {
                 self.window.macos_use_unified_titlebar = macos_unified;
             }
+            if let Some(windows_unified) = window_overwrite.windows_use_unified_titlebar {
+                self.window.windows_use_unified_titlebar = windows_unified;
+            }
             if let Some(macos_shadow) = window_overwrite.macos_use_shadow {
                 self.window.macos_use_shadow = macos_shadow;
             }
@@ -1269,7 +1272,7 @@ mod tests {
         assert_eq!(result.colors.green, hex_to_color_arr("#030303"));
         assert_eq!(result.colors.magenta, hex_to_color_arr("#030303"));
         assert_eq!(result.colors.red, hex_to_color_arr("#030303"));
-        assert_eq!(result.colors.tabs, hex_to_color_arr("#030303"));
+        assert_eq!(result.colors.tabs, Some(hex_to_color_arr("#030303")));
         assert_eq!(result.colors.white, hex_to_color_arr("#000000"));
         assert_eq!(result.colors.yellow, hex_to_color_arr("#030303"));
         assert_eq!(

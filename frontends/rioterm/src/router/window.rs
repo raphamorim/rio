@@ -92,6 +92,9 @@ pub fn create_window_builder(
                 window_builder.with_undecorated_shadow(use_undecorated_shadow);
         }
 
+        window_builder =
+            window_builder.with_unified_titlebar(unified_titlebar_from_config(config));
+
         if let Some(use_no_redirection_bitmap) =
             config.window.windows_use_no_redirection_bitmap
         {
@@ -175,6 +178,23 @@ pub fn create_window_builder(
     window_builder
 }
 
+/// The strip can only be the title bar while it is always drawn.
+#[cfg(target_os = "windows")]
+fn unified_titlebar_from_config(
+    config: &Config,
+) -> Option<rio_window::platform::windows::UnifiedTitlebar> {
+    use crate::renderer::island::{
+        ISLAND_HEIGHT, WINDOW_BUTTON_WIDTH, WINDOW_ICON_SLOT_WIDTH,
+    };
+
+    (config.window.windows_use_unified_titlebar && config.navigation.island_visible(1))
+        .then_some(rio_window::platform::windows::UnifiedTitlebar {
+            height: ISLAND_HEIGHT as f64,
+            button_width: WINDOW_BUTTON_WIDTH as f64,
+            icon_width: WINDOW_ICON_SLOT_WIDTH as f64,
+        })
+}
+
 pub fn configure_window(winit_window: &Window, config: &Config) {
     if config.effects.custom_mouse_cursor {
         winit_window.set_cursor_visible(false);
@@ -249,6 +269,8 @@ pub fn configure_window(winit_window: &Window, config: &Config) {
     {
         use rio_backend::config::window::WindowsCornerPreference;
         use rio_window::platform::windows::WindowExtWindows;
+
+        winit_window.set_unified_titlebar(unified_titlebar_from_config(config));
 
         if let Some(with_corner_preference) = &config.window.windows_corner_preference {
             let preference = match with_corner_preference {

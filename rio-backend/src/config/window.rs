@@ -209,6 +209,10 @@ pub struct Window {
     /// On by default on macOS, where native tabs then sit in the titlebar.
     #[serde(default = "bool::default", rename = "macos-use-unified-titlebar")]
     pub macos_use_unified_titlebar: bool,
+    /// The tab strip is the window's title bar on Windows. Applies while the
+    /// strip is always there: `Tab` navigation without `hide-if-single`.
+    #[serde(rename = "windows-use-unified-titlebar", default = "default_bool_true")]
+    pub windows_use_unified_titlebar: bool,
     #[serde(rename = "macos-use-shadow", default = "default_bool_true")]
     pub macos_use_shadow: bool,
     #[serde(rename = "macos-traffic-light-position-x", default = "Option::default")]
@@ -259,6 +263,7 @@ impl Default for Window {
             decorations: Decorations::default(),
             blur: WindowBlur::default(),
             macos_use_unified_titlebar: false,
+            windows_use_unified_titlebar: true,
             macos_use_shadow: true,
             macos_traffic_light_position_x: None,
             macos_traffic_light_position_y: None,

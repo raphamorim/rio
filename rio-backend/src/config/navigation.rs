@@ -171,6 +171,10 @@ pub struct Navigation {
     /// when few are open. Clamped to `[80.0, 280.0]` at load time.
     #[serde(default = "default_max_tab_width", rename = "max-tab-width")]
     pub max_tab_width: f32,
+    /// Draw a `+` after the last tab that opens a new one. A lone tab is
+    /// then drawn as a tab; without the button it is a centred title.
+    #[serde(default = "default_bool_true", rename = "new-tab-button")]
+    pub new_tab_button: bool,
 }
 
 impl Default for Navigation {
@@ -187,6 +191,7 @@ impl Default for Navigation {
             unfocused_split_fill: None,
             open_config_with_split: true,
             max_tab_width: default_max_tab_width(),
+            new_tab_button: true,
         }
     }
 }
@@ -322,6 +327,17 @@ mod tests {
         .unwrap();
         assert!(!off.navigation.hide_if_single);
         assert!(off.navigation.island_visible(1));
+    }
+
+    #[test]
+    fn new_tab_button_is_on_unless_disabled() {
+        let default = toml::from_str::<Root>("[navigation]\nmode = 'Tab'\n").unwrap();
+        assert!(default.navigation.new_tab_button);
+        assert!(Navigation::default().new_tab_button);
+
+        let off =
+            toml::from_str::<Root>("[navigation]\nnew-tab-button = false\n").unwrap();
+        assert!(!off.navigation.new_tab_button);
     }
 
     #[test]

@@ -134,8 +134,13 @@ pub struct Colors {
     pub cyan: ColorArray,
     #[serde(default = "defaults::magenta", deserialize_with = "deserialize_to_arr")]
     pub magenta: ColorArray,
-    #[serde(default = "defaults::tabs", deserialize_with = "deserialize_to_arr")]
-    pub tabs: ColorArray,
+    /// Inactive tab title color. Unset, it is derived from the window
+    /// background so the title stays readable on dark and light themes.
+    #[serde(
+        default = "Option::default",
+        deserialize_with = "deserialize_to_arr_opt"
+    )]
+    pub tabs: Option<ColorArray>,
     #[serde(default = "defaults::white", deserialize_with = "deserialize_to_arr")]
     pub white: ColorArray,
     #[serde(
@@ -313,7 +318,7 @@ impl Default for Colors {
             green: defaults::green(),
             red: defaults::red(),
             yellow: defaults::yellow(),
-            tabs: defaults::tabs(),
+            tabs: None,
             tabs_active: defaults::tabs_active(),
             cursor: defaults::cursor(),
             split: defaults::split(),

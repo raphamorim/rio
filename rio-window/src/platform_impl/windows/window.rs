@@ -46,8 +46,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     HTTOPRIGHT, MENU_ITEM_STATE, MFS_DISABLED, MFS_ENABLED, MF_BYCOMMAND, NID_READY,
     PM_NOREMOVE, SC_CLOSE, SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE, SC_RESTORE, SC_SIZE,
     SM_DIGITIZER, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
-    TPM_LEFTALIGN, TPM_RETURNCMD, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_NCLBUTTONDOWN,
-    WM_SYSCOMMAND, WNDCLASSEXW,
+    TPM_LEFTALIGN, TPM_RETURNCMD, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_CLOSE,
+    WM_NCLBUTTONDOWN, WM_SYSCOMMAND, WNDCLASSEXW,
 };
 
 use log::warn;
@@ -56,7 +56,7 @@ use crate::cursor::Cursor;
 use crate::dpi::{PhysicalPosition, PhysicalSize, Position, Size};
 use crate::error::{ExternalError, NotSupportedError, OsError as RootOsError};
 use crate::icon::Icon;
-use crate::platform::windows::{BackdropType, Color, CornerPreference};
+use crate::platform::windows::{BackdropType, Color, CornerPreference, UnifiedTitlebar};
 use crate::platform_impl::platform::dark_mode::try_theme;
 use crate::platform_impl::platform::definitions::{
     CLSID_TaskbarList, IID_ITaskbarList, IID_ITaskbarList2, ITaskbarList, ITaskbarList2,
@@ -1114,6 +1114,36 @@ impl Window {
     }
 
     #[inline]
+    pub fn set_unified_titlebar(&self, titlebar: Option<UnifiedTitlebar>) {
+        let window = self.window;
+        let window_state = Arc::clone(&self.window_state);
+
+        self.thread_executor.execute_in_thread(move || {
+            let _ = &window;
+            let mut state = window_state.lock().unwrap();
+            state.unified_titlebar = titlebar;
+            WindowState::set_window_flags(state, window.hwnd(), |f| {
+                f.set(WindowFlags::MARKER_UNIFIED_TITLEBAR, titlebar.is_some())
+            });
+        });
+    }
+
+    #[inline]
+    pub fn set_titlebar_drag_start(&self, x: f64) {
+        self.window_state_lock().titlebar_drag_start = x;
+    }
+
+    #[inline]
+    pub fn has_unified_titlebar(&self) -> bool {
+        self.window_state_lock().window_flags.has_unified_titlebar()
+    }
+
+    #[inline]
+    pub fn request_close(&self) {
+        unsafe { PostMessageW(self.hwnd(), WM_CLOSE, 0, 0) };
+    }
+
+    #[inline]
     pub fn set_system_backdrop(&self, backdrop_type: BackdropType) {
         unsafe {
             DwmSetWindowAttribute(
@@ -1478,6 +1508,10 @@ unsafe fn init(
     window_flags.set(
         WindowFlags::MARKER_UNDECORATED_SHADOW,
         attributes.platform_specific.decoration_shadow,
+    );
+    window_flags.set(
+        WindowFlags::MARKER_UNIFIED_TITLEBAR,
+        attributes.platform_specific.unified_titlebar.is_some(),
     );
     window_flags.set(
         WindowFlags::ALWAYS_ON_TOP,

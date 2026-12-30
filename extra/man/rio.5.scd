@@ -104,6 +104,14 @@ This section documents the *[window]* table of the configuration file.
 
 	Default: _"Enabled"_
 
+*windows-use-unified-titlebar* = _true_ | _false_ _(Windows only)_
+
+	Use the tab strip as the window's title bar, with the window icon and
+	buttons at its ends. Applies to decorated windows in *Tab* navigation without
+	*hide-if-single*.
+
+	Default: _true_
+
 *background-image* = { path = _"<string>"_, opacity = _<float>_ }
 
 	Window background image. The image is uploaded once into a dedicated GPU
@@ -236,6 +244,8 @@ Colors are specified using their hexadecimal values with a _#_ prefix: _#RRGGBB_
 	Inactive tab title color. Tab island backgrounds are derived from
 	the window background color automatically.
 
+	Default: derived from the window background color
+
 *tabs-active* = _"<string>"_
 
 	Active tab title color.
@@ -331,6 +341,13 @@ Default: _"Tab"_
 *color-automation* = [{ program = _"<string>"_, path = _"<string>"_, color = _"<string>"_ },]
 
 	Automatic color assignment based on program or path.
+
+*new-tab-button* = _true_ | _false_
+
+	Show a *+* button after the last tab that opens a new one (*Tab* mode).
+	When disabled, a lone tab is drawn as a centred title.
+
+	Default: _true_
 
 # SHELL
 
