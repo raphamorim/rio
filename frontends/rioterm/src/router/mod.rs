@@ -89,8 +89,10 @@ impl Route<'_> {
         let screen = &mut self.window.screen;
         let renderer = &screen.renderer;
         if self.path != RoutePath::Terminal
-            || screen.mouse.terminal_hover.is_none()
+            || !screen.mouse.inside_window
             || screen.mouse.is_selecting()
+            || screen.context_manager.is_dragging_border()
+            || renderer.island.as_ref().is_some_and(|i| i.is_dragging())
             || renderer.confirm_quit.is_active()
             || renderer.confirm_paste.is_active()
             || renderer.assistant.is_active()
@@ -105,7 +107,11 @@ impl Route<'_> {
         if grid.find_border_at_position(x, y).is_some() {
             return;
         }
-        screen.mouse.terminal_hover = screen.hovered_terminal().map(|ctx| ctx.route_id);
+        let hover = screen.hovered_terminal().map(|ctx| ctx.route_id);
+        if hover.is_none() && screen.mouse.terminal_hover.is_none() {
+            return;
+        }
+        screen.mouse.terminal_hover = hover;
         self.window
             .winit_window
             .set_cursor(screen.mouse_cursor_icon());

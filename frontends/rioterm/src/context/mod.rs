@@ -1062,6 +1062,10 @@ impl<T: EventListener + Clone + std::marker::Send + 'static> ContextManager<T> {
         Some(DragStep { direction, visible })
     }
 
+    pub fn is_dragging_border(&self) -> bool {
+        self.border_drag.is_some()
+    }
+
     /// End the divider drag, however it ends: the button released, the
     /// window lost focus. The dragged grid sends the winsizes it held
     /// back; every grid does when that grid cannot be found any more.

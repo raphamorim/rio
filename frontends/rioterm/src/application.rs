@@ -1879,6 +1879,7 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
             }
 
             WindowEvent::CursorLeft { .. } => {
+                route.window.screen.mouse.inside_window = false;
                 route.window.screen.mouse.terminal_hover = None;
                 if route.window.screen.clear_close_button_hover() {
                     route.request_redraw();
@@ -1901,6 +1902,7 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                 route.window.screen.mouse.x = x;
                 route.window.screen.mouse.y = y;
                 route.window.screen.mouse.raw_y = position.y;
+                route.window.screen.mouse.inside_window = true;
                 let prev_hover = route.window.screen.mouse.terminal_hover.take();
 
                 if route.path != RoutePath::Terminal
@@ -2493,13 +2495,15 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                         route.window.screen.render_welcome();
                     }
                     RoutePath::Terminal => {
-                        if let Some(previous) = route.window.screen.mouse.terminal_hover {
+                        // An overlay or a layout change can leave the pointer over
+                        // another pane, or a pane again, without a mouse move.
+                        if route.window.screen.mouse.inside_window {
                             let hover = route
                                 .window
                                 .screen
                                 .hovered_terminal()
                                 .map(|ctx| ctx.route_id);
-                            if hover != Some(previous) {
+                            if hover != route.window.screen.mouse.terminal_hover {
                                 route.refresh_terminal_mouse_cursor();
                             }
                         }
