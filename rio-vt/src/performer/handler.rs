@@ -2535,25 +2535,34 @@ mod tests {
             }
         }
 
+        let cases = [
+            ("crosshair", CursorIcon::Crosshair),
+            ("left_ptr", CursorIcon::Default),
+            ("hand", CursorIcon::Pointer),
+            ("hand2", CursorIcon::Pointer),
+            ("hand1", CursorIcon::Grab),
+            ("watch", CursorIcon::Wait),
+            ("left_ptr_watch", CursorIcon::Progress),
+            ("crossed_circle", CursorIcon::NotAllowed),
+            ("dnd-link", CursorIcon::Alias),
+            ("dnd-copy", CursorIcon::Copy),
+            ("dnd-move", CursorIcon::Move),
+            ("dnd-no-drop", CursorIcon::NoDrop),
+            ("xterm", CursorIcon::Text),
+            ("", CursorIcon::Text),
+            ("unknown", CursorIcon::Text),
+        ];
         let mut handler = PointerHandler::default();
         let mut processor = Processor::default();
-        processor.advance(
-            &mut handler,
-            b"\x1b]22;hand2\x1b\\\x1b]22;left_ptr\x07\x1b]22;watch\x07\
-              \x1b]22;crosshair\x07\x1b]22;xterm\x07\x1b]22;\x07\x1b]22;unknown\x07",
-        );
-        assert_eq!(
-            handler.0,
-            [
-                CursorIcon::Pointer,
-                CursorIcon::Default,
-                CursorIcon::Wait,
-                CursorIcon::Crosshair,
-                CursorIcon::Text,
-                CursorIcon::Text,
-                CursorIcon::Text,
-            ]
-        );
+        for (name, _) in cases {
+            processor.advance(&mut handler, format!("\x1b]22;{name}\x07").as_bytes());
+        }
+        // ST ends the sequence as well as BEL.
+        processor.advance(&mut handler, b"\x1b]22;hand2\x1b\\");
+
+        let mut expected: Vec<_> = cases.iter().map(|&(_, icon)| icon).collect();
+        expected.push(CursorIcon::Pointer);
+        assert_eq!(handler.0, expected);
     }
 
     #[derive(Default)]
