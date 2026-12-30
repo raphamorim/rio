@@ -3938,6 +3938,7 @@ dependencies = [
 name = "rio-grid"
 version = "0.6.1"
 dependencies = [
+ "criterion",
  "rapidhash",
  "rio-backend",
  "rio-unicode",
