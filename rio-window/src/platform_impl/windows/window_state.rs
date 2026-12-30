@@ -56,6 +56,7 @@ pub(crate) struct WindowState {
     pub redraw_requested: bool,
 
     pub dragging: bool,
+    pub dpi_changed_during_move: bool,
 
     pub skip_taskbar: bool,
 }
@@ -125,6 +126,9 @@ bitflags! {
 
         const CLIP_CHILDREN = 1 << 22;
 
+        /// WM_MOVING distinguishes a move from a resize in the modal size/move loop.
+        const MARKER_MOVING = 1 << 23;
+
         const EXCLUSIVE_FULLSCREEN_OR_MASK = WindowFlags::ALWAYS_ON_TOP.bits();
     }
 }
@@ -176,6 +180,7 @@ impl WindowState {
             redraw_requested: false,
 
             dragging: false,
+            dpi_changed_during_move: false,
 
             skip_taskbar: false,
         }
