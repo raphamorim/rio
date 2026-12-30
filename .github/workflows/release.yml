@@ -143,7 +143,7 @@ jobs:
         with:
           msystem: ${{ matrix.sys }}
           release: false
-          update: false
+          update: true
           install: base-devel git
           pacboy: >-
             rust:p
