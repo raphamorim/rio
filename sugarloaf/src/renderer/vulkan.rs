@@ -665,8 +665,10 @@ pub fn cmd_acquire_image_for_rendering(
     image: vk::Image,
 ) {
     unsafe {
+        // Match the image_available wait in present_frame so the layout
+        // transition cannot run before the presentation engine is done.
         let barrier = vk::ImageMemoryBarrier2::default()
-            .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
+            .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
             .src_access_mask(vk::AccessFlags2::empty())
             .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
             .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
