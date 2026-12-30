@@ -570,6 +570,9 @@ pub trait ActiveEventLoopExtMacOS {
     fn set_allows_automatic_window_tabbing(&self, enabled: bool);
     /// Returns whether the system can automatically organize windows into tabs.
     fn allows_automatic_window_tabbing(&self) -> bool;
+    /// Whether the app was launched normally (not for a service, file open,
+    /// or state restoration).
+    fn is_default_launch(&self) -> bool;
 }
 
 impl ActiveEventLoopExtMacOS for ActiveEventLoop {
@@ -587,6 +590,10 @@ impl ActiveEventLoopExtMacOS for ActiveEventLoop {
 
     fn allows_automatic_window_tabbing(&self) -> bool {
         self.p.allows_automatic_window_tabbing()
+    }
+
+    fn is_default_launch(&self) -> bool {
+        self.p.is_default_launch()
     }
 }
 

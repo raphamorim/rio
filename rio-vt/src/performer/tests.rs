@@ -1018,6 +1018,10 @@ struct OnTitle {
     starts: ChunkStarts,
     summon_at: char,
     action: Arc<dyn Fn(SharedTerminal) + Send + Sync>,
+    /// Wait until the summoned action is asking for the terminal before
+    /// the parser continues. Without this, a slow scheduler (notably on
+    /// Windows) can start the action after the pile was already parsed.
+    wait_for_demand: bool,
 }
 
 impl OnTitle {
@@ -1030,7 +1034,15 @@ impl OnTitle {
             starts: Arc::new(std::sync::Mutex::new(Vec::new())),
             summon_at,
             action: Arc::new(action),
+            wait_for_demand: false,
         }
+    }
+
+    /// Make a summoned action prove it is asking for the terminal before
+    /// the parser moves on, as a handoff test needs.
+    fn waits_for_demand(mut self) -> OnTitle {
+        self.wait_for_demand = true;
+        self
     }
 
     /// The terminal built with this listener, for the action to lock.
@@ -1069,7 +1081,14 @@ impl EventListener for OnTitle {
             let terminal =
                 Arc::clone(self.terminal.get().expect("set after construction"));
             let action = Arc::clone(&self.action);
-            std::thread::spawn(move || action(terminal));
+            let for_action = Arc::clone(&terminal);
+            std::thread::spawn(move || action(for_action));
+            if self.wait_for_demand {
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                while !terminal.has_demand() && std::time::Instant::now() < deadline {
+                    std::thread::yield_now();
+                }
+            }
         }
     }
 }
@@ -1139,7 +1158,8 @@ fn waiter_against_a_pile(chunks: u8) -> PileWaiter {
         saw_tx
             .send((guard.grid[Line(0)][Column(0)].c(), asked, waited))
             .unwrap();
-    });
+    })
+    .waits_for_demand();
     let terminal = Arc::new(TerminalLock::new(Crosswords::new(
         CrosswordsSize::new(80, 24),
         CursorShape::Block,
@@ -1404,7 +1424,8 @@ fn an_injected_reply_during_a_handoff_keeps_its_place() {
             let mut guard = terminal.lock();
             let mut processor = handler::Processor::default();
             processor.advance(&mut *guard, b"\x1b[6n");
-        });
+        })
+        .waits_for_demand();
         let reader = spawn_reader(payload, Some(4), listener.clone());
         let timeout = Duration::from_secs(5);
 
@@ -1581,7 +1602,8 @@ fn a_waiting_thread_gets_the_terminal_after_the_current_chunk() {
             saw_tx
                 .send((guard.grid[Line(0)][Column(0)].c(), asked))
                 .unwrap();
-        });
+        })
+        .waits_for_demand();
         let terminal = Arc::new(TerminalLock::new(Crosswords::new(
             CrosswordsSize::new(80, 24),
             CursorShape::Block,

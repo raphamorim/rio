@@ -172,6 +172,10 @@ impl ActiveEventLoop {
     pub(crate) fn allows_automatic_window_tabbing(&self) -> bool {
         NSWindow::allowsAutomaticWindowTabbing(self.mtm)
     }
+
+    pub(crate) fn is_default_launch(&self) -> bool {
+        self.delegate.is_default_launch()
+    }
 }
 
 fn map_user_event<T: 'static>(
