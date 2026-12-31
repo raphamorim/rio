@@ -197,7 +197,8 @@ pub enum RioEvent {
     /// Terminal content changed — lightweight notification (no damage payload).
     /// Damage stays in the terminal; renderer extracts it when it locks.
     TerminalDamaged(usize),
-    /// Graphics update available from terminal.
+    /// Graphics update available from terminal. The queues are empty when
+    /// the terminal holds them; see `Crosswords::hold_graphics`.
     UpdateGraphics {
         route_id: usize,
         queues: UpdateQueues,

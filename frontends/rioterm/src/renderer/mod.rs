@@ -22,6 +22,7 @@ use crate::context::renderable::RenderableContent;
 use crate::context::ContextManager;
 use crate::crosswords::style::{Style as CellStyle, StyleFlags};
 use crate::screen::hint::HintMatches;
+use rio_backend::ansi::graphics::UpdateQueues;
 use rio_backend::config::colors::term::TermColors;
 use rio_backend::config::colors::{
     term::{List, DIM_FACTOR},
@@ -32,7 +33,7 @@ use rio_backend::config::Config;
 use rio_backend::crosswords::search::RegexSearch;
 use rio_backend::event::EventProxy;
 use rio_backend::sugarloaf::text::DrawOpts;
-use rio_backend::sugarloaf::Sugarloaf;
+use rio_backend::sugarloaf::{GraphicDataEntry, Sugarloaf};
 
 // Hint tooltip: browser-style status pill showing where the hovered
 // link goes. Shares the overlay draw order with search / palette.
@@ -150,6 +151,33 @@ fn window_bg_alpha(config: &Config) -> f32 {
 }
 
 pub use rio_backend::sugarloaf::{atlas_image_key, kitty_image_key, route_image_key};
+
+/// Apply a terminal's image updates to the window's pixel store and GPU
+/// textures. Atlas (sixel/iTerm2) and kitty images share both, in
+/// disjoint key namespaces.
+fn apply_graphics_updates(
+    sugarloaf: &mut Sugarloaf,
+    route_id: usize,
+    queues: UpdateQueues,
+) {
+    for data in queues.pending {
+        sugarloaf.image_data.insert(
+            route_image_key(route_id, atlas_image_key(data.id.get())),
+            GraphicDataEntry::from_graphic_data(data),
+        );
+    }
+    // Before the kitty uploads, so a batch that frees a key and resends
+    // it keeps the new pixels.
+    for key in queues.remove_queue {
+        sugarloaf.remove_image(route_image_key(route_id, key));
+    }
+    for (image_id, data) in queues.pending_images {
+        sugarloaf.image_data.insert(
+            route_image_key(route_id, kitty_image_key(image_id)),
+            GraphicDataEntry::from_graphic_data(data),
+        );
+    }
+}
 
 pub struct Renderer {
     is_game_mode_enabled: bool,
@@ -530,6 +558,12 @@ impl Renderer {
                 if let (true, Some(new_matches)) = (snapshotted, new_matches) {
                     context.renderable_content.hint_matches = new_matches;
                 }
+                let queues = terminal.take_held_graphics(|key| {
+                    let key = route_image_key(context.route_id, key);
+                    sugarloaf.image_data.contains_key(&key)
+                });
+                drop(terminal);
+                apply_graphics_updates(sugarloaf, context.route_id, queues);
             }
             // Recalculate image overlay positions every frame when placements
             // exist. Positions depend on display_offset and history_size which
