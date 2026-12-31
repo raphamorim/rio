@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Rendering
+
+- Images no longer blink when a program draws one over another, as animations and image viewers do. Rio could draw a frame with an image whose pixels were already freed or had not arrived yet.
+
 ## 0.6.1 (2026-12-30)
 
 ### Rendering

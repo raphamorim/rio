@@ -8,11 +8,11 @@ use crate::crosswords::grid::Dimensions;
 use log::debug;
 use parking_lot::Mutex;
 use rio_graphics::{GraphicData, GraphicId};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::mem;
 use std::sync::Arc;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Default, Clone)]
 pub struct UpdateQueues {
     /// Atlas graphics (sixel/iTerm2) read from the PTY.
     pub pending: Vec<GraphicData>,
@@ -23,6 +23,48 @@ pub struct UpdateQueues {
     /// Image keys removed from the grid or evicted
     /// (`rio_graphics::graphics::kitty_image_key` / `atlas_image_key`).
     pub remove_queue: Vec<u64>,
+}
+
+impl UpdateQueues {
+    /// Append a later batch. Waiting pixels that it frees or replaces are
+    /// dropped, so a queue nobody takes does not pile them up.
+    pub(crate) fn merge(&mut self, later: Self) {
+        let mut freed: FxHashSet<u64> = later.remove_queue.into_iter().collect();
+        // Atlas ids are never reused, so a waiting image was never
+        // uploaded and its key needs no removal either.
+        self.pending
+            .retain(|g| !freed.remove(&rio_graphics::atlas_image_key(g.id.get())));
+        self.pending_images
+            .retain(|(id, _)| !freed.contains(&rio_graphics::kitty_image_key(*id)));
+        self.remove_queue.extend(freed);
+        self.pending.extend(later.pending);
+        for (image_id, data) in later.pending_images {
+            self.pending_images.retain(|(id, _)| *id != image_id);
+            self.pending_images.push((image_id, data));
+        }
+    }
+
+    /// Take the kitty uploads that replace pixels the renderer has. They
+    /// replace a waiting removal of the same key too.
+    pub(crate) fn take_resent(&mut self, has: impl Fn(u64) -> bool) -> Self {
+        let mut resent = Self::default();
+        for (image_id, data) in mem::take(&mut self.pending_images) {
+            let key = rio_graphics::kitty_image_key(image_id);
+            if has(key) {
+                self.remove_queue.retain(|k| *k != key);
+                resent.pending_images.push((image_id, data));
+            } else {
+                self.pending_images.push((image_id, data));
+            }
+        }
+        resent
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+            && self.pending_images.is_empty()
+            && self.remove_queue.is_empty()
+    }
 }
 
 /// Kitty graphics Unicode placeholder character

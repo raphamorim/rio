@@ -594,6 +594,9 @@ where
     /// moment it is produced, when the PTY has a writer thread; see
     /// [`Self::set_reply_sink`]. Without one, replies are events.
     reply_sink: Option<ReplySink>,
+    /// Image updates waiting for [`Self::take_held_graphics`]; see
+    /// [`Self::hold_graphics`]. `None` sends them in the events.
+    held_graphics: Option<UpdateQueues>,
     /// Whether the PTY's reader compresses the history once the output
     /// has paused; see [`Self::set_compress_when_quiet`]. Shared with the
     /// reader, which looks at it without the terminal's lock.
@@ -742,6 +745,7 @@ impl<U: EventListener> Crosswords<U> {
             scroll_region,
             horizontal_margins: 0..cols,
             reply_sink: None,
+            held_graphics: None,
             compress_when_quiet: Arc::new(AtomicBool::new(false)),
             linefeed_mode: Arc::new(AtomicBool::new(false)),
             default_colors: None,
@@ -1061,10 +1065,39 @@ impl<U: EventListener> Crosswords<U> {
         self.graphics.take_queues()
     }
 
+    /// Hold image updates for [`Self::take_held_graphics`].
+    /// `UpdateGraphics` events then carry none and only ask for a frame.
+    pub fn hold_graphics(&mut self) {
+        self.held_graphics = Some(UpdateQueues::default());
+    }
+
+    /// Take the held image updates, under the lock of the snapshot that
+    /// places the images. A synchronized update keeps the last snapshot,
+    /// so during one only new pixels for kitty images the renderer has
+    /// are taken. `has` looks up an image key.
+    pub fn take_held_graphics(&mut self, has: impl Fn(u64) -> bool) -> UpdateQueues {
+        let keeps_snapshot = self.synchronized_output();
+        let Some(held) = &mut self.held_graphics else {
+            return UpdateQueues::default();
+        };
+        if !keeps_snapshot {
+            return mem::take(held);
+        }
+        let resent = held.take_resent(has);
+        if !held.is_empty() {
+            // The end of the update has to wake the renderer for the rest.
+            self.damage_cursor_line();
+        }
+        resent
+    }
+
     #[inline]
     pub fn send_graphics_updates(&mut self) {
         if self.graphics.has_pending_updates() {
-            if let Some(queues) = self.graphics.take_queues() {
+            if let Some(mut queues) = self.graphics.take_queues() {
+                if let Some(held) = &mut self.held_graphics {
+                    held.merge(mem::take(&mut queues));
+                }
                 self.event_proxy.send_event(
                     RioEvent::UpdateGraphics {
                         route_id: self.route_id,
@@ -14028,6 +14061,121 @@ mod tests {
         cw.insert_graphic(graphic, None, Some(1));
         assert_eq!(cw.graphics.atlas_placements.len(), 1);
         assert_eq!(cw.graphics.atlas_key_refs.len(), 1);
+    }
+
+    /// Held image updates stay in the terminal until taken, and images
+    /// replaced or deleted before that leave no pixels behind.
+    #[test]
+    fn held_graphics_wait_to_be_taken() {
+        use rio_graphics::{atlas_image_key, kitty_image_key};
+        let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut cw = Crosswords::new(
+            CrosswordsSize::new(20, 10),
+            CursorShape::Block,
+            TestListener {
+                events: events.clone(),
+            },
+            crate::event::WindowId::from(0),
+            0,
+            10,
+        );
+        cw.graphics.cell_width = 10.0;
+        cw.graphics.cell_height = 10.0;
+        cw.hold_graphics();
+
+        // Three images over each other, the first taken before the rest.
+        cw.insert_graphic(kitty_test_image(0, 10, 10), None, Some(1));
+        let first = cw.take_held_graphics(|_| false).pending[0].id.get();
+        cw.insert_graphic(kitty_test_image(0, 10, 10), None, Some(1));
+        cw.insert_graphic(kitty_test_image(0, 10, 10), None, Some(1));
+        let held = cw.take_held_graphics(|_| false);
+        assert_eq!(held.remove_queue, [atlas_image_key(first)]);
+        assert_eq!(held.pending.len(), 1);
+        assert_eq!(
+            atlas_image_key(held.pending[0].id.get()),
+            cw.graphics.atlas_placements[0].image_key
+        );
+
+        // A kitty image replaced, then deleted.
+        for width in [1, 2] {
+            cw.store_graphic(kitty_test_image(1, width, 1));
+            cw.place_graphic(virtual_request(1, 1));
+        }
+        let waiting = &cw.held_graphics.as_ref().unwrap().pending_images;
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].1.width, 2);
+        cw.graphics.delete_kitty_images(|_, _| true);
+        cw.send_graphics_updates();
+        let held = cw.take_held_graphics(|_| false);
+        assert!(held.pending_images.is_empty());
+        assert_eq!(held.remove_queue, [kitty_image_key(1)]);
+
+        // Freed and sent again in one batch: the new pixels stay.
+        cw.store_graphic(kitty_test_image(1, 3, 1));
+        cw.place_graphic(virtual_request(1, 1));
+        cw.graphics.delete_kitty_images(|_, _| true);
+        cw.graphics
+            .store_kitty_image(1, None, kitty_test_image(1, 4, 1));
+        cw.place_graphic(virtual_request(1, 1));
+        let held = cw.take_held_graphics(|_| false);
+        assert_eq!(held.pending_images.len(), 1);
+        assert_eq!(held.pending_images[0].1.width, 4);
+
+        // The events still ask for a frame, without the images.
+        let mut asked = false;
+        for event in events.borrow().iter() {
+            if let RioEvent::UpdateGraphics { queues, .. } = event {
+                assert!(queues.pending.is_empty());
+                assert!(queues.pending_images.is_empty());
+                assert!(queues.remove_queue.is_empty());
+                asked = true;
+            }
+        }
+        assert!(asked);
+    }
+
+    /// During a synchronized update the last snapshot stays on screen:
+    /// its images keep their pixels, but can get new ones.
+    #[test]
+    fn synchronized_update_holds_all_but_resent_graphics() {
+        use rio_graphics::kitty_image_key;
+        let mut cw = make_crosswords();
+        cw.graphics.cell_width = 10.0;
+        cw.graphics.cell_height = 10.0;
+        cw.hold_graphics();
+        let show = |cw: &mut Crosswords<VoidListener>, id, width| {
+            cw.store_graphic(kitty_test_image(id, width, 1));
+            cw.place_graphic(virtual_request(id, 1));
+        };
+
+        show(&mut cw, 1, 1);
+        cw.take_held_graphics(|_| false);
+        let has = |key| key == kitty_image_key(1);
+
+        cw.set_private_mode(NamedPrivateMode::SyncUpdate.into());
+        cw.reset_damage();
+        show(&mut cw, 2, 2);
+        assert!(cw.peek_damage_event().is_none());
+        assert!(cw.take_held_graphics(has).is_empty());
+        assert!(cw.peek_damage_event().is_some());
+        cw.graphics.delete_kitty_images(|_, _| true);
+        show(&mut cw, 2, 2);
+        cw.insert_graphic(kitty_test_image(0, 10, 10), None, Some(1));
+        assert!(cw.take_held_graphics(has).is_empty());
+
+        // The image comes back, so it is not removed any more.
+        show(&mut cw, 1, 3);
+        let resent = cw.take_held_graphics(has);
+        assert_eq!(resent.pending_images.len(), 1);
+        assert_eq!(resent.pending_images[0].1.width, 3);
+        assert!(resent.pending.is_empty() && resent.remove_queue.is_empty());
+
+        cw.unset_private_mode(NamedPrivateMode::SyncUpdate.into());
+        let rest = cw.take_held_graphics(has);
+        assert_eq!(rest.pending.len(), 1);
+        assert_eq!(rest.pending_images.len(), 1);
+        assert_eq!(rest.pending_images[0].0, 2);
+        assert_eq!(rest.remove_queue, [kitty_image_key(2)]);
     }
 
     /// Headless embedders never set `graphics.cell_width`/`cell_height`;
