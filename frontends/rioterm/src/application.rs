@@ -1041,6 +1041,13 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                     route.window.screen.reset_mouse();
                 }
             }
+            RioEventType::Rio(RioEvent::MouseCursorIconChanged(route_id)) => {
+                if let Some(route) = self.router.routes.get_mut(&window_id) {
+                    if route.window.screen.mouse.terminal_hover == Some(route_id) {
+                        route.refresh_terminal_mouse_cursor();
+                    }
+                }
+            }
             RioEventType::Rio(RioEvent::Scroll(scroll)) => {
                 if let Some(route) = self.router.routes.get_mut(&window_id) {
                     let mut terminal = route
@@ -1783,6 +1790,10 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                             return;
                         }
 
+                        if press == crate::mouse::PressTarget::Grid {
+                            route.refresh_terminal_mouse_cursor();
+                        }
+
                         // Consume the press handler's latched hint so press
                         // and release always take the same path, even when
                         // the hint modifier changed mid-click. The
@@ -1868,6 +1879,8 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
             }
 
             WindowEvent::CursorLeft { .. } => {
+                route.window.screen.mouse.inside_window = false;
+                route.window.screen.mouse.terminal_hover = None;
                 if route.window.screen.clear_close_button_hover() {
                     route.request_redraw();
                 }
@@ -1889,6 +1902,8 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                 route.window.screen.mouse.x = x;
                 route.window.screen.mouse.y = y;
                 route.window.screen.mouse.raw_y = position.y;
+                route.window.screen.mouse.inside_window = true;
+                let prev_hover = route.window.screen.mouse.terminal_hover.take();
 
                 if route.path != RoutePath::Terminal
                     || route.window.screen.renderer.confirm_quit.is_active()
@@ -2081,6 +2096,12 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                 // Track leaving a border to force cursor reset below
                 let was_on_border = route.window.screen.mouse.on_border;
                 route.window.screen.mouse.on_border = false;
+                let hover = route
+                    .window
+                    .screen
+                    .hovered_terminal()
+                    .map(|ctx| ctx.route_id);
+                route.window.screen.mouse.terminal_hover = hover;
 
                 // A selection drag near the top or bottom edge scrolls.
                 let has_selection = !route.window.screen.selection_is_empty();
@@ -2126,6 +2147,7 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                 // Force update when transitioning off a border so the cursor resets.
                 if !cell_changed
                     && !was_on_border
+                    && prev_hover == hover
                     && route.window.screen.mouse.square_side == square_side
                     && route.window.screen.mouse.inside_text_area == inside_text_area
                 {
@@ -2159,6 +2181,7 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                     let threshold = crate::constants::SELECTION_DRAG_THRESHOLD
                         * route.window.screen.sugarloaf.scale_factor() as f64;
                     if route.window.screen.mouse.drag_has_started(threshold) {
+                        route.window.winit_window.set_cursor(CursorIcon::Text);
                         route.window.screen.update_selection(point, square_side);
                         route.window.screen.context_manager.request_render();
                     }
@@ -2514,6 +2537,23 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                         route.window.screen.update_ime_cursor_position_if_needed(
                             &route.window.winit_window,
                         );
+
+                        // After the render, which syncs the search bar: an overlay
+                        // or a layout change can leave the pointer over another
+                        // pane, or hold back a shape change, without a mouse move.
+                        let mouse = &route.window.screen.mouse;
+                        if mouse.inside_window {
+                            let pending = mouse.cursor_refresh_pending;
+                            let previous = mouse.terminal_hover;
+                            let hover = route
+                                .window
+                                .screen
+                                .hovered_terminal()
+                                .map(|ctx| ctx.route_id);
+                            if pending || hover != previous {
+                                route.refresh_terminal_mouse_cursor();
+                            }
+                        }
                     }
                 }
 

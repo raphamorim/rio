@@ -1470,6 +1470,29 @@ mod grid {
         assert_eq!(grid.find_context_at_position(gx, gy), None);
     }
 
+    #[test]
+    fn osc22_pointer_shape_belongs_to_the_hovered_pane() {
+        use rio_backend::performer::handler::Processor;
+        use rio_window::window::CursorIcon;
+
+        let mut grid = grid(2.0);
+        let left = grid.current;
+        let right = split(&mut grid, true);
+        let mut parser = Processor::default();
+        parser.advance(
+            &mut *grid.inner[&left].val.terminal.lock(),
+            b"\x1b]22;hand2\x07",
+        );
+        assert_eq!(grid.current, right);
+
+        for (pane, expected) in [(left, Some(CursorIcon::Pointer)), (right, None)] {
+            let [x, y, w, h] = rect(&grid, pane);
+            let (x, y) = win(&grid, x + w / 2.0, y + h / 2.0);
+            let hovered = grid.context_at_position(x, y).unwrap();
+            assert_eq!(hovered.terminal.lock().mouse_cursor_icon(), expected);
+        }
+    }
+
     // Visual order is top to bottom, then left to right, with wrap.
     #[test]
     fn next_and_previous_split_follow_the_visual_order() {

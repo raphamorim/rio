@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Input and cursor
+
+- Programs can set the mouse pointer shape with OSC 22. Try `printf '\033]22;hand2\033\\'; sleep 3; printf '\033]22;\033\\'` in Rio. Keep the pointer over the terminal pane to see a pointing hand, then the text pointer.
+
 ## 0.6.1 (2026-12-30)
 
 ### Rendering

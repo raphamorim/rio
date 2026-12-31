@@ -263,6 +263,9 @@ pub enum RioEvent {
     /// Grid has changed possibly requiring a mouse cursor shape change.
     MouseCursorDirty,
 
+    /// The terminal's pointer shape changed on this route.
+    MouseCursorIconChanged(usize),
+
     /// Terminal title change from the PTY identified by `route_id`.
     Title(usize, String),
 
@@ -435,6 +438,9 @@ impl Debug for RioEvent {
             }
             RioEvent::ProgramStatus(event) => write!(f, "ProgramStatus({event:?})"),
             RioEvent::MouseCursorDirty => write!(f, "MouseCursorDirty"),
+            RioEvent::MouseCursorIconChanged(route_id) => {
+                write!(f, "MouseCursorIconChanged({route_id})")
+            }
             RioEvent::ResetTitle => write!(f, "ResetTitle"),
             RioEvent::PrepareUpdateConfig => write!(f, "PrepareUpdateConfig"),
             RioEvent::PrepareRender(millis) => write!(f, "PrepareRender({millis})"),

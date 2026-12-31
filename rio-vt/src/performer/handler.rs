@@ -1394,10 +1394,9 @@ impl<U: Handler> Perform for Performer<'_, U> {
             },
 
             // Set mouse cursor shape.
-            b"22" if params.len() == 2 => match osc::parse_mouse_cursor_icon(params[1]) {
-                Some(icon) => self.handler.set_mouse_cursor_icon(icon),
-                None => debug!("[osc 22] unrecognized cursor icon shape"),
-            },
+            b"22" if params.len() == 2 => self
+                .handler
+                .set_mouse_cursor_icon(osc::parse_mouse_cursor_icon(params[1])),
 
             // Set text cursor style.
             b"50" => match osc::parse_cursor_shape(params) {
@@ -2524,6 +2523,47 @@ fn get_termcap_capability(name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn osc22_dispatches_pointer_shapes() {
+        #[derive(Default)]
+        struct PointerHandler(Vec<CursorIcon>);
+
+        impl Handler for PointerHandler {
+            fn set_mouse_cursor_icon(&mut self, icon: CursorIcon) {
+                self.0.push(icon);
+            }
+        }
+
+        let cases = [
+            ("crosshair", CursorIcon::Crosshair),
+            ("left_ptr", CursorIcon::Default),
+            ("hand", CursorIcon::Pointer),
+            ("hand2", CursorIcon::Pointer),
+            ("hand1", CursorIcon::Grab),
+            ("watch", CursorIcon::Wait),
+            ("left_ptr_watch", CursorIcon::Progress),
+            ("crossed_circle", CursorIcon::NotAllowed),
+            ("dnd-link", CursorIcon::Alias),
+            ("dnd-copy", CursorIcon::Copy),
+            ("dnd-move", CursorIcon::Move),
+            ("dnd-no-drop", CursorIcon::NoDrop),
+            ("xterm", CursorIcon::Text),
+            ("", CursorIcon::Text),
+            ("unknown", CursorIcon::Text),
+        ];
+        let mut handler = PointerHandler::default();
+        let mut processor = Processor::default();
+        for (name, _) in cases {
+            processor.advance(&mut handler, format!("\x1b]22;{name}\x07").as_bytes());
+        }
+        // ST ends the sequence as well as BEL.
+        processor.advance(&mut handler, b"\x1b]22;hand2\x1b\\");
+
+        let mut expected: Vec<_> = cases.iter().map(|&(_, icon)| icon).collect();
+        expected.push(CursorIcon::Pointer);
+        assert_eq!(handler.0, expected);
+    }
 
     #[derive(Default)]
     struct SyncHandler {

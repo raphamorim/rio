@@ -6,7 +6,6 @@
 //! `handler.rs` as a thin glue layer.
 
 use std::borrow::Cow;
-use std::str::FromStr;
 
 use cursor_icon::CursorIcon;
 
@@ -857,9 +856,36 @@ pub(super) fn parse_dynamic_colors(params: &[&[u8]]) -> Option<Vec<DynamicColorE
 }
 
 /// OSC 22: mouse cursor icon name.
-pub(super) fn parse_mouse_cursor_icon(param: &[u8]) -> Option<CursorIcon> {
-    let shape = simd_utf8::from_utf8_lossy_fast(param);
-    CursorIcon::from_str(&shape).ok()
+pub(super) fn parse_mouse_cursor_icon(param: &[u8]) -> CursorIcon {
+    match param {
+        b"arrow" | b"left_ptr" | b"top_left_arrow" => CursorIcon::Default,
+        b"hand" | b"hand2" => CursorIcon::Pointer,
+        b"hand1" => CursorIcon::Grab,
+        b"watch" => CursorIcon::Wait,
+        b"left_ptr_watch" => CursorIcon::Progress,
+        b"cross" | b"tcross" => CursorIcon::Crosshair,
+        b"plus" => CursorIcon::Cell,
+        b"fleur" | b"dnd-move" => CursorIcon::Move,
+        b"question_arrow" => CursorIcon::Help,
+        b"circle" | b"dnd-no-drop" => CursorIcon::NoDrop,
+        b"crossed_circle" => CursorIcon::NotAllowed,
+        b"dnd-link" => CursorIcon::Alias,
+        b"dnd-copy" => CursorIcon::Copy,
+        b"left_side" => CursorIcon::WResize,
+        b"right_side" => CursorIcon::EResize,
+        b"top_side" => CursorIcon::NResize,
+        b"bottom_side" => CursorIcon::SResize,
+        b"top_left_corner" => CursorIcon::NwResize,
+        b"top_right_corner" => CursorIcon::NeResize,
+        b"bottom_left_corner" => CursorIcon::SwResize,
+        b"bottom_right_corner" => CursorIcon::SeResize,
+        b"sb_h_double_arrow" => CursorIcon::EwResize,
+        b"sb_v_double_arrow" | b"double_arrow" => CursorIcon::NsResize,
+        name => std::str::from_utf8(name)
+            .ok()
+            .and_then(|name| name.parse().ok())
+            .unwrap_or(CursorIcon::Text),
+    }
 }
 
 /// OSC 50: `CursorShape=N` text cursor selector.
