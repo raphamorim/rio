@@ -57,8 +57,8 @@ fn run(rows: usize, rate: usize, policy: &str) {
     let mut state = RenderState::new(&surface);
     state.update();
     if probe {
-        surface.inject_output(b"\x1b]57701;frame;?\x1b\\");
-        assert_eq!(*host.0.lock().unwrap(), b"\x1b]57701;frame;v1\x1b\\");
+        surface.inject_output(b"\x1b]8635;frame;?\x1b\\");
+        assert_eq!(*host.0.lock().unwrap(), b"\x1b]8635;frame;v1\x1b\\");
         host.0.lock().unwrap().clear();
     }
     const POLLS: usize = 1024;
@@ -112,7 +112,7 @@ fn run(rows: usize, rate: usize, policy: &str) {
                 }
                 frames += 1;
                 if probe && !drain {
-                    write!(out, "\x1b]57701;frame;request;{frames}\x1b\\").unwrap();
+                    write!(out, "\x1b]8635;frame;request;{frames}\x1b\\").unwrap();
                     ready = false;
                 }
                 out.push_str("\x1b[?25h\x1b[?2026l");
@@ -133,7 +133,7 @@ fn run(rows: usize, rate: usize, policy: &str) {
                     let mut buf = host.0.lock().unwrap();
                     assert_eq!(
                         *buf,
-                        format!("\x1b]57701;frame;ready;{frames}\x1b\\").as_bytes()
+                        format!("\x1b]8635;frame;ready;{frames}\x1b\\").as_bytes()
                     );
                     replies += buf.len();
                     buf.clear();

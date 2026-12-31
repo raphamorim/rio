@@ -1,7 +1,8 @@
 # Terminal frame callbacks
 
 Experimental draft for independent terminal and TUI implementations. OSC
-57701 is a provisional test number with no allocation or exclusivity claim.
+8635 takes its decimal number from U+21BB (↻, clockwise open circle arrow).
+The number is provisional and carries no allocation or exclusivity claim.
 Check for collisions and agree on a number with other implementers before
 shipping. A client can use the protocol with or without synchronized output.
 
@@ -18,11 +19,11 @@ shown. Rio also accepts BEL as a terminator. Replies always use ST.
 
 | Direction | OSC body | Effect |
 | --- | --- | --- |
-| App → terminal | `57701;frame;?` | Probe without requesting a frame |
-| Terminal → app | `57701;frame;v1` | One-shot callbacks supported |
-| App → terminal | `57701;frame;request;42` | Schedule the next callback |
-| Terminal → app | `57701;frame;ready;42` | Consume request 42 once |
-| App → terminal | `57701;frame;cancel` | Forget any pending request |
+| App → terminal | `8635;frame;?` | Probe without requesting a frame |
+| Terminal → app | `8635;frame;v1` | One-shot callbacks supported |
+| App → terminal | `8635;frame;request;42` | Schedule the next callback |
+| Terminal → app | `8635;frame;ready;42` | Consume request 42 once |
+| App → terminal | `8635;frame;cancel` | Forget any pending request |
 
 IDs are unsigned decimal 1 through 4294967295, with no signs, whitespace
 or leading zeros. Ignore malformed messages, unknown verbs and echoed
@@ -41,7 +42,7 @@ and request in one write.
 ```text
 ESC [ ? 2026 h
 ... ordinary incremental terminal updates ...
-ESC ] 57701 ; frame ; request ; 42 ESC \
+ESC ] 8635 ; frame ; request ; 42 ESC \
 ESC [ ? 2026 l
 ```
 
@@ -124,8 +125,10 @@ display waits and SSH. Times are indicative, especially sub-microsecond runs.
 | 40 | 4 | 52,000 ns | 52,073 ns | 16,965 ns | 17,146 ns | 17,596 ns |
 | 40 | 8 | 98,531 ns | 98,892 ns | 17,035 ns | 17,211 ns | 17,230 ns |
 
-At eight full redraws per opportunity, eager sent 46,217,728 bytes. Late
-sent 5,811,360 bytes and received 25,517 bytes, including a final redraw.
+The timing table above predates the switch to OSC 8635. The shorter
+identifier saves one byte per request and one per reply. With OSC 8635,
+at eight full redraws per opportunity, eager sent 46,217,728 bytes. Late
+sent 5,810,336 bytes and received 24,493 bytes, including a final redraw.
 The gain comes from coalescing producer work. A well-paced client may see
 only overhead. The oracle needed no callback traffic.
 

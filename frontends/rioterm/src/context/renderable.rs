@@ -795,7 +795,7 @@ mod pipeline_tests {
         let mut parser = Processor::default();
         let mut content = RenderableContent::default();
         content.update_from_terminal(&mut term, true);
-        parser.advance(&mut term, b"\x1b[?2026h\x1b]57701;frame;request;7\x07");
+        parser.advance(&mut term, b"\x1b[?2026h\x1b]8635;frame;request;7\x07");
         assert!(!content.update_from_terminal(&mut term, false));
         assert!(term.frame_callback_pending());
         parser.advance(&mut term, b"\x1b[?2026l");

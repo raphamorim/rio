@@ -809,7 +809,7 @@ impl<U: EventListener> Crosswords<U> {
     pub fn frame_ready(&mut self) {
         if !self.synchronized_output() {
             if let Some(id) = self.pending_frame_callback.take() {
-                self.reply(format!("\x1b]57701;frame;ready;{id}\x1b\\"));
+                self.reply(format!("\x1b]8635;frame;ready;{id}\x1b\\"));
             }
         }
     }
@@ -4998,7 +4998,7 @@ impl<U: EventListener> Handler for Crosswords<U> {
 
     fn report_frame_callback_support(&mut self) {
         if self.frame_callbacks_enabled {
-            self.reply("\x1b]57701;frame;v1\x1b\\".into());
+            self.reply("\x1b]8635;frame;v1\x1b\\".into());
         }
     }
 
@@ -8212,8 +8212,8 @@ mod tests {
     fn frame_callback_is_negotiated_coalesced_and_held() {
         let (mut cw, events) = make_crosswords_with_events(7);
         let mut parser = crate::performer::handler::Processor::default();
-        let probe = b"\x1b]57701;frame;?\x1b\\";
-        let request = b"\x1b]57701;frame;request;1\x07";
+        let probe = b"\x1b]8635;frame;?\x1b\\";
+        let request = b"\x1b]8635;frame;request;1\x07";
         parser.advance(&mut cw, probe);
         parser.advance(&mut cw, request);
         assert!(!cw.frame_callback_pending());
@@ -8223,10 +8223,10 @@ mod tests {
         parser.advance(&mut cw, b"\x1b[?2026h");
         parser.advance(&mut cw, probe);
         parser.advance(&mut cw, request);
-        for byte in b"\x1b]57701;frame;request;4294967295\x1b\\" {
+        for byte in b"\x1b]8635;frame;request;4294967295\x1b\\" {
             parser.advance(&mut cw, std::slice::from_ref(byte));
         }
-        let support = "\x1b]57701;frame;v1\x1b\\";
+        let support = "\x1b]8635;frame;v1\x1b\\";
         cw.frame_ready();
         assert_eq!(pty_writes(&events), [support]);
         assert!(cw.frame_callback_pending());
@@ -8236,7 +8236,7 @@ mod tests {
         cw.frame_ready();
         assert_eq!(
             pty_writes(&events),
-            [support, "\x1b]57701;frame;ready;4294967295\x1b\\"]
+            [support, "\x1b]8635;frame;ready;4294967295\x1b\\"]
         );
         assert!(!cw.frame_callback_pending());
     }
@@ -8259,17 +8259,17 @@ mod tests {
         ] {
             parser.advance(
                 &mut cw,
-                format!("\x1b]57701;frame;request;{id}\x07").as_bytes(),
+                format!("\x1b]8635;frame;request;{id}\x07").as_bytes(),
             );
             assert!(!cw.frame_callback_pending(), "{id}");
         }
         for cancel in [
-            "\x1b]57701;frame;cancel\x07",
+            "\x1b]8635;frame;cancel\x07",
             "\x1bc",
             "\x1b[?1049h",
             "\x1b[?1049l",
         ] {
-            parser.advance(&mut cw, b"\x1b]57701;frame;request;42\x07");
+            parser.advance(&mut cw, b"\x1b]8635;frame;request;42\x07");
             assert!(cw.frame_callback_pending());
             parser.advance(&mut cw, cancel.as_bytes());
             assert!(!cw.frame_callback_pending());

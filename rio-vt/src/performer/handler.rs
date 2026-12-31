@@ -421,7 +421,7 @@ pub trait Handler {
     /// Set progress bar report (OSC 9;4).
     fn set_progress_report(&mut self, _: crate::event::ProgressReport) {}
 
-    /// Experimental OSC 57701 frame callbacks. None cancels the request.
+    /// Experimental OSC 8635 frame callbacks. None cancels the request.
     fn frame_callback(&mut self, _id: Option<u32>) {}
     fn report_frame_callback_support(&mut self) {}
 
@@ -1361,7 +1361,7 @@ impl<U: Handler> Perform for Performer<'_, U> {
 
             // Experimental frame callbacks. Only canonical decimal tokens
             // can make it into a reply. Ignore replies echoed by the PTY.
-            b"57701" => match params {
+            b"8635" => match params {
                 [_, b"frame", b"?"] => self.handler.report_frame_callback_support(),
                 [_, b"frame", b"cancel"] => self.handler.frame_callback(None),
                 [_, b"frame", b"request", id]
