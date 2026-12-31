@@ -2495,18 +2495,6 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                         route.window.screen.render_welcome();
                     }
                     RoutePath::Terminal => {
-                        // An overlay or a layout change can leave the pointer over
-                        // another pane, or a pane again, without a mouse move.
-                        if route.window.screen.mouse.inside_window {
-                            let hover = route
-                                .window
-                                .screen
-                                .hovered_terminal()
-                                .map(|ctx| ctx.route_id);
-                            if hover != route.window.screen.mouse.terminal_hover {
-                                route.refresh_terminal_mouse_cursor();
-                            }
-                        }
                         if let Some(window_update) = route.window.screen.render() {
                             use crate::context::renderable::{
                                 BackgroundState, WindowUpdate,
@@ -2549,6 +2537,23 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                         route.window.screen.update_ime_cursor_position_if_needed(
                             &route.window.winit_window,
                         );
+
+                        // After the render, which syncs the search bar: an overlay
+                        // or a layout change can leave the pointer over another
+                        // pane, or hold back a shape change, without a mouse move.
+                        let mouse = &route.window.screen.mouse;
+                        if mouse.inside_window {
+                            let pending = mouse.cursor_refresh_pending;
+                            let previous = mouse.terminal_hover;
+                            let hover = route
+                                .window
+                                .screen
+                                .hovered_terminal()
+                                .map(|ctx| ctx.route_id);
+                            if pending || hover != previous {
+                                route.refresh_terminal_mouse_cursor();
+                            }
+                        }
                     }
                 }
 

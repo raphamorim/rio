@@ -45,6 +45,8 @@ pub struct Mouse {
     pub last_cell: Option<Pos>,
     /// Whether the pointer is inside the window, between a move and a leave.
     pub inside_window: bool,
+    /// A pointer refresh was held back by an overlay, a drag or the chrome.
+    pub cursor_refresh_pending: bool,
     /// The pane under the pointer after the window chrome gets first refusal.
     pub terminal_hover: Option<usize>,
     /// The hint under an in-flight left press that bypassed mouse
@@ -102,6 +104,7 @@ impl Default for Mouse {
             raw_y: 0.0,
             last_cell: None,
             inside_window: false,
+            cursor_refresh_pending: false,
             terminal_hover: None,
             hint_click_latched: None,
             drag_origin: None,

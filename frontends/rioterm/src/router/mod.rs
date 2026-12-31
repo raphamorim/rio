@@ -100,13 +100,16 @@ impl Route<'_> {
             || renderer.scrollbar.is_dragging()
             || screen.is_hovering_scrollbar()
         {
+            screen.mouse.cursor_refresh_pending = true;
             return;
         }
         let grid = screen.context_manager.current_grid();
         let (x, y) = (screen.mouse.x as f32, screen.mouse.y as f32);
         if grid.find_border_at_position(x, y).is_some() {
+            screen.mouse.cursor_refresh_pending = true;
             return;
         }
+        screen.mouse.cursor_refresh_pending = false;
         let hover = screen.hovered_terminal().map(|ctx| ctx.route_id);
         if hover.is_none() && screen.mouse.terminal_hover.is_none() {
             return;
