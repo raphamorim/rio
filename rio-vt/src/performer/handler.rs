@@ -421,6 +421,10 @@ pub trait Handler {
     /// Set progress bar report (OSC 9;4).
     fn set_progress_report(&mut self, _: crate::event::ProgressReport) {}
 
+    /// Experimental OSC 57701 frame callbacks. None cancels the request.
+    fn frame_callback(&mut self, _id: Option<u32>) {}
+    fn report_frame_callback_support(&mut self) {}
+
     /// OSC 7501 program status report.
     fn set_program_status(&mut self, _: crate::event::ProgramStatus) {}
 
@@ -1354,6 +1358,26 @@ impl<U: Handler> Perform for Performer<'_, U> {
                     _ => {}
                 }
             }
+
+            // Experimental frame callbacks. Only canonical decimal tokens
+            // can make it into a reply. Ignore replies echoed by the PTY.
+            b"57701" => match params {
+                [_, b"frame", b"?"] => self.handler.report_frame_callback_support(),
+                [_, b"frame", b"cancel"] => self.handler.frame_callback(None),
+                [_, b"frame", b"request", id]
+                    if (1..=10).contains(&id.len())
+                        && id[0] != b'0'
+                        && id.iter().all(u8::is_ascii_digit) =>
+                {
+                    if let Some(id) = std::str::from_utf8(id)
+                        .ok()
+                        .and_then(|s| s.parse::<u32>().ok())
+                    {
+                        self.handler.frame_callback(Some(id));
+                    }
+                }
+                _ => {}
+            },
 
             // OSC 7501 - program status (Program Status Protocol).
             b"7501" => match osc::parse_program_status(params, terminator.len()) {

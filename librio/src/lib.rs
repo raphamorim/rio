@@ -270,6 +270,11 @@ pub trait SurfaceDelegate: MaybeSendSync + 'static {
     fn action(&self, _surface: SurfaceId, _action: Action) {}
     fn clipboard_write(&self, _surface: SurfaceId, _kind: ClipboardType, _text: String) {}
     fn close_surface(&self, _surface: SurfaceId) {}
+    /// Opt in when the host schedules RenderState::update at its own
+    /// display cadence, including wakeups without cell damage.
+    fn handles_frame_callbacks(&self) -> bool {
+        false
+    }
     /// Whether this delegate acts on `Action::ProgramStatus` (OSC 7501).
     /// Read once per surface at creation. While false, the terminal
     /// leaves the support query unanswered, so programs don't report to
@@ -914,6 +919,7 @@ impl Surface {
             desc.scrollback,
         );
         terminal.set_program_status_enabled(engine.delegate.handles_program_status());
+        terminal.set_frame_callbacks_enabled(engine.delegate.handles_frame_callbacks());
         terminal.set_glyph_formats(glyph_formats);
         #[cfg(feature = "graphics")]
         {
@@ -1649,7 +1655,9 @@ impl Surface {
         // everything else bound for it; without one they are events.
         // No PTY thread announces injected bytes; the host that
         // injected them is told what the reader thread would tell it.
-        if term.peek_damage_event().is_some() {
+        if term.peek_damage_event().is_some()
+            || (term.frame_callback_pending() && !term.synchronized_output())
+        {
             term.request_render();
         }
     }

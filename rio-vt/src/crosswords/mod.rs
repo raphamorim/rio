@@ -658,6 +658,8 @@ where
 
     /// When the last BSU of the active synchronized update arrived.
     pub sync_update_started: Option<crate::time::Instant>,
+    frame_callbacks_enabled: bool,
+    pending_frame_callback: Option<u32>,
     /// Whether the embedder handles OSC 7501. Off by default: until an
     /// embedder opts in, the support query goes unanswered (so programs
     /// don't believe in a protocol nobody acts on) and reports are
@@ -772,6 +774,8 @@ impl<U: EventListener> Crosswords<U> {
             current_directory: None,
             damage_event_in_flight: false,
             sync_update_started: None,
+            frame_callbacks_enabled: false,
+            pending_frame_callback: None,
             program_status_enabled: false,
             focused: false,
             program_status_seen: false,
@@ -783,6 +787,30 @@ impl<U: EventListener> Crosswords<U> {
             keyboard_mode_idx: 0,
             inactive_keyboard_mode_stack: Default::default(),
             inactive_keyboard_mode_idx: 0,
+        }
+    }
+
+    /// Only a host that drives frame opportunities can advertise callbacks.
+    pub fn set_frame_callbacks_enabled(&mut self, enabled: bool) {
+        self.frame_callbacks_enabled = enabled;
+        if !enabled {
+            self.pending_frame_callback = None;
+        }
+    }
+
+    /// The PTY driver must schedule a snapshot even for a request with
+    /// no cell changes. Hold it behind synchronized output like damage.
+    pub fn frame_callback_pending(&self) -> bool {
+        self.pending_frame_callback.is_some()
+    }
+
+    /// Call once after a render opportunity, under the same lock as the
+    /// snapshot. This is permission to produce more work, not a GPU fence.
+    pub fn frame_ready(&mut self) {
+        if !self.synchronized_output() {
+            if let Some(id) = self.pending_frame_callback.take() {
+                self.reply(format!("\x1b]57701;frame;ready;{id}\x1b\\"));
+            }
         }
     }
 
@@ -3693,6 +3721,7 @@ impl<U: EventListener> Crosswords<U> {
     }
 
     pub fn swap_alt(&mut self) {
+        self.pending_frame_callback = None;
         if !self.mode.contains(Mode::ALT_SCREEN) {
             // Set alt screen cursor to the current primary screen cursor.
             self.inactive_grid.cursor = self.grid.cursor.clone();
@@ -4791,6 +4820,7 @@ impl<U: EventListener> Handler for Crosswords<U> {
 
     #[inline]
     fn reset_state(&mut self) {
+        self.pending_frame_callback = None;
         if self.mode.contains(Mode::ALT_SCREEN) {
             std::mem::swap(&mut self.grid, &mut self.inactive_grid);
         }
@@ -4964,6 +4994,18 @@ impl<U: EventListener> Handler for Crosswords<U> {
             RioEvent::ProgramStatus(crate::event::ProgramStatusEvent::Report(status)),
             self.window_id,
         );
+    }
+
+    fn report_frame_callback_support(&mut self) {
+        if self.frame_callbacks_enabled {
+            self.reply("\x1b]57701;frame;v1\x1b\\".into());
+        }
+    }
+
+    fn frame_callback(&mut self, id: Option<u32>) {
+        if self.frame_callbacks_enabled {
+            self.pending_frame_callback = id;
+        }
     }
 
     fn report_program_status_support(&mut self, terminator: &str) {
@@ -8164,6 +8206,76 @@ mod tests {
             pty_writes(&events),
             vec!["\x1b_25a1;q;reason=malformed_query\x1b\\".to_string(); 2]
         );
+    }
+
+    #[test]
+    fn frame_callback_is_negotiated_coalesced_and_held() {
+        let (mut cw, events) = make_crosswords_with_events(7);
+        let mut parser = crate::performer::handler::Processor::default();
+        let probe = b"\x1b]57701;frame;?\x1b\\";
+        let request = b"\x1b]57701;frame;request;1\x07";
+        parser.advance(&mut cw, probe);
+        parser.advance(&mut cw, request);
+        assert!(!cw.frame_callback_pending());
+        assert!(pty_writes(&events).is_empty());
+
+        cw.set_frame_callbacks_enabled(true);
+        parser.advance(&mut cw, b"\x1b[?2026h");
+        parser.advance(&mut cw, probe);
+        parser.advance(&mut cw, request);
+        for byte in b"\x1b]57701;frame;request;4294967295\x1b\\" {
+            parser.advance(&mut cw, std::slice::from_ref(byte));
+        }
+        let support = "\x1b]57701;frame;v1\x1b\\";
+        cw.frame_ready();
+        assert_eq!(pty_writes(&events), [support]);
+        assert!(cw.frame_callback_pending());
+        parser.advance(&mut cw, b"\x1b[?2026l");
+        assert_eq!(pty_writes(&events), [support]);
+        cw.frame_ready();
+        cw.frame_ready();
+        assert_eq!(
+            pty_writes(&events),
+            [support, "\x1b]57701;frame;ready;4294967295\x1b\\"]
+        );
+        assert!(!cw.frame_callback_pending());
+    }
+
+    #[test]
+    fn frame_callback_rejects_bad_tokens_and_clears_on_exit() {
+        let (mut cw, events) = make_crosswords_with_events(7);
+        let mut parser = crate::performer::handler::Processor::default();
+        cw.set_frame_callbacks_enabled(true);
+        for id in [
+            "",
+            "0",
+            "01",
+            "+1",
+            "-1",
+            "4294967296",
+            "1;2",
+            "3a",
+            "12345678901",
+        ] {
+            parser.advance(
+                &mut cw,
+                format!("\x1b]57701;frame;request;{id}\x07").as_bytes(),
+            );
+            assert!(!cw.frame_callback_pending(), "{id}");
+        }
+        for cancel in [
+            "\x1b]57701;frame;cancel\x07",
+            "\x1bc",
+            "\x1b[?1049h",
+            "\x1b[?1049l",
+        ] {
+            parser.advance(&mut cw, b"\x1b]57701;frame;request;42\x07");
+            assert!(cw.frame_callback_pending());
+            parser.advance(&mut cw, cancel.as_bytes());
+            assert!(!cw.frame_callback_pending());
+            cw.frame_ready();
+        }
+        assert!(pty_writes(&events).is_empty());
     }
 
     #[test]

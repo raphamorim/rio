@@ -459,6 +459,7 @@ impl RenderState {
                     is_block: range.is_block,
                 })
             });
+        term.frame_ready();
         // Everything above needed the terminal; the image list does
         // not, so it is built with the lock released and the reader
         // free.

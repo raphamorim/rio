@@ -419,7 +419,11 @@ where
         state.sync_deadline = terminal.sync_update_deadline();
         let held = terminal.synchronized_output();
         let hold_ended = held_before == Some(true) && !held;
-        if hold_ended || (!held && terminal.peek_damage_event().is_some()) {
+        if hold_ended
+            || (!held
+                && (terminal.frame_callback_pending()
+                    || terminal.peek_damage_event().is_some()))
+        {
             self.notify_damage(terminal);
         }
     }

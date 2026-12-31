@@ -261,6 +261,7 @@ impl RenderableContent {
         } else {
             self.kitty_graphics_dirty = false;
         }
+        terminal.frame_ready();
         // An undrawn frame's rotation is still owed to the renderer.
         self.frame_damage =
             PendingUpdate::merge_terminal_damages(self.frame_damage, damage);
@@ -785,6 +786,22 @@ mod pipeline_tests {
         term.toggle_vi_mode();
         frame.consume(&mut term, &mut Some(TerminalDamage::Full));
         assert!(!frame.content.is_vi_mode);
+    }
+
+    #[test]
+    fn frame_callback_waits_for_a_snapshot_even_without_cell_changes() {
+        let mut term = new_term();
+        term.set_frame_callbacks_enabled(true);
+        let mut parser = Processor::default();
+        let mut content = RenderableContent::default();
+        content.update_from_terminal(&mut term, true);
+        parser.advance(&mut term, b"\x1b[?2026h\x1b]57701;frame;request;7\x07");
+        assert!(!content.update_from_terminal(&mut term, false));
+        assert!(term.frame_callback_pending());
+        parser.advance(&mut term, b"\x1b[?2026l");
+        assert!(term.peek_damage_event().is_none());
+        assert!(content.update_from_terminal(&mut term, false));
+        assert!(!term.frame_callback_pending());
     }
 
     /// A held frame paints nothing and keeps its UI damage for the frame

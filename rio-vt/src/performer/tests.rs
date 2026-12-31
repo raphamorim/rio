@@ -2034,6 +2034,27 @@ fn recording_machine(bytes: Vec<u8>, ending: Option<ErrorKind>) -> RecordingMach
     (machine, receiver, terminal)
 }
 
+#[test]
+fn frame_callback_wakes_an_idle_pty_without_faking_damage() {
+    let (mut machine, events, terminal) = recording_machine(
+        b"\x1b]57701;frame;request;42\x07".to_vec(),
+        Some(ErrorKind::WouldBlock),
+    );
+    let mut state = State::default();
+    let mut buf = vec![0; READ_BUFFER_SIZE];
+    terminal.lock().set_frame_callbacks_enabled(true);
+    terminal.lock().reset_damage();
+    machine.pty_read(&mut state, &mut buf).unwrap();
+    assert_eq!(events.try_iter().collect::<Vec<_>>(), ["damaged"]);
+    let mut term = terminal.lock();
+    assert!(term.peek_damage_event().is_none());
+    term.frame_ready();
+    let Some(Msg::Input(reply)) = machine.writer.as_mut().unwrap().inbox.recv() else {
+        panic!("missing frame callback on the PTY writer");
+    };
+    assert_eq!(reply.as_ref(), b"\x1b]57701;frame;ready;42\x1b\\");
+}
+
 /// Reads inside a hold do not wake the renderer; the read that ends it
 /// does, even when it changes no cells.
 #[test]

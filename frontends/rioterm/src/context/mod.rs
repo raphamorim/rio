@@ -337,6 +337,7 @@ impl<T: EventListener + Clone + std::marker::Send + 'static> ContextManager<T> {
         // The application answers `q;grapheme=` by shaping the cluster
         // with the grid rasterizer (`GlyphProtocolGraphemeQuery`).
         terminal.set_glyph_grapheme_query(true);
+        terminal.set_frame_callbacks_enabled(true);
         terminal.set_default_cursor_style(config.cursor_shape, config.cursor_blinking);
         let terminal: Arc<TerminalLock<Crosswords<T>>> =
             Arc::new(TerminalLock::new(terminal));
