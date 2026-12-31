@@ -490,6 +490,13 @@ impl Renderer {
 
             {
                 let mut terminal = context.terminal.lock();
+                if !force_full_damage
+                    && context
+                        .renderable_content
+                        .service_idle_callback(&mut terminal)
+                {
+                    continue;
+                }
                 any_panel_dirty = true;
                 // Search matches are found before the snapshot, so the
                 // rows whose highlight changed are among the rows it

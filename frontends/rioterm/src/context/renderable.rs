@@ -146,6 +146,31 @@ impl RenderableContent {
         }
     }
 
+    /// At a scheduled render opportunity an idle callback needs neither
+    /// a grid snapshot nor a present. Never swallow a concurrent UI redraw,
+    /// an undrawn frame, or damage that followed the wakeup.
+    pub fn service_idle_callback<U: EventListener>(
+        &mut self,
+        terminal: &mut Crosswords<U>,
+    ) -> bool {
+        if !terminal.frame_callback_pending()
+            || !self.pending_update.pty_wakeup
+            || self.pending_update.dirty
+            || self.pending_update.terminal_damage.is_some()
+            || self.frame_damage != TerminalDamage::Noop
+            || self.visible_rows.is_empty()
+            || terminal.synchronized_output()
+            || terminal.graphics.kitty_graphics_dirty
+            || terminal.peek_damage_event().is_some()
+        {
+            return false;
+        }
+        self.pending_update.reset();
+        terminal.damage_event_in_flight = false;
+        terminal.frame_ready();
+        true
+    }
+
     /// Copy the terminal's visible state into this snapshot, or keep the
     /// last one while a synchronized update holds presentation. Returns
     /// whether a new snapshot was taken.
@@ -310,6 +335,8 @@ impl RenderableContent {
 pub struct PendingUpdate {
     /// Whether there's any pending update that needs rendering
     dirty: bool,
+    /// Check the PTY at the next opportunity even if the UI is clean.
+    pty_wakeup: bool,
     /// Terminal content damage (lines, text)
     terminal_damage: Option<TerminalDamage>,
 }
@@ -318,7 +345,11 @@ impl PendingUpdate {
     /// Check if there's a pending update
     #[inline]
     pub fn is_dirty(&self) -> bool {
-        self.dirty
+        self.dirty || self.pty_wakeup
+    }
+
+    pub fn wake_from_pty(&mut self) {
+        self.pty_wakeup = true;
     }
 
     /// Mark as needing to check for damage on next render. Use this
@@ -353,6 +384,7 @@ impl PendingUpdate {
     /// Reset the dirty flag after rendering
     pub fn reset(&mut self) {
         self.dirty = false;
+        self.pty_wakeup = false;
         // Note: terminal damage is cleared by take_terminal_damage during render
     }
 
@@ -786,6 +818,39 @@ mod pipeline_tests {
         term.toggle_vi_mode();
         frame.consume(&mut term, &mut Some(TerminalDamage::Full));
         assert!(!frame.content.is_vi_mode);
+    }
+
+    #[test]
+    fn frame_callback_only_skips_presentation_when_the_panel_is_clean() {
+        let mut term = new_term();
+        term.set_frame_callbacks_enabled(true);
+        let mut parser = Processor::default();
+        let mut frame = Frame::new();
+        frame.consume(&mut term, &mut Some(TerminalDamage::Full));
+        let content = &mut frame.content;
+        let request = b"\x1b]8635;frame;request;7\x07";
+        parser.advance(&mut term, request);
+        term.damage_event_in_flight = true;
+        content.pending_update.wake_from_pty();
+        assert!(content.pending_update.is_dirty());
+        assert!(content.service_idle_callback(&mut term));
+        assert!(!content.pending_update.is_dirty());
+        assert!(!term.frame_callback_pending());
+        assert!(!term.damage_event_in_flight);
+
+        parser.advance(&mut term, request);
+        content.pending_update.set_dirty();
+        content.pending_update.wake_from_pty();
+        assert!(!content.service_idle_callback(&mut term), "UI overlay");
+        content.pending_update.reset();
+        content.pending_update.wake_from_pty();
+        parser.advance(&mut term, b"\x1b[?2026h");
+        assert!(!content.service_idle_callback(&mut term), "held");
+        parser.advance(&mut term, b"changed\x1b[?2026l");
+        assert!(!content.service_idle_callback(&mut term), "new output");
+        frame.consume(&mut term, &mut None);
+        assert_eq!(frame.painted, grid_text(&term));
+        assert!(!term.frame_callback_pending());
     }
 
     #[test]

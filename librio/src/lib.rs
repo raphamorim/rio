@@ -1655,9 +1655,13 @@ impl Surface {
         // everything else bound for it; without one they are events.
         // No PTY thread announces injected bytes; the host that
         // injected them is told what the reader thread would tell it.
-        if term.peek_damage_event().is_some()
-            || (term.frame_callback_pending() && !term.synchronized_output())
+        // One wakeup covers all writes until RenderState::update takes
+        // the lock. Replacement callbacks only change the pending token.
+        if !term.damage_event_in_flight
+            && ((term.frame_callback_pending() && !term.synchronized_output())
+                || term.peek_damage_event().is_some())
         {
+            term.damage_event_in_flight = true;
             term.request_render();
         }
     }
@@ -1797,6 +1801,67 @@ impl Drop for Surface {
         // child was reaped, so no stale PID is ever signaled.
         #[cfg(not(target_os = "windows"))]
         let _ = self.child_terminator.hangup();
+    }
+}
+
+#[cfg(all(test, not(feature = "pty")))]
+mod frame_callback_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct Host {
+        wakes: AtomicUsize,
+        replies: Mutex<Vec<u8>>,
+    }
+
+    impl SurfaceDelegate for Host {
+        fn handles_frame_callbacks(&self) -> bool {
+            true
+        }
+        fn wakeup(&self, _: SurfaceId) {
+            self.wakes.fetch_add(1, Ordering::Relaxed);
+        }
+        fn output(&self, _: SurfaceId, bytes: &[u8]) {
+            self.replies.lock().unwrap().extend_from_slice(bytes);
+        }
+    }
+
+    #[test]
+    fn frame_callback_bursts_share_a_wakeup_until_the_next_snapshot() {
+        let host = Arc::new(Host::default());
+        let engine = Engine::new(host.clone());
+        let surface = engine.create_surface(&SurfaceDesc::default()).unwrap();
+        let mut state = RenderState::new(&surface);
+        state.update();
+        for batch in 1..=10 {
+            for id in 1..=1000 {
+                surface.inject_output(
+                    format!("\x1b]8635;frame;request;{id}\x07").as_bytes(),
+                );
+            }
+            // Damage arriving behind a callback must reach the same snapshot.
+            surface.inject_output(format!("\x1b[H{batch:02}").as_bytes());
+            assert_eq!(host.wakes.load(Ordering::Relaxed), batch);
+            state.update();
+            assert_eq!(
+                state.square(0, 1).unwrap().c(),
+                char::from(b'0' + (batch % 10) as u8)
+            );
+            let mut replies = host.replies.lock().unwrap();
+            assert_eq!(*replies, b"\x1b]8635;frame;ready;1000\x1b\\");
+            replies.clear();
+        }
+        surface.inject_output(b"\x1b[?2026h\x1b]8635;frame;request;11\x07");
+        state.update();
+        assert_eq!(host.wakes.load(Ordering::Relaxed), 10);
+        surface.inject_output(b"\x1b[?2026l");
+        assert_eq!(host.wakes.load(Ordering::Relaxed), 11);
+        state.update();
+        assert_eq!(
+            *host.replies.lock().unwrap(),
+            b"\x1b]8635;frame;ready;11\x1b\\"
+        );
     }
 }
 

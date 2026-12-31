@@ -10,7 +10,8 @@ shipping. A client can use the protocol with or without synchronized output.
 
 A callback invites an application to produce its next update. It means the
 terminal reached a render opportunity after accepting the request. Rio
-issues it when the frontend consumes a snapshot, before GPU submission.
+issues it at the frontend's snapshot step, before GPU submission. If
+nothing changed, the desktop can reuse its snapshot and skip presentation.
 Presentation, visibility, refresh rate and time of scanout remain unknown.
 There is no required display clock or promise of a particular frame rate.
 
@@ -34,6 +35,10 @@ match IDs and ignore stale replies. Drop pending work on RIS, alternate
 screen transitions or disconnect. A support probe never arms a callback.
 
 The host must arrange a render opportunity even when no cells changed.
+Coalesce replacement requests into the same scheduled wakeup. Check for
+new damage under the terminal lock before taking the idle path. A UI
+overlay, animation or another pane can still require presentation.
+Never answer immediately in the parser, which can create a busy loop.
 While DEC mode 2026 is set, hold callbacks until a snapshot is allowed.
 Continue processing probes and input. Never wait for a callback inside
 an open synchronized update. Applications can combine a complete frame
@@ -72,7 +77,12 @@ Rio's desktop frontend opts in. A Rust librio host opts in via
 `SurfaceDelegate::handles_frame_callbacks` and drives `RenderState::update`
 at its own cadence. A host updating after every write can only signal that
 same cadence. VT-only hosts leave support off unless they schedule work and
-call `frame_ready` after snapshotting under the terminal lock.
+call `frame_ready` at a render opportunity under the terminal lock.
+
+A headless librio regression test injects ten bursts of 1,000 requests,
+with one update per burst. Each burst now produces one host wakeup and
+one reply carrying the latest token. An intervening text change appears in
+that same snapshot. Previously the requests alone caused 10,000 wakeups.
 
 ## Why these choices
 
@@ -103,46 +113,58 @@ mode 2026, snapshot and reply paths in process. It simulates 1,024 refresh
 opportunities on a 120 × 40 grid, changing either one or 40 styled rows
 per update. It checks the sampled cell and each expected callback, including
 the final model flush. Median elapsed work per opportunity across nine timed
-runs after one warm-up, on arm64 macOS in release mode. Includes producer
+runs on arm64 macOS in release mode. Warm-up takes 64 samples for the
+one-row cases and one for the larger workloads. Includes producer
 formatting and reply verification. Excludes real PTY transport, GPU work,
 display waits and SSH. Times are indicative, especially sub-microsecond runs.
 
 * **Eager** sends every change. Before used base e32b0f89cd with the eager
-  benchmark driver. After includes the protocol implementation.
+  benchmark driver and a single warm-up sample. After includes the protocol
+  implementation. The four
+  current policies report the median of three release runs each.
 * **Oracle** knows the refresh schedule exactly and draws at the last tick.
   This control shows how much an application with a reliable clock can save.
 * **Callback** draws on the first input tick after receiving permission.
 * **Late** estimates the next interval from the shortest of four recent
-  reply intervals and leaves one input tick of slack. Only the harness
-  implements this heuristic. It needs no timing data on the wire.
+  reply intervals and leaves one input tick of slack. Every 16 intervals
+  it sends on the first tick to check for a faster cadence. Only the
+  harness implements this heuristic. It uses no timing data on the wire.
 
 | Rows | Changes per poll | Before eager | After eager | Oracle | Callback | Late |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 1 | 619 ns | 640 ns | 657 ns | 781 ns | 1,026 ns |
-| 1 | 4 | 1,802 ns | 2,175 ns | 637 ns | 761 ns | 773 ns |
-| 1 | 8 | 3,317 ns | 3,216 ns | 620 ns | 767 ns | 777 ns |
-| 40 | 1 | 17,153 ns | 17,075 ns | 17,956 ns | 17,694 ns | 17,155 ns |
-| 40 | 4 | 52,000 ns | 52,073 ns | 16,965 ns | 17,146 ns | 17,596 ns |
-| 40 | 8 | 98,531 ns | 98,892 ns | 17,035 ns | 17,211 ns | 17,230 ns |
+| 1 | 1 | 619 ns | 616 ns | 616 ns | 741 ns | 757 ns |
+| 1 | 4 | 1,802 ns | 1,722 ns | 602 ns | 775 ns | 780 ns |
+| 1 | 8 | 3,317 ns | 3,194 ns | 631 ns | 772 ns | 791 ns |
+| 40 | 1 | 17,153 ns | 17,000 ns | 16,976 ns | 17,174 ns | 17,149 ns |
+| 40 | 4 | 52,000 ns | 52,093 ns | 16,970 ns | 17,160 ns | 17,167 ns |
+| 40 | 8 | 98,531 ns | 99,167 ns | 17,214 ns | 17,227 ns | 17,530 ns |
 
-The timing table above predates the switch to OSC 8635. The shorter
-identifier saves one byte per request and one per reply. With OSC 8635,
-at eight full redraws per opportunity, eager sent 46,217,728 bytes. Late
-sent 5,810,336 bytes and received 24,493 bytes, including a final redraw.
+At eight full redraws per opportunity, eager sent 46,217,728 bytes. Late
+sent 5,809,096 bytes and received 24,493 bytes, including a final redraw.
 The gain comes from coalescing producer work. A well-paced client may see
 only overhead. The oracle needed no callback traffic.
 
-| Input changes per opportunity | Mean age in input ticks, callback | Mean age, late |
-| --- | ---: | ---: |
-| 1 | 0 | 0 |
-| 4 | 3 | 1.01 |
-| 8 | 7 | 1.03 |
-| Repeating 8, 4, 12, 8 (printed as 0x) | 7 | 5.01 |
+| Input changes per opportunity | Mean age in input ticks, callback | Mean age, late | Late missed polls |
+| --- | ---: | ---: | ---: |
+| 1 | 0 | 0 | 0 |
+| 4 | 3 | 1.13 | 0 |
+| 8 | 7 | 1.40 | 0 |
+| Repeating 8, 4, 12, 8 | 7 | 5.13 | 0 |
+| 8 for 512 polls, then 4 for 512 | 5 | 1.28 | 1 |
 
-Age is the difference between latest input and the model in the snapshot.
-Eager and oracle have zero simulated age. Synthetic input ticks carry no
-wall-clock duration. None of these schedules missed a poll. A sudden speedup
-or variable transport delay can defeat the estimate. Measure real PTY
-round trips, hidden-tab wakeups, dropped refreshes and input-to-photon
-latency before relying on prediction. Boo, remote hosts and multiplexers
-were not benchmarked.
+Age counts input changes between the sampled model and the latest input.
+Eager and oracle have zero simulated age. A missed poll means the client
+deferred drawing past that opportunity. Synthetic ticks have no wall-clock
+duration.
+
+When the refresh frequency doubled, waiting seven ticks kept missing
+every other poll. The observed interval stayed at eight, so the original
+predictor missed 256 of 1,024 polls. An early request breaks that cycle.
+The exact result depends on when the cadence changes. A test varies the
+phase across all 16 offsets and bounds misses at 16 for this doubling.
+At a steady eight changes per poll the tradeoff is older input on probe
+frames. Average age rose from 1.03 to 1.40 ticks.
+
+Measure real PTY round trips, hidden-tab wakeups, dropped refreshes and
+input-to-photon latency before relying on prediction. Boo, remote hosts
+and multiplexers were not benchmarked.

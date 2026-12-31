@@ -597,9 +597,13 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                         if let Some(ctx_item) =
                             route.window.screen.ctx_mut().get_by_route_id(route_id)
                         {
-                            // Just mark dirty — damage will be extracted from
-                            // the terminal when the renderer locks it.
-                            ctx_item.val.renderable_content.pending_update.set_dirty();
+                            // The renderer distinguishes a callback-only wakeup
+                            // from real damage under the terminal lock.
+                            ctx_item
+                                .val
+                                .renderable_content
+                                .pending_update
+                                .wake_from_pty();
                             route.request_redraw();
                         }
                     }
