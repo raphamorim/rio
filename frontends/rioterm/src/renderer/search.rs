@@ -62,6 +62,7 @@ pub enum SearchOverlayAction {
 pub struct SearchOverlay {
     active_search: Option<String>,
     caret_blink_start: Instant,
+    caret_visible: bool,
     hovered_button: Option<SearchOverlayAction>,
 }
 
@@ -70,6 +71,7 @@ impl Default for SearchOverlay {
         Self {
             active_search: None,
             caret_blink_start: Instant::now(),
+            caret_visible: true,
             hovered_button: None,
         }
     }
@@ -82,12 +84,27 @@ impl SearchOverlay {
     }
 
     #[inline]
-    pub fn set_active_search(&mut self, active_search: Option<String>) {
-        let was_active = self.active_search.is_some();
-        self.active_search = active_search;
-        if !was_active && self.active_search.is_some() {
+    pub fn set_active_search(&mut self, query: Option<&str>) -> bool {
+        if self.active_search.as_deref() == query {
+            return false;
+        }
+        if !self.is_active() && query.is_some() {
             self.caret_blink_start = Instant::now();
         }
+        match (&mut self.active_search, query) {
+            (Some(current), Some(next)) => next.clone_into(current),
+            _ => self.active_search = query.map(str::to_owned),
+        }
+        true
+    }
+
+    pub fn caret_changed(&mut self) -> bool {
+        if !self.is_active() {
+            return false;
+        }
+        let visible = (self.caret_blink_start.elapsed().as_millis() / CARET_BLINK_MS)
+            .is_multiple_of(2);
+        std::mem::replace(&mut self.caret_visible, visible) != visible
     }
 
     /// Returns (overlay_x, overlay_y, overlay_width, overlay_height) in logical coords.
@@ -243,7 +260,7 @@ impl SearchOverlay {
         );
 
         // Input text
-        let active_search = self.active_search.clone().unwrap_or_default();
+        let active_search = self.active_search.as_deref().unwrap_or_default();
         let text_x = input_x + 6.0;
         let text_y = input_y + (input_height - INPUT_FONT_SIZE) / 2.0;
         let max_text_width = input_width - 12.0;
@@ -261,42 +278,22 @@ impl SearchOverlay {
         };
 
         // Determine visible text: trim from the front if it overflows.
-        let display_text: String = if active_search.is_empty() {
-            "Search...".to_string()
+        let display_text = if active_search.is_empty() {
+            "Search..."
         } else {
-            let chars: Vec<char> = active_search.chars().collect();
             let ui = sugarloaf.text_mut();
-            let mut start = 0;
-            let full_width = ui.measure(&active_search, &input_opts);
-            if full_width > max_text_width {
-                // Binary search for the right start index.
-                let mut lo = 0;
-                let mut hi = chars.len();
-                while lo < hi {
-                    let mid = (lo + hi) / 2;
-                    let substr: String = chars[mid..].iter().collect();
-                    let w = ui.measure(&substr, &input_opts);
-                    if w > max_text_width {
-                        lo = mid + 1;
-                    } else {
-                        hi = mid;
-                    }
-                }
-                start = lo;
-            }
-            chars[start..].iter().collect()
+            fitting_suffix(active_search, |s| {
+                ui.measure(s, &input_opts) <= max_text_width
+            })
         };
 
         let rendered_width =
             sugarloaf
                 .text_mut()
-                .draw(text_x, text_y, &display_text, &input_opts);
+                .draw(text_x, text_y, display_text, &input_opts);
 
         // Caret
-        let elapsed_ms = self.caret_blink_start.elapsed().as_millis();
-        let caret_visible = (elapsed_ms / CARET_BLINK_MS).is_multiple_of(2);
-
-        if caret_visible {
+        if self.caret_visible {
             let caret_x = if active_search.is_empty() {
                 text_x
             } else {
@@ -357,5 +354,48 @@ impl SearchOverlay {
             let label_y = by + (bh - BUTTON_FONT_SIZE) / 2.0;
             ui.draw(label_x, label_y, labels[i], &btn_opts);
         }
+    }
+}
+
+// Keep both endpoints on UTF-8 boundaries. The midpoint rounds down
+// and the next step always consumes at least one full character.
+fn fitting_suffix(text: &str, mut fits: impl FnMut(&str) -> bool) -> &str {
+    if fits(text) {
+        return text;
+    }
+    let (mut lo, mut hi) = (0, text.len());
+    while lo < hi {
+        let mid = text.floor_char_boundary(lo + (hi - lo) / 2);
+        if fits(&text[mid..]) {
+            hi = mid;
+        } else {
+            lo = text.ceil_char_boundary(mid + 1);
+        }
+    }
+    &text[lo..]
+}
+
+#[cfg(test)]
+mod search_redraw_tests {
+    use super::*;
+    #[test]
+    fn overflowing_search_keeps_the_longest_fitting_utf8_suffix() {
+        for text in ["", "a", "🌊", "hello東京🌊!", "日本語"] {
+            for width in 0..=text.len() {
+                let suffix = fitting_suffix(text, |s| s.len() <= width);
+                assert_eq!(suffix, &text[text.ceil_char_boundary(text.len() - width)..]);
+            }
+        }
+    }
+
+    #[test]
+    fn only_query_transitions_invalidate_matches() {
+        let mut overlay = SearchOverlay::default();
+        assert!(!overlay.set_active_search(None));
+        assert!(overlay.set_active_search(Some("")));
+        assert!(overlay.set_active_search(Some("東京")));
+        assert!(!overlay.set_active_search(Some("東京")));
+        assert!(overlay.set_active_search(None));
+        assert!(!overlay.caret_changed());
     }
 }

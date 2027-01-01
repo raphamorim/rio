@@ -30,9 +30,11 @@ use rio_backend::config::colors::{
 use rio_backend::config::navigation::Navigation;
 use rio_backend::config::Config;
 use rio_backend::crosswords::search::RegexSearch;
-use rio_backend::event::EventProxy;
+use rio_backend::event::{EventProxy, Msg};
 use rio_backend::sugarloaf::text::DrawOpts;
 use rio_backend::sugarloaf::Sugarloaf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 // Hint tooltip: browser-style status pill showing where the hovered
 // link goes. Shares the overlay draw order with search / palette.
@@ -152,6 +154,9 @@ fn window_bg_alpha(config: &Config) -> f32 {
 pub use rio_backend::sugarloaf::{atlas_image_key, kitty_image_key, route_image_key};
 
 pub struct Renderer {
+    frame_occluded: bool,
+    frame_visibility: Option<Arc<AtomicBool>>,
+    timing_cache: Option<(std::time::Instant, u32)>,
     is_game_mode_enabled: bool,
     pub is_window_focused: bool,
     draw_bold_text_with_light_colors: bool,
@@ -208,6 +213,26 @@ pub struct Renderer {
 }
 
 impl Renderer {
+    pub fn set_frame_occluded(&mut self, hidden: bool) {
+        self.frame_occluded = hidden;
+        if let Some(flag) = &self.frame_visibility {
+            flag.store(hidden, Ordering::Relaxed);
+        }
+    }
+
+    fn arm_frame(
+        &mut self,
+        messenger: &crate::messenger::Messenger,
+        at: std::time::Instant,
+    ) {
+        let hidden = self
+            .frame_visibility
+            .get_or_insert_with(|| Arc::new(AtomicBool::new(self.frame_occluded)));
+        let _ = messenger
+            .channel
+            .send(Msg::FrameDeadline(at, Arc::clone(hidden)));
+    }
+
     pub fn new(config: &Config) -> Renderer {
         let colors = List::from(&config.colors);
         let named_colors = config.colors;
@@ -245,6 +270,9 @@ impl Renderer {
         Renderer {
             unfocused_split_opacity: config.navigation.unfocused_split_opacity,
             unfocused_split_fill: config.navigation.unfocused_split_fill,
+            frame_occluded: false,
+            frame_visibility: None,
+            timing_cache: None,
             last_active: None,
             last_window_bg: None,
             use_drawable_chars: config.fonts.use_drawable_chars,
@@ -297,11 +325,6 @@ impl Renderer {
     #[inline]
     pub fn use_drawable_chars(&self) -> bool {
         self.use_drawable_chars
-    }
-
-    #[inline]
-    pub fn set_active_search(&mut self, active_search: Option<String>) {
-        self.search.set_active_search(active_search);
     }
 
     #[inline]
@@ -460,6 +483,7 @@ impl Renderer {
     #[inline]
     pub fn run(
         &mut self,
+        window: &rio_window::window::Window,
         sugarloaf: &mut Sugarloaf,
         context_manager: &mut ContextManager<EventProxy>,
         mut search: Option<Option<&mut RegexSearch>>,
@@ -474,6 +498,8 @@ impl Renderer {
             self.last_active = Some(active_route);
         }
 
+        #[cfg(target_os = "macos")]
+        let mut redraw_sample = None;
         for grid_context in grid.contexts_mut().values_mut() {
             let panel_rect = grid_context.layout_rect;
             let context = grid_context.context_mut();
@@ -490,11 +516,41 @@ impl Renderer {
 
             {
                 let mut terminal = context.terminal.lock();
+                if terminal.frame_needs_snapshot() && !terminal.synchronized_output() {
+                    let interval = match self.timing_cache {
+                        Some((at, us)) if at.elapsed().as_secs() == 0 => us,
+                        _ => {
+                            // Monitor queries can block. Keep them off the PTY lock
+                            // and out of ordinary rendering.
+                            drop(terminal);
+                            let us = window
+                                .current_monitor()
+                                .and_then(|m| m.refresh_rate_millihertz())
+                                .and_then(|hz| (1_000_000_000 + hz / 2).checked_div(hz))
+                                .unwrap_or(0);
+                            self.timing_cache = Some((std::time::Instant::now(), us));
+                            terminal = context.terminal.lock();
+                            us
+                        }
+                    };
+                    if terminal.frame_needs_snapshot() {
+                        context.renderable_content.frame_interval_us = interval;
+                        #[cfg(target_os = "macos")]
+                        {
+                            use rio_window::platform::macos::WindowExtMacOS;
+                            context.renderable_content.frame_target = *redraw_sample
+                                .get_or_insert_with(|| window.next_redraw(interval));
+                        }
+                    }
+                }
                 if !force_full_damage
                     && context
                         .renderable_content
                         .service_idle_callback(&mut terminal)
                 {
+                    if let Some(at) = context.renderable_content.frame_deadline.take() {
+                        self.arm_frame(&context.messenger, at);
+                    }
                     continue;
                 }
                 any_panel_dirty = true;
@@ -504,38 +560,49 @@ impl Renderer {
                 // changing it, and nothing else would mark it.
                 let new_matches: Option<Option<Vec<_>>> = search
                     .as_mut()
-                    .filter(|_| context.route_id == active_route)
+                    .filter(|_| {
+                        context.route_id == active_route
+                            && context
+                                .renderable_content
+                                .needs_search_scan(&terminal, force_full_damage)
+                    })
                     .map(|dfas| {
                         dfas.as_deref_mut().map(|dfas| {
                             HintMatches::visible_regex_matches(&terminal, dfas)
-                                .iter()
-                                .cloned()
-                                .collect()
+                                .into_matches()
                         })
                     });
+                let old_matches = context
+                    .renderable_content
+                    .hint_matches
+                    .as_ref()
+                    .map(rio_grid::RowMatches::as_slice);
+                let new_matches =
+                    new_matches.filter(|matches| matches.as_deref() != old_matches);
                 if let Some(new_matches) = &new_matches {
-                    let old_matches = &context.renderable_content.hint_matches;
-                    if new_matches != old_matches {
-                        for regex_match in old_matches
-                            .iter()
-                            .flatten()
-                            .chain(new_matches.iter().flatten())
-                        {
-                            terminal.damage_range_rows(
-                                &rio_backend::selection::SelectionRange::new(
-                                    *regex_match.start(),
-                                    *regex_match.end(),
-                                    false,
-                                ),
-                            );
-                        }
+                    for regex_match in old_matches
+                        .into_iter()
+                        .flatten()
+                        .chain(new_matches.iter().flatten())
+                    {
+                        terminal.damage_range_rows(
+                            &rio_backend::selection::SelectionRange::new(
+                                *regex_match.start(),
+                                *regex_match.end(),
+                                false,
+                            ),
+                        );
                     }
                 }
                 let snapshotted = context
                     .renderable_content
                     .update_from_terminal(&mut terminal, force_full_damage);
+                if let Some(at) = context.renderable_content.frame_deadline.take() {
+                    self.arm_frame(&context.messenger, at);
+                }
                 if let (true, Some(new_matches)) = (snapshotted, new_matches) {
-                    context.renderable_content.hint_matches = new_matches;
+                    context.renderable_content.hint_matches =
+                        new_matches.map(rio_grid::RowMatches::new);
                 }
             }
             // Recalculate image overlay positions every frame when placements
@@ -811,10 +878,14 @@ impl Renderer {
             (window_size.width, window_size.height, scale_factor),
         );
 
-        self.search.render(
-            sugarloaf,
-            (window_size.width, window_size.height, scale_factor),
-        );
+        // Animation-only frames draw search after the trail has advanced.
+        // On a clean callback skip text measurement and overlay construction.
+        if any_panel_dirty {
+            self.search.render(
+                sugarloaf,
+                (window_size.width, window_size.height, scale_factor),
+            );
+        }
 
         // The hint borrow (context_manager) and the draw target
         // (sugarloaf) are disjoint, so the target text passes through

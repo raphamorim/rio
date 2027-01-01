@@ -3,6 +3,7 @@ use crate::ansi::CursorShape;
 use crate::crosswords::pos::{Column, Line};
 use crate::crosswords::CrosswordsSize;
 use crate::event::VoidListener;
+use std::borrow::Cow;
 use std::io::Write;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -2049,10 +2050,10 @@ fn frame_callback_wakes_an_idle_pty_without_faking_damage() {
     let mut term = terminal.lock();
     assert!(term.peek_damage_event().is_none());
     term.frame_ready();
-    let Some(Msg::Input(reply)) = machine.writer.as_mut().unwrap().inbox.recv() else {
-        panic!("missing frame callback on the PTY writer");
-    };
-    assert_eq!(reply.as_ref(), b"\x1b]8635;frame;ready;42\x1b\\");
+    assert!(matches!(
+        machine.writer.as_mut().unwrap().inbox.recv(),
+        Some(Msg::FrameReady(42))
+    ));
 }
 
 /// Reads inside a hold do not wake the renderer; the read that ends it
@@ -2333,4 +2334,211 @@ fn lnm_covers_every_carriage_return_in_a_write() {
         rig.type_bytes(b"\r\rone\rtwo\r\n\r", 16),
         b"\r\n\r\none\r\ntwo\r\n\r\n"
     );
+}
+
+fn frame_writer() -> (Machine<TestPty, VoidListener>, mpsc::Receiver<Vec<u8>>) {
+    let (tx, rx) = mpsc::channel();
+    let mut pty = test_pty(Vec::new(), None);
+    pty.writer.written = Some(tx);
+    let mut machine = machine_with(pty);
+    machine.terminal.lock().set_frame_callbacks_enabled(true);
+    machine.spawn_writer();
+    (machine, rx)
+}
+
+#[test]
+fn frame_writer_formats_immediate_ready_between_queued_input() {
+    let mut machine = machine_with(test_pty(Vec::new(), None));
+    let channel = machine.channel();
+    channel.send(Msg::Input(Cow::Borrowed(b"a"))).unwrap();
+    {
+        let mut term = machine.terminal.lock();
+        term.set_frame_callbacks_enabled(true);
+        handler::Processor::default()
+            .advance(&mut *term, b"\x1b]8635;frame;request;4294967295\x07");
+        term.frame_ready();
+    }
+    channel.send(Msg::Input(Cow::Borrowed(b"b"))).unwrap();
+    machine.spawn_writer();
+    machine.stop_writer();
+    assert_eq!(
+        machine.pty.writer.recorded(),
+        b"a\x1b]8635;frame;ready;4294967295\x1b\\b"
+    );
+}
+
+#[test]
+fn frame_writer_keeps_input_moving_while_terminal_is_locked() {
+    let (mut machine, written) = frame_writer();
+    let mut term = machine.terminal.lock();
+    handler::Processor::default().advance(&mut *term, b"\x1b]8635;frame;request;7\x07");
+    let at = term
+        .schedule_event_frame_callback(
+            Instant::now() - Duration::from_millis(20),
+            16000,
+            None,
+        )
+        .unwrap();
+    let channel = machine.channel();
+    channel
+        .send(Msg::FrameDeadline(at, Arc::default()))
+        .unwrap();
+    channel.send(Msg::Input(Cow::Borrowed(b"k"))).unwrap();
+    assert_eq!(written.recv_timeout(Duration::from_secs(2)).unwrap(), b"k");
+    drop(term);
+    assert_eq!(
+        written.recv_timeout(Duration::from_secs(2)).unwrap(),
+        b"\x1b]8635;frame;ready;7\x1b\\"
+    );
+    machine.stop_writer();
+}
+
+#[test]
+fn frame_writer_rechecks_cancel_and_replacement() {
+    let (mut machine, written) = frame_writer();
+    let channel = machine.channel();
+    let mut parser = handler::Processor::default();
+    let mut term = machine.terminal.lock();
+    let t = Instant::now() - Duration::from_millis(20);
+    for id in 1..=2 {
+        parser.advance(
+            &mut *term,
+            format!("\x1b]8635;frame;request;{id}\x07").as_bytes(),
+        );
+        let at = term.schedule_event_frame_callback(t, 16000, None).unwrap();
+        channel
+            .send(Msg::FrameDeadline(at, Arc::default()))
+            .unwrap();
+        if id == 1 {
+            parser.advance(&mut *term, b"\x1b]8635;frame;cancel\x07");
+        }
+    }
+    drop(term);
+    assert_eq!(
+        written.recv_timeout(Duration::from_secs(2)).unwrap(),
+        b"\x1b]8635;frame;ready;2\x1b\\"
+    );
+    machine.stop_writer();
+    assert!(written.try_recv().is_err());
+}
+
+#[test]
+fn frame_writer_respects_pending_ui_query() {
+    let (mut machine, events, terminal) = recording_machine(Vec::new(), None);
+    machine.spawn_writer();
+    let mut term = terminal.lock();
+    term.set_frame_callbacks_enabled(true);
+    handler::Processor::default()
+        .advance(&mut *term, b"\x1b[14t\x1b]8635;frame;request;1\x07");
+    let at = term
+        .schedule_event_frame_callback(Instant::now(), 16000, None)
+        .unwrap();
+    drop(term);
+    machine
+        .channel()
+        .send(Msg::FrameDeadline(at, Arc::default()))
+        .unwrap();
+    assert_eq!(events.recv_timeout(Duration::from_secs(2)).unwrap(), "size");
+    assert_eq!(
+        events.recv_timeout(Duration::from_secs(2)).unwrap(),
+        "ptywrite"
+    );
+    machine.stop_writer();
+    assert!(machine.pty.writer.recorded().is_empty());
+}
+
+#[test]
+#[ignore = "wall-clock measurement with a recording PTY"]
+fn frame_writer_stall_benchmark() {
+    let mut counts = [0; 5];
+    let mut ages = Vec::new();
+    for _ in 0..100 {
+        let (mut machine, written) = frame_writer();
+        let mut parser = handler::Processor::default();
+        let mut submit = |id| {
+            parser.advance(
+                &mut *machine.terminal.lock(),
+                format!("\x1b[?2026h.\x1b]8635;frame;request;{id}\x07\x1b[?2026l")
+                    .as_bytes(),
+            );
+        };
+        submit(1);
+        let start = Instant::now();
+        let end = start + Duration::from_millis(64);
+        let at = machine
+            .terminal
+            .lock()
+            .schedule_event_frame_callback(start, 16000, None)
+            .unwrap();
+        machine
+            .channel()
+            .send(Msg::FrameDeadline(at, Arc::default()))
+            .unwrap();
+        let mut latest = start;
+        let mut count = 0;
+        while let Ok(bytes) =
+            written.recv_timeout(end.saturating_duration_since(Instant::now()))
+        {
+            count += 1;
+            assert_eq!(
+                bytes,
+                format!("\x1b]8635;frame;ready;{count}\x1b\\").as_bytes()
+            );
+            submit(count + 1);
+            let now = Instant::now();
+            if now > end {
+                count -= 1;
+                break;
+            }
+            latest = now;
+        }
+        counts[count] += 1;
+        ages.push((end - latest).as_micros());
+        machine.stop_writer();
+    }
+    ages.sort_unstable();
+    println!(
+        "Submissions during pause (0..4) {counts:?}, age us p50 {} p95 {}",
+        ages[50], ages[95]
+    );
+}
+
+#[test]
+fn frame_writer_suppresses_recovery_when_hidden_or_backlogged() {
+    for blocked in [false, true] {
+        let mut pty = test_pty(Vec::new(), None);
+        pty.writer.blocked = blocked;
+        let mut machine = machine_with(pty);
+        let mut parser = handler::Processor::default();
+        let hidden = Arc::new(AtomicBool::new(!blocked));
+        let channel = machine.channel();
+        let mut term = machine.terminal.lock();
+        term.set_frame_callbacks_enabled(true);
+        parser.advance(&mut *term, b"\x1b]8635;frame;request;1\x07");
+        let at = term
+            .schedule_event_frame_callback(Instant::now(), 16000, None)
+            .unwrap();
+        channel.send(Msg::Input(Cow::Borrowed(b"k"))).unwrap();
+        channel
+            .send(Msg::FrameDeadline(at, hidden.clone()))
+            .unwrap();
+        drop(term);
+        machine.spawn_writer();
+        // The timer owns the only other reference until disarmed.
+        let limit = Instant::now() + Duration::from_secs(2);
+        while Arc::strong_count(&hidden) > 1 {
+            assert!(Instant::now() < limit);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let mut term = machine.terminal.lock();
+        assert!(!term.frame_callback_pending());
+        parser.advance(&mut *term, b"\x1b]8635;frame;request;2\x07");
+        // Even at the precise next recovery opportunity no reply is armed.
+        assert!(term
+            .dispatch_event_frame_callback(at + Duration::from_millis(16))
+            .is_none());
+        assert!(term.frame_needs_snapshot());
+        drop(term);
+        machine.stop_writer();
+    }
 }

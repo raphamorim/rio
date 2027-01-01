@@ -2147,6 +2147,15 @@ fn restore_and_release_display(monitor: &MonitorHandle) {
 }
 
 impl WindowExtMacOS for WindowDelegate {
+    fn next_redraw(&self, interval_us: u32) -> Option<(std::time::Instant, u8)> {
+        self.ivars()
+            .display_link
+            .try_borrow()
+            .ok()?
+            .as_ref()?
+            .next_redraw(interval_us)
+    }
+
     #[inline]
     fn simple_fullscreen(&self) -> bool {
         self.ivars().is_simple_fullscreen.get()

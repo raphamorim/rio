@@ -581,6 +581,17 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
             RioEventType::Rio(RioEvent::TerminalDamaged(route_id)) => {
                 if self.config.renderer.strategy.is_event_based() {
                     if let Some(route) = self.router.routes.get_mut(&window_id) {
+                        // Record the wake even when occluded. The PTY coalesces later notifications.
+                        let Some(ctx_item) =
+                            route.window.screen.ctx_mut().get_by_route_id(route_id)
+                        else {
+                            return;
+                        };
+                        ctx_item
+                            .val
+                            .renderable_content
+                            .pending_update
+                            .wake_from_pty();
                         if self.config.renderer.disable_unfocused_render
                             && !route.window.is_focused
                             && route.window.focus_seen
@@ -594,18 +605,7 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                             return;
                         }
 
-                        if let Some(ctx_item) =
-                            route.window.screen.ctx_mut().get_by_route_id(route_id)
-                        {
-                            // The renderer distinguishes a callback-only wakeup
-                            // from real damage under the terminal lock.
-                            ctx_item
-                                .val
-                                .renderable_content
-                                .pending_update
-                                .wake_from_pty();
-                            route.request_redraw();
-                        }
+                        route.request_redraw();
                     }
                 }
             }
@@ -2401,6 +2401,7 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
             WindowEvent::Occluded(occluded) => {
                 let was_occluded = route.window.is_occluded;
                 route.window.is_occluded = occluded;
+                route.window.screen.renderer.set_frame_occluded(occluded);
 
                 // If window was occluded and is now visible, mark for one-time render
                 if was_occluded && !occluded {
@@ -2476,7 +2477,9 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                         route.window.screen.render_welcome();
                     }
                     RoutePath::Terminal => {
-                        if let Some(window_update) = route.window.screen.render() {
+                        if let Some(window_update) =
+                            route.window.screen.render(&route.window.winit_window)
+                        {
                             use crate::context::renderable::{
                                 BackgroundState, WindowUpdate,
                             };

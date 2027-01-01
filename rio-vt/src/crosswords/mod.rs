@@ -16,6 +16,7 @@
 
 pub mod attr;
 pub mod formatter;
+mod frame_clock;
 pub mod grid;
 pub mod pos;
 pub mod search;
@@ -561,6 +562,13 @@ const KEYBOARD_MODE_STACK_MAX_DEPTH: usize = 8;
 /// [`Crosswords::set_reply_sink`].
 pub struct ReplySink(pub Box<dyn Fn(String) + Send>);
 
+#[derive(Debug)]
+enum ReplyTarget {
+    Custom(ReplySink),
+    #[cfg(feature = "pty")]
+    Writer(corcovado::channel::Sender<crate::event::Msg>),
+}
+
 impl std::ops::Deref for ReplySink {
     type Target = dyn Fn(String) + Send;
     fn deref(&self) -> &Self::Target {
@@ -593,7 +601,7 @@ where
     /// Where a parser reply (DA, DSR, DECRQM and the like) goes the
     /// moment it is produced, when the PTY has a writer thread; see
     /// [`Self::set_reply_sink`]. Without one, replies are events.
-    reply_sink: Option<ReplySink>,
+    reply_sink: Option<ReplyTarget>,
     /// Whether the PTY's reader compresses the history once the output
     /// has paused; see [`Self::set_compress_when_quiet`]. Shared with the
     /// reader, which looks at it without the terminal's lock.
@@ -659,7 +667,9 @@ where
     /// When the last BSU of the active synchronized update arrived.
     pub sync_update_started: Option<crate::time::Instant>,
     frame_callbacks_enabled: bool,
+    cancelled_frame_wakeup: bool,
     pending_frame_callback: Option<u32>,
+    frame_clock: Option<Box<frame_clock::FrameClock>>,
     /// Whether the embedder handles OSC 7501. Off by default: until an
     /// embedder opts in, the support query goes unanswered (so programs
     /// don't believe in a protocol nobody acts on) and reports are
@@ -775,7 +785,9 @@ impl<U: EventListener> Crosswords<U> {
             damage_event_in_flight: false,
             sync_update_started: None,
             frame_callbacks_enabled: false,
+            cancelled_frame_wakeup: false,
             pending_frame_callback: None,
+            frame_clock: None,
             program_status_enabled: false,
             focused: false,
             program_status_seen: false,
@@ -795,6 +807,8 @@ impl<U: EventListener> Crosswords<U> {
         self.frame_callbacks_enabled = enabled;
         if !enabled {
             self.pending_frame_callback = None;
+            self.frame_clock = None;
+            self.cancelled_frame_wakeup = false;
         }
     }
 
@@ -804,12 +818,161 @@ impl<U: EventListener> Crosswords<U> {
         self.pending_frame_callback.is_some()
     }
 
-    /// Call once after a render opportunity, under the same lock as the
-    /// snapshot. This is permission to produce more work, not a GPU fence.
+    /// Cancellation can arrive after the PTY queued a callback-only wakeup.
+    pub fn frame_wakeup_pending(&self) -> bool {
+        self.frame_callback_pending() || self.cancelled_frame_wakeup
+    }
+
+    #[inline]
+    pub fn acknowledge_damage_event(&mut self) {
+        self.damage_event_in_flight = false;
+        self.cancelled_frame_wakeup = false;
+    }
+
+    pub fn frame_callback_deadline(&self) -> Option<crate::time::Instant> {
+        self.frame_clock.as_ref()?.deadline
+    }
+
+    pub fn frame_needs_snapshot(&self) -> bool {
+        self.frame_callback_pending() && self.frame_callback_deadline().is_none()
+    }
+
+    /// A snapshot from a host observing every display opportunity.
+    pub fn schedule_frame_callback(
+        &mut self,
+        at: crate::time::Instant,
+        interval_us: u32,
+    ) -> Option<crate::time::Instant> {
+        self.schedule_callback_at(at, interval_us, true, None)
+    }
+
+    /// Event-driven hosts may have no further redraw until the reply.
+    /// Never extrapolate a long stall from these samples. The optional
+    /// pair holds the predicted redraw instant and observed display ticks
+    /// since the previous sample (0 unknown, 3 or more saturated).
+    pub fn schedule_event_frame_callback(
+        &mut self,
+        at: crate::time::Instant,
+        interval_us: u32,
+        target: Option<(crate::time::Instant, u8)>,
+    ) -> Option<crate::time::Instant> {
+        self.schedule_callback_at(at, interval_us, false, target)
+    }
+
+    fn schedule_callback_at(
+        &mut self,
+        at: crate::time::Instant,
+        interval_us: u32,
+        independent: bool,
+        target: Option<(crate::time::Instant, u8)>,
+    ) -> Option<crate::time::Instant> {
+        if !self.frame_callback_pending() || self.synchronized_output() {
+            return None;
+        }
+        let deadline =
+            self.frame_clock
+                .as_mut()?
+                .schedule(at, interval_us, independent, target);
+        if deadline.is_none() {
+            self.frame_ready();
+        }
+        deadline
+    }
+
+    /// Timer events can race replacement, cancellation and a new sync hold.
+    pub fn dispatch_frame_callback(&mut self, now: crate::time::Instant) {
+        if let Some((id, _)) = self.take_due_frame(now, false) {
+            self.send_frame_ready(id);
+        }
+    }
+
+    /// On-demand hosts may rearm their single timer for a bounded recovery
+    /// window. A fresh snapshot replaces that window. Never queue replies.
+    pub fn dispatch_event_frame_callback(
+        &mut self,
+        now: crate::time::Instant,
+    ) -> Option<crate::time::Instant> {
+        let (id, next) = self.take_due_frame(now, true)?;
+        self.send_frame_ready(id);
+        next
+    }
+
+    fn take_due_frame(
+        &mut self,
+        now: crate::time::Instant,
+        recover: bool,
+    ) -> Option<(u32, Option<crate::time::Instant>)> {
+        let clock = self.frame_clock.as_mut()?;
+        if let Some(at) = clock.deadline {
+            if now < at {
+                return None;
+            }
+            clock.timer_fired(now);
+        } else if !recover || !clock.recovery_due(now) {
+            return None;
+        }
+        if self.pending_frame_callback.is_none() || self.synchronized_output() {
+            self.frame_clock.as_mut()?.stop_recovery();
+            return None;
+        }
+        let id = self.pending_frame_callback.take()?;
+        let clock = self.frame_clock.as_mut()?;
+        clock.delivered(crate::time::Instant::now());
+        let next = if recover {
+            clock.arm_recovery(now)
+        } else {
+            None
+        };
+        Some((id, next))
+    }
+
+    /// The writer can append directly only after draining its inbox and
+    /// checking the UI query fence under the same terminal lock.
+    #[cfg(feature = "pty")]
+    pub(crate) fn dispatch_writer_frame(
+        &mut self,
+        now: crate::time::Instant,
+        recover: bool,
+    ) -> (Option<u32>, Option<crate::time::Instant>) {
+        let Some((id, next)) = self.take_due_frame(now, recover) else {
+            return (None, None);
+        };
+        if self.ui_queries_pending == 0
+            && matches!(self.reply_sink, Some(ReplyTarget::Writer(_)))
+        {
+            (Some(id), next)
+        } else {
+            self.send_frame_ready(id);
+            (None, next)
+        }
+    }
+
+    fn send_frame_ready(&mut self, id: u32) {
+        #[cfg(feature = "pty")]
+        if let Some(ReplyTarget::Writer(tx)) = &self.reply_sink {
+            if self.ui_queries_pending == 0 {
+                let _ = tx.send(crate::event::Msg::FrameReady(id));
+                return;
+            }
+        }
+        let reply = crate::event::FrameReply(id);
+        if self.reply_sink.is_none() {
+            self.event_proxy
+                .send_frame_ready(self.route_id, self.window_id, reply);
+        } else {
+            // Custom sinks and ordered UI events take ownership.
+            self.reply(reply.into_string());
+        }
+    }
+
+    /// Immediate fallback for hosts without a cadence estimate.
     pub fn frame_ready(&mut self) {
-        if !self.synchronized_output() {
+        if !self.synchronized_output() && self.frame_needs_snapshot() {
             if let Some(id) = self.pending_frame_callback.take() {
-                self.reply(format!("\x1b]8635;frame;ready;{id}\x1b\\"));
+                if let Some(clock) = &mut self.frame_clock {
+                    clock.delivered(crate::time::Instant::now());
+                }
+                self.send_frame_ready(id);
             }
         }
     }
@@ -1603,7 +1766,15 @@ impl<U: EventListener> Crosswords<U> {
     /// and back. None by default: an embedder that feeds bytes itself
     /// and has no PTY thread receives each reply as a `PtyWrite` event.
     pub fn set_reply_sink(&mut self, sink: Option<ReplySink>) {
-        self.reply_sink = sink;
+        self.reply_sink = sink.map(ReplyTarget::Custom);
+    }
+
+    #[cfg(feature = "pty")]
+    pub(crate) fn set_reply_writer(
+        &mut self,
+        writer: corcovado::channel::Sender<crate::event::Msg>,
+    ) {
+        self.reply_sink = Some(ReplyTarget::Writer(writer));
     }
 
     /// The configured palette, for answering color queries here; see
@@ -1622,7 +1793,13 @@ impl<U: EventListener> Crosswords<U> {
     /// the meantime overtakes it.
     fn reply(&mut self, text: String) {
         match &self.reply_sink {
-            Some(sink) if self.ui_queries_pending == 0 => sink(text),
+            Some(ReplyTarget::Custom(sink)) if self.ui_queries_pending == 0 => sink(text),
+            #[cfg(feature = "pty")]
+            Some(ReplyTarget::Writer(tx)) if self.ui_queries_pending == 0 => {
+                let _ = tx.send(crate::event::Msg::Input(std::borrow::Cow::Owned(
+                    text.into_bytes(),
+                )));
+            }
             Some(_) => {
                 self.ui_query_sent();
                 self.event_proxy
@@ -3722,6 +3899,8 @@ impl<U: EventListener> Crosswords<U> {
 
     pub fn swap_alt(&mut self) {
         self.pending_frame_callback = None;
+        self.frame_clock = None;
+        self.cancelled_frame_wakeup = false;
         if !self.mode.contains(Mode::ALT_SCREEN) {
             // Set alt screen cursor to the current primary screen cursor.
             self.inactive_grid.cursor = self.grid.cursor.clone();
@@ -4821,6 +5000,8 @@ impl<U: EventListener> Handler for Crosswords<U> {
     #[inline]
     fn reset_state(&mut self) {
         self.pending_frame_callback = None;
+        self.frame_clock = None;
+        self.cancelled_frame_wakeup = false;
         if self.mode.contains(Mode::ALT_SCREEN) {
             std::mem::swap(&mut self.grid, &mut self.inactive_grid);
         }
@@ -5004,6 +5185,18 @@ impl<U: EventListener> Handler for Crosswords<U> {
 
     fn frame_callback(&mut self, id: Option<u32>) {
         if self.frame_callbacks_enabled {
+            if id.is_some() {
+                self.cancelled_frame_wakeup = false;
+            } else if self.frame_callback_pending() {
+                self.cancelled_frame_wakeup = self.damage_event_in_flight;
+            }
+            if id.is_some() {
+                self.frame_clock
+                    .get_or_insert_with(Default::default)
+                    .requested(crate::time::Instant::now());
+            } else {
+                self.frame_clock = None;
+            }
             self.pending_frame_callback = id;
         }
     }
@@ -8206,6 +8399,78 @@ mod tests {
             pty_writes(&events),
             vec!["\x1b_25a1;q;reason=malformed_query\x1b\\".to_string(); 2]
         );
+    }
+
+    #[test]
+    fn frame_callback_recovery_rechecks_pending_and_sync() {
+        for case in ["idle", "late", "cancel", "sync", "snapshot"] {
+            let (mut cw, events) = make_crosswords_with_events(7);
+            let mut parser = crate::performer::handler::Processor::default();
+            cw.set_frame_callbacks_enabled(true);
+            let t = crate::time::Instant::now();
+            let ms = crate::time::Duration::from_millis;
+            parser.advance(&mut cw, b"\x1b]8635;frame;request;1\x07");
+            let first = cw.schedule_event_frame_callback(t, 16000, None).unwrap();
+            let recovery = cw.dispatch_event_frame_callback(first).unwrap();
+            assert_eq!(recovery, t + ms(29));
+            if case != "idle" {
+                parser.advance(&mut cw, b"\x1b]8635;frame;request;2\x07");
+                assert!(cw.frame_needs_snapshot());
+            }
+            match case {
+                "cancel" => parser.advance(&mut cw, b"\x1b]8635;frame;cancel\x07"),
+                "sync" => parser.advance(&mut cw, b"\x1b[?2026h"),
+                "snapshot" => {
+                    assert!(
+                        cw.schedule_event_frame_callback(t + ms(20), 16000, None)
+                            .unwrap()
+                            > recovery
+                    );
+                }
+                _ => {}
+            }
+            let now = if case == "late" { t + ms(64) } else { recovery };
+            assert!(cw.dispatch_event_frame_callback(now).is_none());
+            assert_eq!(pty_writes(&events), ["\x1b]8635;frame;ready;1\x1b\\"]);
+            assert_eq!(
+                cw.frame_callback_pending(),
+                matches!(case, "late" | "sync" | "snapshot")
+            );
+        }
+    }
+
+    #[test]
+    fn frame_callback_deadlines_recheck_the_live_slot() {
+        let (mut cw, events) = make_crosswords_with_events(7);
+        let mut parser = crate::performer::handler::Processor::default();
+        cw.set_frame_callbacks_enabled(true);
+        parser.advance(
+            &mut cw,
+            b"\x1b]8635;frame;timing;?\x07\x1b]8635;frame;timed;1\x07",
+        );
+        assert!(!cw.frame_callback_pending());
+        let request = b"\x1b]8635;frame;request;1\x07";
+        let t = crate::time::Instant::now();
+        parser.advance(&mut cw, request);
+        let at = cw.schedule_frame_callback(t, 16000).unwrap();
+        cw.dispatch_frame_callback(t);
+        cw.frame_ready();
+        assert!(pty_writes(&events).is_empty());
+        parser.advance(&mut cw, b"\x1b]8635;frame;cancel\x07");
+        cw.dispatch_frame_callback(at);
+        parser.advance(&mut cw, request);
+        let at = cw.schedule_frame_callback(t, 16000).unwrap();
+        parser.advance(&mut cw, b"\x1b]8635;frame;request;2\x07");
+        cw.dispatch_frame_callback(at);
+        assert!(pty_writes(&events).is_empty());
+        let at = cw.schedule_frame_callback(at, 16000).unwrap();
+        parser.advance(&mut cw, b"\x1b[?2026h");
+        cw.dispatch_frame_callback(at);
+        assert!(cw.frame_needs_snapshot());
+        parser.advance(&mut cw, b"\x1b[?2026l");
+        cw.schedule_frame_callback(at, 0);
+        cw.dispatch_frame_callback(at);
+        assert_eq!(pty_writes(&events), ["\x1b]8635;frame;ready;2\x1b\\"]);
     }
 
     #[test]

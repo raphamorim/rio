@@ -32,6 +32,10 @@ pub struct HintLabel {
 
 #[derive(Default)]
 pub struct RenderableContent {
+    pub frame_interval_us: u32,
+    pub frame_target: Option<(Instant, u8)>,
+    pub frame_deadline: Option<std::time::Instant>,
+    pub search_invalidated: bool,
     // TODO: Should not use default
     /// The cursor drawn this frame, copied from the terminal.
     pub cursor: CursorState,
@@ -40,7 +44,7 @@ pub struct RenderableContent {
     pub selection_range: Option<SelectionRange>,
     pub hint_labels: Option<Vec<HintLabel>>,
     pub highlighted_hint: Option<crate::hints::HintMatch>,
-    pub hint_matches: Option<Vec<rio_backend::crosswords::search::Match>>,
+    pub hint_matches: Option<rio_grid::RowMatches>,
     pub last_typing: Option<Instant>,
     pub last_blink_toggle: Option<Instant>,
     pub pending_update: PendingUpdate,
@@ -114,6 +118,10 @@ pub struct RenderableContent {
 impl RenderableContent {
     pub fn new(cursor: CursorState) -> Self {
         RenderableContent {
+            frame_interval_us: 0,
+            frame_target: None,
+            frame_deadline: None,
+            search_invalidated: false,
             cursor,
             has_blinking_enabled: false,
             selection_range: None,
@@ -146,6 +154,38 @@ impl RenderableContent {
         }
     }
 
+    /// Keep a changed query pending through a synchronized update.
+    pub fn invalidate_search(&mut self) {
+        self.search_invalidated = true;
+        self.pending_update.set_dirty();
+    }
+
+    pub fn needs_search_scan<U: EventListener>(
+        &self,
+        terminal: &Crosswords<U>,
+        force: bool,
+    ) -> bool {
+        !terminal.synchronized_output()
+            && (self.search_invalidated
+                || force
+                || self.display_offset != terminal.display_offset()
+                || matches!(
+                    self.pending_update.terminal_damage,
+                    Some(TerminalDamage::Full | TerminalDamage::Scroll(_))
+                )
+                || terminal.peek_damage_event().is_some())
+    }
+
+    fn schedule_callback<U: EventListener>(&mut self, terminal: &mut Crosswords<U>) {
+        if terminal.frame_needs_snapshot() {
+            self.frame_deadline = terminal.schedule_event_frame_callback(
+                std::time::Instant::now(),
+                self.frame_interval_us,
+                self.frame_target.take(),
+            );
+        }
+    }
+
     /// At a scheduled render opportunity an idle callback needs neither
     /// a grid snapshot nor a present. Never swallow a concurrent UI redraw,
     /// an undrawn frame, or damage that followed the wakeup.
@@ -153,7 +193,12 @@ impl RenderableContent {
         &mut self,
         terminal: &mut Crosswords<U>,
     ) -> bool {
-        if !terminal.frame_callback_pending()
+        // A cancellation can race the queued wakeup. frame_ready is
+        // a no-op in that case, and the panel is still clean.
+        if !terminal.frame_wakeup_pending() {
+            return false;
+        }
+        if self.search_invalidated
             || !self.pending_update.pty_wakeup
             || self.pending_update.dirty
             || self.pending_update.terminal_damage.is_some()
@@ -166,8 +211,8 @@ impl RenderableContent {
             return false;
         }
         self.pending_update.reset();
-        terminal.damage_event_in_flight = false;
-        terminal.frame_ready();
+        terminal.acknowledge_damage_event();
+        self.schedule_callback(terminal);
         true
     }
 
@@ -180,7 +225,7 @@ impl RenderableContent {
         force_full_damage: bool,
     ) -> bool {
         // Clear in-flight flag so PTY thread can notify again
-        terminal.damage_event_in_flight = false;
+        terminal.acknowledge_damage_event();
 
         if terminal.synchronized_output() {
             if force_full_damage {
@@ -286,7 +331,8 @@ impl RenderableContent {
         } else {
             self.kitty_graphics_dirty = false;
         }
-        terminal.frame_ready();
+        self.search_invalidated = false;
+        self.schedule_callback(terminal);
         // An undrawn frame's rotation is still owed to the renderer.
         self.frame_damage =
             PendingUpdate::merge_terminal_damages(self.frame_damage, damage);
@@ -304,7 +350,10 @@ impl RenderableContent {
                 || on_screen(range, terminal.display_offset())
         }) || self.hint_labels.is_some()
             || self.highlighted_hint.is_some()
-            || self.hint_matches.as_ref().is_some_and(|m| !m.is_empty())
+            || self
+                .hint_matches
+                .as_ref()
+                .is_some_and(|m| !m.as_slice().is_empty())
     }
 
     /// Mark the rows a change of the cursor cell reshapes: the row the
@@ -821,6 +870,26 @@ mod pipeline_tests {
     }
 
     #[test]
+    fn idle_callback_sets_one_deadline_without_presenting() {
+        let mut term = new_term();
+        term.set_frame_callbacks_enabled(true);
+        let mut parser = Processor::default();
+        let mut frame = Frame::new();
+        frame.consume(&mut term, &mut Some(TerminalDamage::Full));
+        let content = &mut frame.content;
+        content.frame_interval_us = 16_000;
+        parser.advance(&mut term, b"\x1b]8635;frame;request;7\x07");
+        content.pending_update.wake_from_pty();
+        assert!(content.service_idle_callback(&mut term));
+        assert!(!content.pending_update.is_dirty());
+        let at = content.frame_deadline.take().unwrap();
+        assert_eq!(term.frame_callback_deadline(), Some(at));
+        term.dispatch_frame_callback(at);
+        assert!(!term.frame_callback_pending());
+        assert!(!content.pending_update.is_dirty());
+    }
+
+    #[test]
     fn frame_callback_only_skips_presentation_when_the_panel_is_clean() {
         let mut term = new_term();
         term.set_frame_callbacks_enabled(true);
@@ -828,6 +897,12 @@ mod pipeline_tests {
         let mut frame = Frame::new();
         frame.consume(&mut term, &mut Some(TerminalDamage::Full));
         let content = &mut frame.content;
+        content.pending_update.wake_from_pty();
+        assert!(
+            !content.service_idle_callback(&mut term),
+            "ordinary PTY wake"
+        );
+        content.pending_update.reset();
         let request = b"\x1b]8635;frame;request;7\x07";
         parser.advance(&mut term, request);
         term.damage_event_in_flight = true;
@@ -837,6 +912,16 @@ mod pipeline_tests {
         assert!(!content.pending_update.is_dirty());
         assert!(!term.frame_callback_pending());
         assert!(!term.damage_event_in_flight);
+
+        parser.advance(&mut term, request);
+        term.damage_event_in_flight = true;
+        content.pending_update.wake_from_pty();
+        parser.advance(&mut term, b"\x1b]8635;frame;cancel\x07");
+        assert!(!term.frame_callback_pending());
+        assert!(content.service_idle_callback(&mut term));
+        assert!(!term.frame_wakeup_pending());
+        assert!(!term.damage_event_in_flight);
+        assert!(!content.pending_update.is_dirty());
 
         parser.advance(&mut term, request);
         content.pending_update.set_dirty();
@@ -851,6 +936,53 @@ mod pipeline_tests {
         frame.consume(&mut term, &mut None);
         assert_eq!(frame.painted, grid_text(&term));
         assert!(!term.frame_callback_pending());
+    }
+
+    #[test]
+    fn search_cache_survives_idle_callbacks_and_ui_only_updates() {
+        let mut term = new_term();
+        term.set_frame_callbacks_enabled(true);
+        let mut parser = Processor::default();
+        let mut frame = Frame::new();
+        frame.consume(&mut term, &mut Some(TerminalDamage::Full));
+        let content = &mut frame.content;
+        for _ in 0..1000 {
+            parser.advance(&mut term, b"\x1b]8635;frame;request;2\x07");
+            content.pending_update.wake_from_pty();
+            assert!(content.service_idle_callback(&mut term));
+            assert!(!content.needs_search_scan(&term, false));
+        }
+        content.pending_update.set_dirty();
+        assert!(!content.needs_search_scan(&term, false), "overlay hover");
+        content
+            .pending_update
+            .set_terminal_damage(TerminalDamage::CursorOnly);
+        assert!(!content.needs_search_scan(&term, false), "caret blink");
+        assert!(content.needs_search_scan(&term, true), "route switch");
+        content.display_offset += 1;
+        assert!(content.needs_search_scan(&term, false), "viewport");
+        content.display_offset -= 1;
+        parser.advance(&mut term, b"new output");
+        assert!(content.needs_search_scan(&term, false));
+    }
+
+    #[test]
+    fn search_changes_wait_for_synchronized_snapshot() {
+        let mut term = new_term();
+        let mut parser = Processor::default();
+        let mut frame = Frame::new();
+        frame.consume(&mut term, &mut Some(TerminalDamage::Full));
+        let content = &mut frame.content;
+        parser.advance(&mut term, b"\x1b[?2026h");
+        content.invalidate_search();
+        assert!(!content.needs_search_scan(&term, false));
+        assert!(!content.update_from_terminal(&mut term, false));
+        parser.advance(&mut term, b"\x1b[?2026l");
+        content.pending_update.wake_from_pty();
+        assert!(!content.service_idle_callback(&mut term));
+        assert!(content.needs_search_scan(&term, false));
+        assert!(content.update_from_terminal(&mut term, false));
+        assert!(!content.needs_search_scan(&term, false));
     }
 
     #[test]

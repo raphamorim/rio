@@ -296,11 +296,70 @@ impl RenderState {
     }
 
     pub fn update(&mut self) {
+        self.snapshot(None, 0, false, None);
+    }
+
+    /// Use when the host reports every refresh, including clean frames. Schedule the returned
+    /// absolute deadline once and call dispatch_frame_callback when it fires.
+    /// Hosts without a display clock can use update() instead.
+    pub fn update_at(
+        &mut self,
+        at: rio_vt::time::Instant,
+        interval_us: u32,
+    ) -> Option<rio_vt::time::Instant> {
+        self.snapshot(Some(at), interval_us, true, None)
+    }
+
+    /// Hosts that only redraw on demand cannot observe a missed refresh.
+    /// Use the same one-shot timer handling as update_at, without long forecasts.
+    pub fn update_on_demand(
+        &mut self,
+        at: rio_vt::time::Instant,
+        interval_us: u32,
+    ) -> Option<rio_vt::time::Instant> {
+        self.snapshot(Some(at), interval_us, false, None)
+    }
+
+    /// Like update_on_demand with a display-link target computed as the
+    /// last observed tick plus one nominal interval. Count ticks since the
+    /// previous snapshot, saturating at three. Pass zero for an unknown
+    /// count to use the target only as an upper bound.
+    pub fn update_on_demand_with_target(
+        &mut self,
+        at: rio_vt::time::Instant,
+        interval_us: u32,
+        target: rio_vt::time::Instant,
+        ticks: u8,
+    ) -> Option<rio_vt::time::Instant> {
+        self.snapshot(Some(at), interval_us, false, Some((target, ticks)))
+    }
+
+    /// Safe after cancellation or replacement. Never takes another snapshot.
+    pub fn dispatch_frame_callback(&self, now: rio_vt::time::Instant) {
+        self.terminal.lock().dispatch_frame_callback(now);
+    }
+
+    /// For update_on_demand hosts. Replace the timer on every snapshot.
+    /// Rearm only for a returned deadline and stop when hidden or idle.
+    pub fn dispatch_event_frame_callback(
+        &self,
+        now: rio_vt::time::Instant,
+    ) -> Option<rio_vt::time::Instant> {
+        self.terminal.lock().dispatch_event_frame_callback(now)
+    }
+
+    fn snapshot(
+        &mut self,
+        at: Option<rio_vt::time::Instant>,
+        interval_us: u32,
+        independent: bool,
+        target: Option<(rio_vt::time::Instant, u8)>,
+    ) -> Option<rio_vt::time::Instant> {
         let mut term = self.terminal.lock();
         if term.synchronized_output() {
             if !term.sync_update_expired(rio_vt::time::Instant::now()) {
-                term.damage_event_in_flight = false;
-                return;
+                term.acknowledge_damage_event();
+                return None;
             }
             term.end_sync_update();
         }
@@ -340,7 +399,7 @@ impl RenderState {
         {
             self.scroll = None;
         }
-        term.damage_event_in_flight = false;
+        term.acknowledge_damage_event();
         self.columns = term.grid.columns();
         self.display_offset = term.display_offset();
         // Kitty dest_rows live in absolute row space: rows evicted from
@@ -459,7 +518,20 @@ impl RenderState {
                     is_block: range.is_block,
                 })
             });
-        term.frame_ready();
+        let deadline = if term.frame_callback_pending() {
+            if let Some(at) = at {
+                if independent {
+                    term.schedule_frame_callback(at, interval_us)
+                } else {
+                    term.schedule_event_frame_callback(at, interval_us, target)
+                }
+            } else {
+                term.frame_ready();
+                term.frame_callback_deadline()
+            }
+        } else {
+            None
+        };
         // Everything above needed the terminal; the image list does
         // not, so it is built with the lock released and the reader
         // free.
@@ -495,6 +567,7 @@ impl RenderState {
         }
         self.images_scratch = std::mem::replace(&mut self.images, images);
         self.images_view = view;
+        deadline
     }
 
     pub fn columns(&self) -> usize {

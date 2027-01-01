@@ -101,6 +101,16 @@ pub enum Msg {
     Shutdown,
 
     Resize(WindowSize),
+
+    /// An OSC 8635 reply formatted by the writer in its reusable buffer.
+    FrameReady(u32),
+
+    /// Replace the writer's single OSC 8635 timer. Occlusion suppresses
+    /// speculative replies while allowing an already captured frame to finish.
+    FrameDeadline(
+        std::time::Instant,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ),
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -541,8 +551,33 @@ pub trait OnResize {
     fn on_resize(&mut self, window_size: WindowSize);
 }
 
+/// OSC 8635 reply. The largest token is a ten-digit decimal u32.
+pub struct FrameReply(pub u32);
+
+impl FrameReply {
+    pub(crate) fn into_string(self) -> String {
+        use std::fmt::Write;
+        let mut reply = String::with_capacity(Self::MAX_LEN);
+        write!(reply, "{self}").unwrap();
+        reply
+    }
+
+    pub const MAX_LEN: usize = b"\x1b]8635;frame;ready;4294967295\x1b\\".len();
+}
+
+impl std::fmt::Display for FrameReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "\x1b]8635;frame;ready;{}\x1b\\", self.0)
+    }
+}
+
 /// Event Loop for notifying the renderer about terminal events.
 pub trait EventListener {
+    /// Synchronous transports can encode the reply without owning a String.
+    fn send_frame_ready(&self, route: usize, window: WindowId, reply: FrameReply) {
+        self.send_event(RioEvent::PtyWrite(route, reply.into_string()), window);
+    }
+
     fn send_event(&self, _event: RioEvent, _id: WindowId) {}
 
     fn send_event_with_high_priority(&self, _event: RioEvent, _id: WindowId) {}

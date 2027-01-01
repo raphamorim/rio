@@ -1,6 +1,7 @@
 #[cfg(feature = "pty")]
 pub mod capi;
 
+pub mod frame;
 pub mod key;
 mod render_state;
 
@@ -272,6 +273,8 @@ pub trait SurfaceDelegate: MaybeSendSync + 'static {
     fn close_surface(&self, _surface: SurfaceId) {}
     /// Opt in when the host schedules RenderState::update at its own
     /// display cadence, including wakeups without cell damage.
+    /// On native targets a split injected synchronized update can also
+    /// trigger wakeup on a timeout thread if the producer stalls.
     fn handles_frame_callbacks(&self) -> bool {
         false
     }
@@ -593,6 +596,29 @@ impl Listener {
 }
 
 impl EventListener for Listener {
+    #[cfg(not(feature = "pty"))]
+    fn send_frame_ready(&self, _: usize, _: WindowId, reply: rio_vt::event::FrameReply) {
+        use std::io::Write;
+        let mut bytes = [0; rio_vt::event::FrameReply::MAX_LEN];
+        let mut out = std::io::Cursor::new(&mut bytes[..]);
+        write!(out, "{reply}").unwrap();
+        let len = out.position() as usize;
+        let bytes = &bytes[..len];
+        // Preserve the same ordering as pass_back, copying only when
+        // a glyph query actually requires deferral.
+        #[cfg(feature = "graphics")]
+        let mut held = self.held.lock().unwrap();
+        #[cfg(feature = "graphics")]
+        {
+            make_room(&mut held, |reply| self.deliver(reply));
+            if !held.is_empty() {
+                held.push_back(Held::Reply(Cow::Owned(bytes.to_vec())));
+                return;
+            }
+        }
+        self.delegate.output(self.surface_id, bytes);
+    }
+
     fn send_event(&self, event: RioEvent, _id: WindowId) {
         self.dispatch(event);
     }
@@ -755,6 +781,10 @@ pub struct Surface {
     /// mis-parsing (and so its sync buffer is allocated once, not per
     /// write).
     processor: std::sync::Mutex<Option<rio_vt::performer::handler::Processor>>,
+    // Native callback hosts only. One sleeper covers all split writes
+    // and subsequent re-arms until the next deadline check.
+    #[cfg(not(target_arch = "wasm32"))]
+    sync_timer: std::sync::OnceLock<Arc<std::sync::atomic::AtomicBool>>,
     /// Sixel/iTerm2 pixels for the render states to read.
     inline_images: InlineImages,
     /// Whether the host breaks shaping runs at the cursor cell; read by
@@ -919,7 +949,8 @@ impl Surface {
             desc.scrollback,
         );
         terminal.set_program_status_enabled(engine.delegate.handles_program_status());
-        terminal.set_frame_callbacks_enabled(engine.delegate.handles_frame_callbacks());
+        let callbacks = engine.delegate.handles_frame_callbacks();
+        terminal.set_frame_callbacks_enabled(callbacks);
         terminal.set_glyph_formats(glyph_formats);
         #[cfg(feature = "graphics")]
         {
@@ -944,6 +975,8 @@ impl Surface {
                 terminal,
                 url_regex: std::sync::Mutex::new(None),
                 processor: std::sync::Mutex::new(None),
+                #[cfg(not(target_arch = "wasm32"))]
+                sync_timer: Default::default(),
                 inline_images,
                 cursor_shaping_break: Arc::new(std::sync::atomic::AtomicBool::new(true)),
                 delegate: engine.delegate.clone(),
@@ -984,6 +1017,8 @@ impl Surface {
                 terminal,
                 url_regex: std::sync::Mutex::new(None),
                 processor: std::sync::Mutex::new(None),
+                #[cfg(not(target_arch = "wasm32"))]
+                sync_timer: Default::default(),
                 inline_images,
                 cursor_shaping_break: Arc::new(std::sync::atomic::AtomicBool::new(true)),
                 channel,
@@ -1634,6 +1669,56 @@ impl Surface {
         teletypewriter::foreground_process_name(self.main_fd, self.shell_pid)
     }
 
+    // The PTY reader cannot see deadlines established by injection.
+    // Only arm a timer when a write ends inside a synchronized update.
+    // Both the active flag and deadline are checked under the terminal lock.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn defer_injected_update(&self, mut deadline: rio_vt::time::Instant) -> bool {
+        let active = self.sync_timer.get_or_init(Default::default);
+        if active.load(Ordering::Relaxed) {
+            return true;
+        }
+        let terminal = Arc::downgrade(&self.terminal);
+        let timer = Arc::downgrade(active);
+        let worker = std::thread::Builder::new().name("rio-sync-timeout".into());
+        if worker
+            .spawn(move || loop {
+                std::thread::sleep(
+                    deadline.saturating_duration_since(rio_vt::time::Instant::now()),
+                );
+                let Some(running) = timer.upgrade() else {
+                    return;
+                };
+                let Some(terminal) = terminal.upgrade() else {
+                    return;
+                };
+                let mut term = terminal.lock();
+                if !term.frame_needs_snapshot() {
+                    running.store(false, Ordering::Relaxed);
+                    return;
+                }
+                if let Some(next) = term.sync_update_deadline() {
+                    if next > rio_vt::time::Instant::now() {
+                        deadline = next;
+                        continue;
+                    }
+                    term.end_sync_update();
+                    if !term.damage_event_in_flight {
+                        term.damage_event_in_flight = true;
+                        term.request_render();
+                    }
+                }
+                running.store(false, Ordering::Relaxed);
+                return;
+            })
+            .is_err()
+        {
+            return false;
+        }
+        active.store(true, Ordering::Relaxed);
+        true
+    }
+
     /// Inject bytes into the terminal's DISPLAY (the VT parser), as if they
     /// came from the child process — NOT into the PTY input. Used to replay
     /// saved scrollback on restore; the shell never sees these bytes, so it
@@ -1650,6 +1735,20 @@ impl Surface {
         let processor = guard.get_or_insert_with(Default::default);
         let mut term = self.terminal.lock();
         processor.advance(&mut *term, bytes);
+        // Capability discovery alone never changes host notification
+        // semantics. Ordinary writes keep the original per-write wakeup.
+        if !term.frame_needs_snapshot() {
+            if term.peek_damage_event().is_some() {
+                term.request_render();
+            }
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(deadline) = term.sync_update_deadline() {
+            if self.defer_injected_update(deadline) {
+                return;
+            }
+        }
         // With a PTY, the replies these bytes produce go to its writer
         // thread as the parser produces them, in their place among
         // everything else bound for it; without one they are events.
@@ -1658,8 +1757,7 @@ impl Surface {
         // One wakeup covers all writes until RenderState::update takes
         // the lock. Replacement callbacks only change the pending token.
         if !term.damage_event_in_flight
-            && ((term.frame_callback_pending() && !term.synchronized_output())
-                || term.peek_damage_event().is_some())
+            && (!term.synchronized_output() || term.peek_damage_event().is_some())
         {
             term.damage_event_in_flight = true;
             term.request_render();
@@ -1816,6 +1914,11 @@ mod frame_callback_tests {
     }
 
     impl SurfaceDelegate for Host {
+        #[cfg(feature = "graphics")]
+        fn glyph_formats(&self) -> &'static [GlyphFormat] {
+            &[GlyphFormat::Glyf]
+        }
+
         fn handles_frame_callbacks(&self) -> bool {
             true
         }
@@ -1825,6 +1928,149 @@ mod frame_callback_tests {
         fn output(&self, _: SurfaceId, bytes: &[u8]) {
             self.replies.lock().unwrap().extend_from_slice(bytes);
         }
+    }
+
+    #[cfg(feature = "graphics")]
+    #[test]
+    fn frame_callback_waits_for_outstanding_glyph_reply() {
+        let host = Arc::new(Host::default());
+        let engine = Engine::new(host.clone());
+        let surface = engine.create_surface(&SurfaceDesc::default()).unwrap();
+        let mut state = RenderState::new(&surface);
+        surface.inject_output(
+            b"\x1b_25a1;q;cp=100000\x1b\\\x1b]8635;frame;request;4294967295\x07",
+        );
+        state.update();
+        assert!(host.replies.lock().unwrap().is_empty());
+        assert!(surface.glyph_query_reply(false));
+        let bytes = host.replies.lock().unwrap();
+        assert!(bytes.starts_with(b"\x1b_25a1;q;"));
+        assert!(bytes.ends_with(b"\x1b]8635;frame;ready;4294967295\x1b\\"));
+    }
+
+    #[test]
+    fn frame_callback_recovery_is_bounded_and_one_shot() {
+        let host = Arc::new(Host::default());
+        let engine = Engine::new(host.clone());
+        let surface = engine.create_surface(&SurfaceDesc::default()).unwrap();
+        let mut state = RenderState::new(&surface);
+        let t = rio_vt::time::Instant::now();
+        let ms = std::time::Duration::from_millis;
+        assert!(state.dispatch_event_frame_callback(t).is_none());
+        surface.inject_output(b"\x1b]8635;frame;request;1\x07");
+        let mut at = state.update_on_demand(t, 16_000);
+        for id in 1..=4 {
+            if id > 1 {
+                surface.inject_output(
+                    format!("\x1b]8635;frame;request;{id}\x07").as_bytes(),
+                );
+            }
+            let due = at.unwrap();
+            assert!(state.dispatch_event_frame_callback(due - ms(1)).is_none());
+            at = state.dispatch_event_frame_callback(due);
+            assert!(state.dispatch_event_frame_callback(due).is_none());
+            assert_eq!(
+                std::mem::take(&mut *host.replies.lock().unwrap()),
+                format!("\x1b]8635;frame;ready;{id}\x1b\\").as_bytes()
+            );
+        }
+        assert!(at.is_none());
+        surface.inject_output(b"\x1b]8635;frame;request;5\x07");
+        assert!(state.dispatch_event_frame_callback(t + ms(77)).is_none());
+        assert!(host.replies.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn frame_callback_host_timer_is_one_shot() {
+        let host = Arc::new(Host::default());
+        let engine = Engine::new(host.clone());
+        let surface = engine.create_surface(&SurfaceDesc::default()).unwrap();
+        let mut state = RenderState::new(&surface);
+        let now = rio_vt::time::Instant::now();
+        assert!(state.update_at(now, 16_000).is_none());
+        surface.inject_output(b"\x1b[?2026hA\x1b]8635;frame;request;8\x07\x1b[?2026l");
+        let at = state.update_at(now, 16_000).unwrap();
+        assert_eq!(at - now, std::time::Duration::from_millis(13));
+        assert_eq!(state.square(0, 0).unwrap().c(), 'A');
+        state.dispatch_frame_callback(now);
+        assert!(host.replies.lock().unwrap().is_empty());
+        state.dispatch_frame_callback(at);
+        state.dispatch_frame_callback(at);
+        assert_eq!(
+            *host.replies.lock().unwrap(),
+            b"\x1b]8635;frame;ready;8\x1b\\"
+        );
+    }
+
+    #[test]
+    fn discovery_and_completed_requests_leave_ordinary_writes_alone() {
+        let host = Arc::new(Host::default());
+        let engine = Engine::new(host.clone());
+        let surface = engine.create_surface(&SurfaceDesc::default()).unwrap();
+        let mut state = RenderState::new(&surface);
+        state.update();
+        for prefix in [
+            b"".as_slice(),
+            crate::frame::PROBE,
+            b"\x1b]8635;frame;request;1\x07",
+            b"\x1b]8635;frame;request;2\x07\x1b]8635;frame;cancel\x07",
+        ] {
+            surface.inject_output(prefix);
+            state.update();
+            host.wakes.store(0, Ordering::Relaxed);
+            surface.inject_output(b"\x1b[?2026hA");
+            surface.inject_output(b"B");
+            assert_eq!(host.wakes.load(Ordering::Relaxed), 2);
+            #[cfg(not(target_arch = "wasm32"))]
+            assert!(surface.sync_timer.get().is_none());
+            surface.inject_output(b"\x1b[?2026l");
+            state.update();
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn frame_callback_split_update_wakes_only_at_end() {
+        let host = Arc::new(Host::default());
+        let engine = Engine::new(host.clone());
+        let surface = engine.create_surface(&SurfaceDesc::default()).unwrap();
+        let mut state = RenderState::new(&surface);
+        state.update();
+        surface.inject_output(b"\x1b[?2026h\x1b]8635;frame;request;42\x07");
+        for _ in 0..10_000 {
+            surface.inject_output(b"\rA");
+            assert_eq!(host.wakes.load(Ordering::Relaxed), 0);
+        }
+        surface.inject_output(b"\x1b[?2026l");
+        assert_eq!(host.wakes.load(Ordering::Relaxed), 1);
+        state.update();
+        assert_eq!(state.square(0, 0).unwrap().c(), 'A');
+        assert_eq!(
+            *host.replies.lock().unwrap(),
+            b"\x1b]8635;frame;ready;42\x1b\\"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn frame_callback_stalled_injection_wakes_without_polling() {
+        let host = Arc::new(Host::default());
+        let engine = Engine::new(host.clone());
+        let surface = engine.create_surface(&SurfaceDesc::default()).unwrap();
+        let mut state = RenderState::new(&surface);
+        state.update();
+        surface.inject_output(b"\x1b[?2026h\x1b]8635;frame;request;42\x07");
+        let start = std::time::Instant::now();
+        while host.wakes.load(Ordering::Relaxed) == 0 {
+            assert!(start.elapsed().as_secs() < 3);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!surface.terminal().lock().synchronized_output());
+        state.update();
+        assert_eq!(
+            *host.replies.lock().unwrap(),
+            b"\x1b]8635;frame;ready;42\x1b\\"
+        );
     }
 
     #[test]

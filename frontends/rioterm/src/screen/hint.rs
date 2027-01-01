@@ -55,6 +55,10 @@ impl<'a> HintMatches<'a> {
         Self::new(matches)
     }
 
+    pub fn into_matches(self) -> Vec<Match> {
+        self.matches.into_owned()
+    }
+
     /// Advance the regex tracker to the next point.
     ///
     /// This will return `true` if the point passed is part of a regex match.

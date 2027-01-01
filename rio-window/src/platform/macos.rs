@@ -34,6 +34,11 @@ pub enum Colorspace {
 
 /// Additional methods on [`Window`] that are specific to MacOS.
 pub trait WindowExtMacOS {
+    /// Estimate the next redraw using a fresh display-link sample.
+    /// Returns the target and observed tick count, saturated at three.
+    /// Returns None during warmup or idle.
+    fn next_redraw(&self, interval_us: u32) -> Option<(std::time::Instant, u8)>;
+
     /// Returns whether or not the window is in simple fullscreen mode.
     fn simple_fullscreen(&self) -> bool;
 
@@ -148,6 +153,11 @@ pub trait WindowExtMacOS {
 }
 
 impl WindowExtMacOS for Window {
+    fn next_redraw(&self, interval_us: u32) -> Option<(std::time::Instant, u8)> {
+        self.window
+            .maybe_wait_on_main(|w| w.next_redraw(interval_us))
+    }
+
     #[inline]
     fn simple_fullscreen(&self) -> bool {
         self.window.maybe_wait_on_main(|w| w.simple_fullscreen())

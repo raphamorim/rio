@@ -235,6 +235,40 @@ pub struct RowHint {
     pub tag: HintTag,
 }
 
+/// Keep the original match order for highlight priority. Regex matches
+/// normally have monotone start and end rows, so two binary searches
+/// delimit the entire slice intersecting a row, including wrapped hits.
+/// Custom keyboard hints can be nested or out of order. In that case
+/// row_hints_for still filters the complete slice.
+pub struct RowMatches {
+    matches: Vec<Match>,
+    ordered: bool,
+}
+
+impl RowMatches {
+    pub fn new(matches: Vec<Match>) -> Self {
+        let ordered = matches.windows(2).all(|pair| {
+            pair[0].start().row <= pair[1].start().row
+                && pair[0].end().row <= pair[1].end().row
+        });
+        Self { matches, ordered }
+    }
+
+    pub fn as_slice(&self) -> &[Match] {
+        &self.matches
+    }
+
+    pub fn for_row(&self, y: usize, display_offset: i32) -> &[Match] {
+        if !self.ordered {
+            return &self.matches;
+        }
+        let line = Line(y as i32 - display_offset);
+        let first = self.matches.partition_point(|m| m.end().row < line);
+        let rest = &self.matches[first..];
+        &rest[..rest.partition_point(|m| m.start().row <= line)]
+    }
+}
+
 /// Compute the hint-match intervals (if any) for visible row `y`.
 /// Linear-selection semantics: a match can span multiple rows; first
 /// / last rows clip to the match's column bounds; interior rows cover
@@ -4390,5 +4424,56 @@ mod grapheme_query_tests {
             r.grapheme_query_status(&['e', '\u{301}'], &font_library, 0),
             QueryStatus::System
         );
+    }
+}
+
+#[cfg(test)]
+mod row_match_tests {
+    use super::*;
+
+    fn span(start: i32, end: i32) -> Match {
+        Pos::new(Line(start), Column(1))..=Pos::new(Line(end), Column(4))
+    }
+
+    #[test]
+    fn bounded_slices_handle_scrollback_and_wrapped_matches() {
+        let hits =
+            RowMatches::new(vec![span(-3, -1), span(-1, 0), span(0, 0), span(2, 3)]);
+        assert_eq!(hits.for_row(0, 1), &hits.as_slice()[0..2]);
+        assert_eq!(hits.for_row(1, 1), &hits.as_slice()[1..3]);
+        assert!(hits.for_row(2, 1).is_empty());
+        assert_eq!(hits.for_row(4, 1), &hits.as_slice()[3..4]);
+        assert!(hits.for_row(9, 1).is_empty());
+        assert!(RowMatches::new(Vec::new()).for_row(0, 0).is_empty());
+    }
+
+    #[test]
+    fn indexed_highlights_match_linear_scan_in_priority_order() {
+        for spans in [
+            vec![span(-3, -1), span(-1, 0), span(0, 0), span(2, 3)],
+            vec![span(-3, 4), span(-1, 0), span(1, 2)],
+            vec![span(2, 2), span(0, 0), span(-1, 3)],
+        ] {
+            let hits = RowMatches::new(spans);
+            for y in 0..8 {
+                let emit = |slice: &[Match]| {
+                    let mut out = Vec::new();
+                    let hover = span(0, 1);
+                    row_hints_for(
+                        Some(slice),
+                        hits.as_slice().get(1),
+                        Some((*hover.start(), *hover.end())),
+                        y,
+                        12,
+                        2,
+                        &mut out,
+                    );
+                    out.into_iter()
+                        .map(|h| (h.lo, h.hi, h.tag))
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(emit(hits.as_slice()), emit(hits.for_row(y, 2)));
+            }
+        }
     }
 }

@@ -1365,14 +1365,16 @@ impl<U: Handler> Perform for Performer<'_, U> {
                 [_, b"frame", b"?"] => self.handler.report_frame_callback_support(),
                 [_, b"frame", b"cancel"] => self.handler.frame_callback(None),
                 [_, b"frame", b"request", id]
-                    if (1..=10).contains(&id.len())
-                        && id[0] != b'0'
-                        && id.iter().all(u8::is_ascii_digit) =>
+                    if (1..=10).contains(&id.len()) && id[0] != b'0' =>
                 {
-                    if let Some(id) = std::str::from_utf8(id)
-                        .ok()
-                        .and_then(|s| s.parse::<u32>().ok())
-                    {
+                    let token = id.iter().try_fold(0u32, |value, byte| {
+                        let digit = byte.wrapping_sub(b'0');
+                        if digit > 9 {
+                            return None;
+                        }
+                        value.checked_mul(10)?.checked_add(u32::from(digit))
+                    });
+                    if let Some(id) = token {
                         self.handler.frame_callback(Some(id));
                     }
                 }

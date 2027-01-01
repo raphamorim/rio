@@ -36,8 +36,6 @@ use corcovado::{self, Events, PollOpt, Ready};
 #[cfg(feature = "pty")]
 use log::error;
 #[cfg(feature = "pty")]
-use std::borrow::Cow;
-#[cfg(feature = "pty")]
 use std::io::{self, ErrorKind, Read};
 #[cfg(feature = "pty")]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -271,11 +269,7 @@ where
         let reply_writes = writes.clone();
         let compress_when_quiet = {
             let mut terminal = terminal.lock();
-            terminal.set_reply_sink(Some(crate::crosswords::ReplySink(Box::new(
-                move |reply: String| {
-                    let _ = reply_writes.send(Msg::Input(Cow::Owned(reply.into_bytes())));
-                },
-            ))));
+            terminal.set_reply_writer(reply_writes);
             terminal.compress_when_quiet_flag()
         };
 
@@ -421,7 +415,7 @@ where
         let hold_ended = held_before == Some(true) && !held;
         if hold_ended
             || (!held
-                && (terminal.frame_callback_pending()
+                && (terminal.frame_needs_snapshot()
                     || terminal.peek_damage_event().is_some()))
         {
             self.notify_damage(terminal);
@@ -450,7 +444,10 @@ where
             match msg {
                 // Bytes for the PTY are the writer's; this channel only
                 // ever carries what the writer passed on, so none come.
-                Msg::Input(_) | Msg::Reply(_) => (),
+                Msg::Input(_)
+                | Msg::Reply(_)
+                | Msg::FrameReady(_)
+                | Msg::FrameDeadline(..) => (),
                 Msg::Resize(window_size) => {
                     let _ = self.pty.set_winsize(window_size.into());
                 }
@@ -809,10 +806,14 @@ where
         // fails.)
         let mut hung_up = false;
         let mut events = Events::with_capacity(16);
+        let mut frame: Option<(Instant, Arc<AtomicBool>)> = None;
 
         loop {
             events.clear();
-            if let Err(err) = self.poll.poll(&mut events, None) {
+            let timeout = frame
+                .as_ref()
+                .map(|(at, _)| at.saturating_duration_since(Instant::now()));
+            if let Err(err) = self.poll.poll(&mut events, timeout) {
                 match err.kind() {
                     ErrorKind::Interrupted => continue,
                     _ => return Err(err),
@@ -851,12 +852,43 @@ where
                         // replies behind the query back to the reader.
                         self.terminal.lock().ui_query_answered();
                     }
+                    Msg::FrameReady(id) => Self::queue_frame(&mut self.pending, id),
+                    Msg::FrameDeadline(at, hidden) => frame = Some((at, hidden)),
                     Msg::Resize(size) => {
                         let _ = self.control.send(Msg::Resize(size));
                     }
                     Msg::Shutdown => {
                         stopping = true;
                         break;
+                    }
+                }
+            }
+
+            // Append after input already drained this turn. Recheck the
+            // inbox under the terminal lock so a parser reply cannot be
+            // overtaken. A peeked message leaves the timer due (zero
+            // timeout) and is drained first on the next iteration.
+            if let Some((at, hidden)) = &mut frame {
+                if hung_up || stopping {
+                    frame = None;
+                } else if Instant::now() >= *at {
+                    if let Some(mut term) = self.terminal.try_lock_reader() {
+                        if self.inbox.peek().is_none() {
+                            let recover = !armed && !hidden.load(Ordering::Relaxed);
+                            let (ready, next) =
+                                term.dispatch_writer_frame(Instant::now(), recover);
+                            drop(term);
+                            if let Some(id) = ready {
+                                Self::queue_frame(&mut self.pending, id);
+                            }
+                            if let Some(next) = next {
+                                *at = next;
+                            } else {
+                                frame = None;
+                            }
+                        }
+                    } else {
+                        *at = Instant::now() + Duration::from_millis(1);
                     }
                 }
             }
@@ -895,6 +927,13 @@ where
                 armed = backlog;
             }
         }
+    }
+
+    fn queue_frame(pending: &mut Vec<u8>, id: u32) {
+        use std::io::Write;
+        // Include room for every decimal u32 on the first write.
+        pending.reserve(crate::event::FrameReply::MAX_LEN);
+        write!(pending, "{}", crate::event::FrameReply(id)).unwrap();
     }
 
     /// Queue `bytes` for the PTY. In LNM a carriage return not already

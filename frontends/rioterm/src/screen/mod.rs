@@ -3946,29 +3946,28 @@ impl Screen<'_> {
         }
     }
 
-    pub(crate) fn render(&mut self) -> Option<crate::context::renderable::WindowUpdate> {
+    pub(crate) fn render(
+        &mut self,
+        window: &rio_window::window::Window,
+    ) -> Option<crate::context::renderable::WindowUpdate> {
         self.update_close_button_hover(self.mouse.x, self.mouse.y);
         if self.renderer.is_window_focused {
             self.context_manager.clear_current_bell();
         }
 
         let is_search_active = self.search_active();
-        if is_search_active {
-            if let Some(history_index) = self.search_state.history_index {
-                self.renderer.set_active_search(
-                    self.search_state.history.get(history_index).cloned(),
-                );
-            }
-        } else {
-            self.renderer.set_active_search(None);
+        let query = self.search_state.regex().map(String::as_str);
+        if self.renderer.search.set_active_search(query) {
+            self.context_manager
+                .current_mut()
+                .renderable_content
+                .invalidate_search();
+        }
+        if self.renderer.search.caret_changed() {
+            self.mark_dirty();
         }
 
         if is_search_active {
-            // The matches are found again every frame while searching,
-            // and the rows whose highlight changed are marked before the
-            // snapshot copies them; the panel only has to enter the
-            // render path. The focused match lives on the screen, so
-            // its rows are marked here when it moves.
             let focused = self.search_state.focused_match.clone();
             let current = self.context_manager.current_mut();
             if focused != self.last_focused_match {
@@ -3989,7 +3988,6 @@ impl Screen<'_> {
                     .set_terminal_damage(rio_backend::event::TerminalDamage::Partial);
                 self.last_focused_match = focused;
             }
-            current.renderable_content.pending_update.set_dirty();
         } else if let Some(last) = self.last_focused_match.take() {
             // The search ended: the focus is gone from its rows.
             let current = self.context_manager.current_mut();
@@ -4008,10 +4006,20 @@ impl Screen<'_> {
 
         let search_dfas = if is_search_active {
             Some(self.search_state.dfas_mut())
+        } else if self
+            .context_manager
+            .current()
+            .renderable_content
+            .search_invalidated
+            && !self.hint_state.is_active()
+        {
+            // Search and keyboard hints share the highlight buffer.
+            Some(None)
         } else {
             None
         };
         let (window_update, any_panel_dirty) = self.renderer.run(
+            window,
             &mut self.sugarloaf,
             &mut self.context_manager,
             search_dfas,
@@ -4084,6 +4092,13 @@ impl Screen<'_> {
         // freezing the trail mid-flight until unrelated damage arrives.
         let has_animation = self.renderer.needs_redraw();
         let should_present = any_panel_dirty || has_animation;
+        if !any_panel_dirty && has_animation && self.renderer.search.is_active() {
+            let size = self.sugarloaf.window_size();
+            let scale = self.sugarloaf.scale_factor();
+            self.renderer
+                .search
+                .render(&mut self.sugarloaf, (size.width, size.height, scale));
+        }
 
         // Phase 2.2/2.3: per-panel CellBg + CellText emission with
         // per-row dirty gating. Iterates every panel in the active
@@ -4098,7 +4113,12 @@ impl Screen<'_> {
         // rebuild only those rows.
         // Unchanged rows keep their CellBg + CellText resident in
         // the grid's CPU state, which is re-uploaded verbatim.
-        {
+        if !should_present {
+            // Drain queued overlays without moving snapshots, allocating
+            // row scratch buffers or preparing grids. Keep the shared
+            // scrollbar and blink scheduling below.
+            self.sugarloaf.discard_frame();
+        } else {
             struct PanelFrame {
                 route_id: usize,
                 layout_rect: [f32; 4],
@@ -4157,7 +4177,7 @@ impl Screen<'_> {
                 /// search is inactive. Consumed alongside `selection`
                 /// inside `build_row_bg` / `build_row_fg` to apply
                 /// `search_match_background` / `_foreground`.
-                hint_matches: Option<Vec<rio_backend::crosswords::search::Match>>,
+                hint_matches: Option<rio_grid::RowMatches>,
                 /// Currently-focused search match (↑/↓ navigation).
                 /// Rendered with `search_focused_match_background` /
                 /// `_foreground` — `.search_selected`
@@ -4264,7 +4284,7 @@ impl Screen<'_> {
                 } else {
                     damage
                 };
-                let hint_matches = ctx.renderable_content.hint_matches.clone();
+                let hint_matches = ctx.renderable_content.hint_matches.take();
                 let is_active = *key == active_key;
                 // `focused_match` lives on `Screen::search_state` — it's
                 // a per-window state tied to whichever panel has search
@@ -4479,7 +4499,9 @@ impl Screen<'_> {
                             p.display_offset,
                         );
                         rio_grid::row_hints_for(
-                            p.hint_matches.as_deref(),
+                            p.hint_matches
+                                .as_ref()
+                                .map(|hits| hits.for_row(y, p.display_offset)),
                             p.focused_match.as_ref(),
                             p.hovered_hyperlink,
                             y,
@@ -4764,26 +4786,17 @@ impl Screen<'_> {
                 frame_grids.push((grid, uniforms));
             }
 
-            if should_present {
-                if frame_grids.is_empty() {
-                    self.sugarloaf.render();
-                } else {
-                    self.sugarloaf.render_with_grids(&mut frame_grids);
-                }
-                // A dropped frame (no drawable, e.g. right after wake)
-                // already consumed this frame's damage; without a retry
-                // the content is lost until unrelated PTY traffic.
-                if self.sugarloaf.take_frame_dropped() {
-                    self.mark_dirty();
-                    self.context_manager.request_render();
-                }
+            if frame_grids.is_empty() {
+                self.sugarloaf.render();
             } else {
-                // Nothing to draw this frame, but `Renderer::run`
-                // (plus overlays, borders, scrollbars, …) already
-                // pushed into sugarloaf's per-frame queues. Drain
-                // them so the next presented frame doesn't
-                // composite them on top of their re-pushed selves.
-                self.sugarloaf.discard_frame();
+                self.sugarloaf.render_with_grids(&mut frame_grids);
+            }
+            // A dropped frame (no drawable, e.g. right after wake)
+            // already consumed this frame's damage; without a retry
+            // the content is lost until unrelated PTY traffic.
+            if self.sugarloaf.take_frame_dropped() {
+                self.mark_dirty();
+                self.context_manager.request_render();
             }
 
             // Return each panel's snapshot buffers to the matching
@@ -4805,6 +4818,7 @@ impl Screen<'_> {
                     item.val.renderable_content.row_styles = p.row_styles;
                     item.val.renderable_content.extras = p.extras;
                     item.val.renderable_content.hint_labels = p.hint_labels;
+                    item.val.renderable_content.hint_matches = p.hint_matches;
                 }
             }
             panels.clear();
@@ -5087,7 +5101,7 @@ impl Screen<'_> {
             self.context_manager
                 .current_mut()
                 .renderable_content
-                .hint_matches = Some(matches);
+                .hint_matches = Some(rio_grid::RowMatches::new(matches));
 
             // Hint state changed (search input, label visibility,
             // match selection). The visualization changes per-cell —
@@ -5100,7 +5114,7 @@ impl Screen<'_> {
             {
                 let current = self.context_manager.current_mut();
                 let hint_labels = current.renderable_content.hint_labels.clone();
-                let hint_matches = current.renderable_content.hint_matches.clone();
+                let hint_matches = current.renderable_content.hint_matches.as_ref();
                 let mut terminal = current.terminal.lock();
                 let display_offset = terminal.display_offset();
                 let screen_lines = terminal.screen_lines();
@@ -5116,8 +5130,8 @@ impl Screen<'_> {
                         dirty_lines.push(line);
                     }
                 }
-                if let Some(hint_matches) = &hint_matches {
-                    for hint_match in hint_matches {
+                if let Some(hint_matches) = hint_matches {
+                    for hint_match in hint_matches.as_slice() {
                         for line in hint_match.start().row.0..=hint_match.end().row.0 {
                             if visible_grid_line(line) {
                                 dirty_lines.push(line);
